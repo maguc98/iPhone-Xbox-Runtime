@@ -11,8 +11,10 @@ The first hardware target is iPhone 12 mini (A14, approximately 4 GB physical RA
 - `ChunkCache::with_budget` makes cached payload bytes consume the same shared budget as other runtime subsystems.
 - Cache insertion evicts least-recently-used local entries to satisfy both its own capacity and the shared budget. Failed replacement preserves the previous chunk.
 - `clear` and `evict_to` explicitly release cache reservations.
+- `ixr-resource::DecompressionWorkspace` reserves compressed-input and decoded-output capacities together before allocating either buffer. It uses fallible reserve calls and releases the complete reservation when the workspace is dropped.
+- A decoder receives an immutable input slice and a fixed-size mutable output slice. Input lengths larger than the input capacity and reported output lengths larger than the output capacity are rejected.
 
-Accounting covers bytes represented by live reservations, not all process memory, allocator metadata, vector capacity slack, framework allocations or OS memory. Components must reserve before allocating large transient buffers if those allocations are to be included.
+Accounting covers requested buffer sizes represented by live reservations, not all process memory, allocator metadata, any allocator capacity slack, framework allocations or OS memory. The codec callback must not allocate hidden scratch/output buffers outside this workspace if those allocations are to be accounted for. Components must reserve before allocating large transient buffers if those allocations are to be included.
 
 ## Categories to account for
 
@@ -20,7 +22,7 @@ Accounting covers bytes represented by live reservations, not all process memory
 |---|---|
 | Runtime/core | Runtime subsystem reservations |
 | Resource cache | `ixr-resource::ChunkCache` shared budget |
-| Decompression | Temporary input/output reservations |
+| Decompression | `DecompressionWorkspace` input/output reservation |
 | Graphics | Metal texture/buffer reservations |
 | Scene/test data | Active workload reservations |
 | UI/diagnostics | App-side telemetry and safety allowance |
