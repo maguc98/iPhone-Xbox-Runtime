@@ -70,9 +70,31 @@ jobs:
       - name: Build SwiftUI Metal probe for iOS Simulator
         run: xcodebuild -project ios/MetalProbe/IXRMetalProbe.xcodeproj -scheme IXRMetalProbe -sdk iphonesimulator -destination 'generic/platform=iOS Simulator' CODE_SIGNING_ALLOWED=NO build
 
+      - name: Build SwiftUI Metal probe for physical iOS devices
+        run: xcodebuild -project ios/MetalProbe/IXRMetalProbe.xcodeproj -scheme IXRMetalProbe -configuration Debug -sdk iphoneos -destination 'generic/platform=iOS' -derivedDataPath build/DerivedData CODE_SIGNING_ALLOWED=NO build
+
+      - name: Package unsigned iOS device IPA
+        run: |
+          APP_PATH="build/DerivedData/Build/Products/Debug-iphoneos/IXRMetalProbe.app"
+          test -d "$APP_PATH"
+          mkdir -p build/ipa/Payload
+          ditto "$APP_PATH" build/ipa/Payload/IXRMetalProbe.app
+          (cd build/ipa && /usr/bin/zip -qry "$GITHUB_WORKSPACE/build/IXRMetalProbe-unsigned.ipa" Payload)
+          ls -lh build/IXRMetalProbe-unsigned.ipa
+          shasum -a 256 build/IXRMetalProbe-unsigned.ipa
+
+      - name: Upload unsigned iOS device IPA
+        uses: actions/upload-artifact@v4
+        with:
+          name: ixr-metal-probe-unsigned-ipa
+          path: build/IXRMetalProbe-unsigned.ipa
+          if-no-files-found: error
+          retention-days: 7
+
       - name: Upload test/build summary
         if: always()
         run: |
           echo "Host tests and iOS target compile checks are run on macOS."
           echo "The simulator static library is universal (arm64 + x86_64)."
-          echo "A successful build is compile/link verification only, not an IPA or device test."
+          echo "The device build is unsigned; it requires signing before installation."
+          echo "A successful build is compile/link verification only, not an on-device Metal test or GTA VI compatibility result."
