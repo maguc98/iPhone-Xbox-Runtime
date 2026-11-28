@@ -13,6 +13,7 @@ use ixr_memory::{GuestMemory, GuestMemoryError, MemoryBudget, ReserveError};
 use ixr_resource::chunks::{ChunkDescriptor, ChunkTable, ChunkTableError};
 use ixr_resource::decompression::{DecompressionWorkspace, WorkspaceError};
 use ixr_resource::stream::{PackageReader, StreamError};
+use ixr_resource::package_v2::{DecodedRangeStats, PackageReaderV2, PackageV2Error};
 use ixr_resource::ChunkCache;
 use std::fs::File;
 use std::path::Path;
@@ -70,6 +71,7 @@ pub enum RuntimeError {
     InvalidTransition { from: RuntimeState, to: RuntimeState },
     GraphicsNotReady,
     ResourceStream(StreamError),
+    PackageV2(PackageV2Error),
     Cpu(CpuError),
     MemoryBudget(ReserveError),
     GuestProgramTooLarge { bytes: u64, maximum: usize },
@@ -95,6 +97,7 @@ impl core::fmt::Display for RuntimeError {
             Self::InvalidTransition { from, to } => write!(f, "invalid runtime transition: {from:?} -> {to:?}"),
             Self::GraphicsNotReady => f.write_str("graphics subsystem is not ready"),
             Self::ResourceStream(error) => write!(f, "resource package error: {error}"),
+            Self::PackageV2(error) => write!(f, "IXRP v2 asset package error: {error}"),
             Self::Cpu(error) => write!(f, "guest CPU execution failed: {error}"),
             Self::MemoryBudget(error) => write!(f, "guest execution exceeds runtime memory budget: {error}"),
             Self::GuestProgramTooLarge { bytes, maximum } => write!(f, "guest program is {bytes} bytes; maximum is {maximum}"),
@@ -204,6 +207,7 @@ pub struct Runtime {
     memory_budget: Option<MemoryBudget>,
     resource_cache: Option<ChunkCache>,
     packages: Vec<PackageReader<File>>,
+    packages_v2: Vec<PackageReaderV2<File>>,
     chunk_tables: Vec<RuntimeChunkTable>,
     guest_memory: Option<GuestMemory>,
 }
@@ -216,6 +220,7 @@ impl Runtime {
             memory_budget: None,
             resource_cache: None,
             packages: Vec::new(),
+            packages_v2: Vec::new(),
             chunk_tables: Vec::new(),
             guest_memory: None,
         }
@@ -339,6 +344,64 @@ impl Runtime {
             .map_err(RuntimeError::ResourceStream)?;
         self.packages.push(package);
         Ok(self.packages.len() - 1)
+    }
+
+    /// Number of embedded-index IXRP v2 asset packages owned by Runtime.
+    pub fn package_v2_count(&self) -> usize { self.packages_v2.len() }
+
+    /// Opens a versioned IXRP v2 asset package and charges its index to the
+    /// Runtime-wide memory budget. The package is released by stop().
+    pub fn open_package_v2(&mut self, path: impl AsRef<Path>) -> Result<usize, RuntimeError> {
+        if !matches!(self.status.state, RuntimeState::Ready | RuntimeState::Running) {
+            return Err(RuntimeError::InvalidTransition {
+                from: self.status.state,
+                to: RuntimeState::Ready,
+            });
+        }
+        let budget = self.memory_budget.as_ref().ok_or(RuntimeError::InvalidTransition {
+            from: self.status.state,
+            to: RuntimeState::Ready,
+        })?;
+        let package = PackageReaderV2::open_with_budget(path, budget)
+            .map_err(RuntimeError::PackageV2)?;
+        self.packages_v2.push(package);
+        Ok(self.packages_v2.len() - 1)
+    }
+
+    /// Reads a decoded resource range from IXRP v2. Only intersecting chunks
+    /// are read from disk. The chunk table and fixed decode workspace are
+    /// created against the shared budget and released after this operation.
+    pub fn read_decoded_resource_range_v2(
+        &mut self,
+        package_index: usize,
+        resource_id: ixr_resource::ResourceId,
+        decoded_offset: u64,
+        output: &mut [u8],
+    ) -> Result<DecodedRangeStats, RuntimeError> {
+        if !matches!(self.status.state, RuntimeState::Ready | RuntimeState::Running) {
+            return Err(RuntimeError::InvalidTransition {
+                from: self.status.state,
+                to: RuntimeState::Ready,
+            });
+        }
+
+        let budget = self.memory_budget.as_ref().ok_or(RuntimeError::InvalidTransition {
+            from: self.status.state,
+            to: RuntimeState::Ready,
+        })?.clone();
+        let reader = self.packages_v2.get_mut(package_index)
+            .ok_or(RuntimeError::PackageIndexOutOfBounds { index: package_index })?;
+
+        let table = reader.load_chunk_table(resource_id, &budget)
+            .map_err(RuntimeError::PackageV2)?;
+        let mut workspace = DecompressionWorkspace::try_new(
+            &budget,
+            table.max_compressed_chunk_size(),
+            table.max_decoded_chunk_size(),
+        ).map_err(RuntimeError::Workspace)?;
+
+        reader.read_decoded_range(&table, decoded_offset, output, &mut workspace)
+            .map_err(RuntimeError::PackageV2)
     }
 
     /// Mutable access to a runtime-owned package reader for bounded chunk reads.
@@ -558,6 +621,7 @@ impl Runtime {
         self.guest_memory = None;
         self.chunk_tables.clear();
         self.packages.clear();
+        self.packages_v2.clear();
         self.resource_cache = None;
         self.memory_budget = None;
         self.status.memory_ready = false;
@@ -724,6 +788,75 @@ mod tests {
         drop(runtime);
         std::fs::remove_file(path_a).unwrap();
         std::fs::remove_file(path_b).unwrap();
+    }
+
+    fn temporary_package_v2_file_with_payload(payload: &[u8]) -> std::path::PathBuf {
+        use ixr_resource::package_v2::PackageWriterV2;
+        use ixr_resource::packer::PackOptions;
+        use std::io::Cursor;
+        use std::sync::atomic::{AtomicU64, Ordering};
+
+        static NEXT_ID: AtomicU64 = AtomicU64::new(0);
+        let path = std::env::temp_dir().join(format!(
+            "ixr-runtime-package-v2-{}-{}.ixrp",
+            std::process::id(),
+            NEXT_ID.fetch_add(1, Ordering::Relaxed),
+        ));
+        let file = std::fs::OpenOptions::new()
+            .read(true)
+            .write(true)
+            .create_new(true)
+            .open(&path)
+            .unwrap();
+        let budget = MemoryBudget::new(8 * 1024 * 1024);
+        let mut writer = PackageWriterV2::new(file).unwrap();
+        writer.add_resource(
+            ixr_resource::ResourceId(91),
+            &mut Cursor::new(payload),
+            payload.len() as u64,
+            PackOptions { chunk_size: 1024, ..PackOptions::default() },
+            &budget,
+        ).unwrap();
+        writer.finish().unwrap();
+        path
+    }
+
+    #[test]
+    fn runtime_opens_v2_packages_and_reads_decoded_ranges_under_shared_budget() {
+        let payload = vec![b'V'; 8192];
+        let path = temporary_package_v2_file_with_payload(&payload);
+        let mut runtime = Runtime::new(RuntimeConfig {
+            memory_budget_bytes: 2 * 1024 * 1024,
+            resource_cache_bytes: 128 * 1024,
+        });
+        runtime.bootstrap().unwrap();
+
+        let budget = runtime.memory_budget().unwrap().clone();
+        let package_index = runtime.open_package_v2(&path).unwrap();
+        assert_eq!(package_index, 0);
+        assert_eq!(runtime.package_v2_count(), 1);
+        let package_index_bytes = budget.used_bytes();
+        assert!(package_index_bytes > 0);
+
+        let mut output = [0u8; 1536];
+        let stats = runtime.read_decoded_resource_range_v2(
+            package_index,
+            ixr_resource::ResourceId(91),
+            768,
+            &mut output,
+        ).unwrap();
+        assert_eq!(output, payload[768..2304]);
+        assert_eq!(stats.bytes_written, output.len());
+        assert_eq!(stats.chunks_decoded, 2);
+        // The per-read chunk table and workspace are temporary. Only the
+        // Runtime-owned package index remains charged until stop().
+        assert_eq!(budget.used_bytes(), package_index_bytes);
+
+        runtime.stop().unwrap();
+        assert_eq!(runtime.package_v2_count(), 0);
+        assert_eq!(budget.used_bytes(), 0);
+        drop(runtime);
+        std::fs::remove_file(path).unwrap();
     }
 
     #[test]
