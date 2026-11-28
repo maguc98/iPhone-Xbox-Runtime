@@ -145,7 +145,7 @@ impl<R: Read + Seek> PackageReader<R> {
         let reservation_bytes = index_bytes
             .checked_add(map_estimate)
             .ok_or(StreamError::ArithmeticOverflow)?;
-        let index_reservation = budget
+        let mut index_reservation = budget
             .map(|budget| budget.try_reserve(reservation_bytes).map_err(StreamError::MemoryBudget))
             .transpose()?;
 
@@ -178,6 +178,16 @@ impl<R: Read + Seek> PackageReader<R> {
             }
         }
 
+        // The raw index buffer is now disposable. Keep only the retained-map
+        // estimate charged for the lifetime of this PackageReader; peak_bytes
+        // preserves the larger parse-time high-water mark.
+        drop(raw_index);
+        if let Some(reservation) = index_reservation.as_mut() {
+            reservation
+                .resize(map_estimate)
+                .map_err(StreamError::MemoryBudget)?;
+        }
+
         Ok(Self { reader, entries, file_len, index_reservation })
     }
 
@@ -189,7 +199,8 @@ impl<R: Read + Seek> PackageReader<R> {
         self.entries.len()
     }
 
-    /// Bytes charged for this reader's retained/peak index representation.
+    /// Bytes currently charged for the retained index estimate.
+    /// The shared budget's peak counter also records the larger parse-time estimate.
     /// Returns zero when opened without a shared MemoryBudget.
     pub fn index_reserved_bytes(&self) -> usize {
         self.index_reservation.as_ref().map_or(0, MemoryReservation::bytes)
@@ -492,6 +503,22 @@ mod tests {
         assert_eq!(budget.used_bytes(), reader.index_reserved_bytes());
         drop(reader);
         assert_eq!(budget.used_bytes(), 0);
+    }
+
+    #[test]
+    fn failed_package_validation_releases_temporary_index_reservation() {
+        use ixr_memory::MemoryBudget;
+
+        let mut bytes = package(&[(7, b"abcdefgh")]);
+        bytes[HEADER_SIZE + 8..HEADER_SIZE + 16].copy_from_slice(&u64::MAX.to_le_bytes());
+        let budget = MemoryBudget::new(1024);
+
+        assert_eq!(
+            PackageReader::from_reader_with_budget(Cursor::new(bytes), &budget).unwrap_err(),
+            StreamError::ArithmeticOverflow
+        );
+        assert_eq!(budget.used_bytes(), 0);
+        assert!(budget.peak_bytes() > 0);
     }
 
     #[test]
