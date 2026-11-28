@@ -15,15 +15,15 @@
 - [x] Add a bounded x86-64 interpreter probe using the MIT-licensed iced-x86 decoder.
 - [x] Add 64-bit GPR arithmetic/logical operations, CF/ZF/SF/OF/PF flags, conditional branches and bounded scalar guest memory.
 - [x] Add LEA, RBP stack frames, LOOP/LOOPE/LOOPNE/JRCXZ, RSP-backed CALL/RET/PUSH/POP/LEAVE.
-- [x] Add SSE2 subset: 16 XMM registers, aligned MOVDQA and unaligned MOVDQU, MOVD/MOVQ scalar GPR/memory-to-XMM and XMM-to-GPR/memory transfers, PXOR/PAND/PANDN/POR, packed PADD/PSUB byte/word/dword/qword lanes, PCMPEQB/W/D, PMOVMSKB, PUNPCKL/H, PSHUFLW/PSHUFHW/PSHUFD, PSRL/PSLL/PSRA lane shifts and PSRLDQ/PSLLDQ; test alignment faults, scalar XMM upper-byte clearing, lane wraparound, compare masks, bit extraction, interleave, word/dword shuffles and shift boundaries.
-- [x] Validate partial-width GPR aliases, operation-width flags, scalar memory MOV, MOVZX/MOVSXD, memory arithmetic/unary operations, XCHG/XADD/CMPXCHG, SHL/SHR/SAR, one/two/three-operand MUL/IMUL, immediate/memory PUSH/POP, LEA aliases, DIV/IDIV, ADC/SBB, CMOVcc/SETcc, BSWAP/BSF/BSR and expanded packed SSE2 including PUNPCK/PSHUFLW/PSHUFHW/PSHUFD/PSLL/PSRL/PSRA/MOVDQA/MOVD/MOVQ: 82 CPU tests plus iOS ARM64 and Simulator compile checks passed (run 46136798800).
+- [x] Add bounded SSE2 subset: 16 XMM registers; aligned MOVDQA and unaligned MOVDQU; MOVD/MOVQ transfers; PINSRW (r32/m16) and PEXTRW (zero-extended r32); packed integer logic/arithmetic/compare/interleave/shuffle/shift operations; and single-precision packed/scalar ADD/SUB/MUL/DIV/SQRT/MIN/MAX. MXCSR exception flags and AVX/AVX2 are not implemented.
+- [x] Audit and regression-test GPR aliases, operation-width flags, bounded memory, arithmetic/logic, shifts, stack, control flow, multiply/divide, conditional operations and SSE2 integer/float operations: 85 CPU tests plus iOS ARM64 and Simulator compile checks passed (run 46140930336, commit 0519019).
 - [ ] Audit larger x86-64 interpreter/translator candidates for ISA coverage, OS assumptions and licenses.
 - [ ] Define the minimum guest ISA, Windows x64 ABI, exception, TLS and unwind requirements.
 - [x] Add self-authored fixtures for 8/16/32/64-bit GPR alias reads/writes, EAX zero-extension, high-byte registers and width-specific arithmetic/logic flags.
 - [x] Add bounded unaligned guest-memory MOV tests for 8/16/32/64-bit loads/stores and partial-width out-of-bounds rejection.
 - [x] Add self-authored register/memory fixtures for MOVZX/MOVSX/MOVSXD zero/sign-extension behavior.
 - [x] Add self-authored fixtures for memory arithmetic/logic, INC/DEC/NEG/NOT and register/memory XCHG including flag-preservation semantics.
-- [x] Add self-authored fixtures for SHL/SHR/SAR with immediate and CL counts, memory destinations, zero-count behavior and carry/overflow/sign flags.
+- [x] Add self-authored fixtures for SHL/SHR/SAR with immediate and CL counts, memory destinations, zero-count behavior, exact-width and over-width results, and deterministic handling of undefined flags.
 - [x] Add two/three-operand signed IMUL fixtures for register, memory and immediate sources, signed overflow and undefined-flag preservation.
 - [x] Add fixtures for immediate stores, sign-extended immediate pushes/stack restoration, and 16/32-bit LEA destination semantics.
 - [x] Add 8/16/32/64-bit DIV/IDIV fixtures for register/memory divisors, result pairs, divide-by-zero and quotient overflow.
@@ -42,6 +42,8 @@
 - [x] Add MOVDQA aligned transfer and misalignment-rejection fixtures, contrasted with MOVDQU unaligned access.
 - [x] Add MOVD/MOVQ low 32/64-bit GPR, memory and XMM transfer fixtures, including XMM upper-byte clearing.
 - [x] Add PSHUFLW/PSHUFHW fixtures for low/high word permutations, preserved opposite halves and bounded memory sources.
+- [x] Add PINSRW/PEXTRW fixtures for the architecturally distinct ModRM operand directions, r32/m16 insertion sources, and zero-extended register extraction.
+- [x] Add packed/scalar single-precision SSE2 ADD/SUB/MUL/DIV/SQRT/MIN/MAX fixtures, including memory scalar sources, NaN source-selection behavior and scalar upper-lane preservation (85 CPU tests; run 46140930336).
 - [ ] Expand self-authored fixtures for wider SIMD, additional memory corner cases and Windows x64 calling conventions.
 - [ ] Verify executable-memory/JIT feasibility under supported iOS signing and entitlement rules.
 - [ ] Measure correctness, speed, memory and thermal behavior on an actual A14 device.
