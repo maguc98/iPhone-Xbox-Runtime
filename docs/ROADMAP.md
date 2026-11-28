@@ -24,6 +24,7 @@
 - [ ] Expand self-authored fixtures for wider SIMD, additional memory corner cases and Windows x64 calling conventions.
 - [ ] Verify executable-memory/JIT feasibility under supported iOS signing and entitlement rules.
 - [ ] Measure correctness, speed, memory and thermal behavior on an actual A14 device.
+- [x] Connect the bounded interpreter to raw x86-64 program resources owned by Runtime; reserve code and guest-memory bytes before allocation and report final RAX/RIP.
 - [ ] Make a documented go/no-go decision before implementing the full loader.
 
 ## Phase 2 — Native iOS Foundation
@@ -59,7 +60,7 @@
 - [x] Add loader dispatch for stored and zlib chunks, decoded LRU caching, and multi-chunk decoded-range scheduling.
 - [ ] Define and implement a serialized chunk-table package version; current ChunkTable is validated in-memory metadata only.
 - [ ] Add corrupted-input and memory-pressure coverage.
-- Note: IXRP is a research fixture format, not an adapter for actual game archives. The decode pipeline is codec-neutral; the RLE sequence in tests is only a self-authored fixture, not a production codec.
+- Note: IXRP is a research fixture format, not an adapter for actual game archives. Zlib-wrapped DEFLATE and stored chunks are generic codecs, not GTA-specific archive codecs. ChunkTable is currently in-memory metadata; a serialized chunk-table package version remains open.
 
 ## Phase 5 — Memory Budget & Device Integration
 - [x] Add cloneable atomic MemoryBudget with live/peak/available counters and RAII reservations.
@@ -73,6 +74,7 @@
 - [ ] Add further codecs only when required by a documented container specification.
 - [ ] Connect actual runtime and native Metal allocations to shared budget.
 - [ ] Add iOS memory-pressure callbacks and runtime telemetry.
+- [x] Reserve raw guest program bytes and default interpreter guest-memory bytes during Runtime CPU execution.
 - [ ] Measure a device-specific ceiling and safety reserve on iPhone 12 mini (not yet measured).
 - [ ] Install/run native iOS app and stress test on-device.
 
@@ -84,6 +86,7 @@
 - [x] Add invalid-config, illegal-transition, start-gate and shutdown-release tests.
 - [x] Connect file-backed PackageReader ownership to Runtime; package indexes share the runtime budget and are released on stop.
 - [ ] Connect the bootstrap coordinator to the Swift/iOS FFI entrypoint.
-- [ ] Implement real CPU execution and guest-memory ownership inside Runtime.
+- [x] Execute a bounded raw x86-64 validation program loaded from a Runtime-owned resource; interpreter guest memory is fallibly allocated and budget-reserved during execution.
+- [ ] Implement a persistent guest address space, decoded/chunked executable resource mapping, and Windows x64 ABI/process semantics.
 - [ ] Attach the actual Metal backend lifetime to Runtime and shared GPU budget.
 - [ ] Add recoverable initialization errors, structured logs and diagnostics.
