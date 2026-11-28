@@ -13,6 +13,7 @@ struct ProbeView: View {
     @State private var cacheProbeCompleted = false
     @State private var streamMetalProbeCompleted = false
     @State private var v2AssetProbeCompleted = false
+    @State private var rpf9HeaderProbeCompleted = false
     @State private var runtimeHandle: OpaquePointer?
 
     var body: some View {
@@ -108,6 +109,9 @@ struct ProbeView: View {
                 }
                 probeButton("V2 Asset Stream", icon: "shippingbox", disabled: running || !runtimeStarted || v2AssetProbeCompleted || runtimeHandle == nil) {
                     runV2AssetStreamProbe()
+                }
+                probeButton("RPF9 Header Probe", icon: "doc.text.magnifyingglass", disabled: running || !runtimeStarted || rpf9HeaderProbeCompleted) {
+                    runRpf9HeaderProbe()
                 }
                 probeButton("Allocate GPU +1", icon: "memorychip", disabled: running || !runtimeStarted || retainedResourceSets >= 8 || runtimeHandle == nil) {
                     runGpuResourceAction(allocate: true, setCount: 1)
@@ -600,6 +604,81 @@ struct ProbeView: View {
                 running = false
             }
         }
+    }
+
+    private func runRpf9HeaderProbe() {
+        // Self-authored synthetic bytes: this is an ABI/parser regression probe,
+        // not a GTA VI archive sample. Only length and magic are validated.
+        var validFixture = [UInt8](repeating: 0, count: 64)
+        validFixture[0] = 0x39
+        validFixture[1] = 0x46
+        validFixture[2] = 0x50
+        validFixture[3] = 0x52
+        for index in 4..<64 { validFixture[index] = UInt8((index * 7) % 256) }
+
+        var rawOut = [UInt8](repeating: 0, count: 64)
+        var validMessage = [CChar](repeating: 0, count: 512)
+        let validStatus = validFixture.withUnsafeBufferPointer { input in
+            rawOut.withUnsafeMutableBufferPointer { raw in
+                validMessage.withUnsafeMutableBufferPointer { message in
+                    ixr_rpf9_inspect_header(
+                        input.baseAddress!, input.count,
+                        raw.baseAddress!, raw.count,
+                        message.baseAddress!, message.count
+                    )
+                }
+            }
+        }
+        let validText = String(cString: validMessage)
+        let validBytesMatch = rawOut == validFixture
+
+        let truncatedFixture = Array(validFixture.prefix(63))
+        var truncatedMessage = [CChar](repeating: 0, count: 256)
+        let truncatedStatus = truncatedFixture.withUnsafeBufferPointer { input in
+            var output = [UInt8](repeating: 0, count: 64)
+            return output.withUnsafeMutableBufferPointer { raw in
+                truncatedMessage.withUnsafeMutableBufferPointer { message in
+                    ixr_rpf9_inspect_header(
+                        input.baseAddress!, input.count,
+                        raw.baseAddress!, raw.count,
+                        message.baseAddress!, message.count
+                    )
+                }
+            }
+        }
+        let truncatedText = String(cString: truncatedMessage)
+
+        var invalidMagicFixture = validFixture
+        invalidMagicFixture[0] = 0x52
+        invalidMagicFixture[1] = 0x50
+        invalidMagicFixture[2] = 0x46
+        invalidMagicFixture[3] = 0x37
+        var invalidMessage = [CChar](repeating: 0, count: 256)
+        let invalidStatus = invalidMagicFixture.withUnsafeBufferPointer { input in
+            var output = [UInt8](repeating: 0, count: 64)
+            return output.withUnsafeMutableBufferPointer { raw in
+                invalidMessage.withUnsafeMutableBufferPointer { message in
+                    ixr_rpf9_inspect_header(
+                        input.baseAddress!, input.count,
+                        raw.baseAddress!, raw.count,
+                        message.baseAddress!, message.count
+                    )
+                }
+            }
+        }
+        let invalidText = String(cString: invalidMessage)
+
+        let success = validStatus == 0 && validBytesMatch
+            && truncatedStatus == 1 && invalidStatus == 2
+        report = [
+            "RPF9 HEADER PROBE \(success ? "PASS" : "FAIL")",
+            "Valid synthetic header: status=\(validStatus) | bytes_match=\(validBytesMatch)",
+            validText,
+            "Truncated input: status=\(truncatedStatus) | \(truncatedText)",
+            "Invalid magic: status=\(invalidStatus) | \(invalidText)",
+            "Field interpretation: RAW ONLY | TOC parser: NOT IMPLEMENTED | Game archive: NOT LOADED"
+        ].joined(separator: "\n")
+        rpf9HeaderProbeCompleted = success
     }
 
     private func runGpuResourceAction(allocate: Bool, setCount: UInt32 = 1) {
