@@ -324,6 +324,17 @@ pub fn execute_x86_64(
         let mnemonic = instruction.mnemonic();
 
         match mnemonic {
+            Mnemonic::Lea
+                if instruction.op0_kind() == OpKind::Register
+                    && instruction.op1_kind() == OpKind::Memory =>
+            {
+                let Some(dst) = register_index(instruction.op0_register()) else {
+                    return Err(CpuError::UnsupportedInstruction { ip, mnemonic });
+                };
+                let address = memory_address(&state, &instruction, ip)?;
+                state.gpr[dst] = address;
+                state.rip = next_ip;
+            }
             Mnemonic::Mov
                 if instruction.op0_kind() == OpKind::Register
                     && instruction.op1_kind() == OpKind::Memory =>
@@ -392,6 +403,35 @@ pub fn execute_x86_64(
                     return Err(CpuError::UnsupportedInstruction { ip, mnemonic });
                 }
                 state.rip = checked_branch_target(ip, instruction.near_branch_target(), code.len())?;
+            }
+            Mnemonic::Jrcxz => {
+                if instruction.op0_kind() != OpKind::NearBranch64 {
+                    return Err(CpuError::UnsupportedInstruction { ip, mnemonic });
+                }
+                if state.gpr[1] == 0 {
+                    state.rip =
+                        checked_branch_target(ip, instruction.near_branch_target(), code.len())?;
+                } else {
+                    state.rip = next_ip;
+                }
+            }
+            Mnemonic::Loop | Mnemonic::Loope | Mnemonic::Loopne => {
+                if instruction.op0_kind() != OpKind::NearBranch64 {
+                    return Err(CpuError::UnsupportedInstruction { ip, mnemonic });
+                }
+                state.gpr[1] = state.gpr[1].wrapping_sub(1);
+                let should_branch = match mnemonic {
+                    Mnemonic::Loop => state.gpr[1] != 0,
+                    Mnemonic::Loope => state.gpr[1] != 0 && state.zero,
+                    Mnemonic::Loopne => state.gpr[1] != 0 && !state.zero,
+                    _ => false,
+                };
+                if should_branch {
+                    state.rip =
+                        checked_branch_target(ip, instruction.near_branch_target(), code.len())?;
+                } else {
+                    state.rip = next_ip;
+                }
             }
             Mnemonic::Je
             | Mnemonic::Jne
@@ -620,6 +660,95 @@ mod tests {
             u64::from_le_bytes(result.memory()[0x100E..0x1016].try_into().unwrap()),
             42
         );
+    }
+
+    #[test]
+    fn lea_calculates_scaled_index_effective_address() {
+        // lea rdx,[rbx+rcx*4+0x20]
+        let code = [
+            0x48, 0xBB, 0x00, 0x10, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00,
+            0x48, 0xB9, 0x03, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00,
+            0x48, 0x8D, 0x54, 0x8B, 0x20,
+            0xC3,
+        ];
+        let result = execute_x86_64(&code, CpuState::new(), 12).unwrap();
+        assert_eq!(result.register(Register::RDX), Some(0x102C));
+    }
+
+    #[test]
+    fn executes_rbp_stack_frame_load_store_and_restores_stack() {
+        // push rbp ; mov rbp,rsp ; sub rsp,16 ; mov [rbp-8],rax
+        // mov rax,[rbp-8] ; mov rsp,rbp ; pop rbp ; ret
+        let code = [
+            0x55,
+            0x48, 0x89, 0xE5,
+            0x48, 0x83, 0xEC, 0x10,
+            0x48, 0xB8, 0x2A, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00,
+            0x48, 0x89, 0x45, 0xF8,
+            0x48, 0x8B, 0x45, 0xF8,
+            0x48, 0x89, 0xEC,
+            0x5D,
+            0xC3,
+        ];
+        let original_rsp = CpuState::new().register(Register::RSP).unwrap();
+        let result = execute_x86_64(&code, CpuState::new(), 20).unwrap();
+        assert_eq!(result.rax(), 42);
+        assert_eq!(result.register(Register::RSP), Some(original_rsp));
+        assert_eq!(result.register(Register::RBP), Some(0));
+    }
+
+    #[test]
+    fn loop_instruction_repeats_until_rcx_reaches_zero() {
+        // mov rcx,3 ; mov rax,0 ; add rax,1 ; loop add ; ret
+        let code = [
+            0x48, 0xB9, 0x03, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00,
+            0x48, 0xB8, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00,
+            0x48, 0x83, 0xC0, 0x01,
+            0xE2, 0xFA,
+            0xC3,
+        ];
+        let result = execute_x86_64(&code, CpuState::new(), 20).unwrap();
+        assert_eq!(result.rax(), 3);
+        assert_eq!(result.register(Register::RCX), Some(0));
+    }
+
+    #[test]
+    fn loope_and_loopne_respect_zero_flag_without_modifying_it() {
+        // mov rcx,3 ; mov rax,0 ; add rax,1 ; cmp rax,rax ; loope add ; ret
+        let loope = [
+            0x48, 0xB9, 0x03, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00,
+            0x48, 0xB8, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00,
+            0x48, 0x83, 0xC0, 0x01,
+            0x48, 0x39, 0xC0,
+            0xE1, 0xF7,
+            0xC3,
+        ];
+        assert_eq!(interpret_arithmetic_probe(&loope, 24), Ok(3));
+
+        // RBX is zero, so cmp rax,rbx keeps ZF clear and loopne repeats.
+        let loopne = [
+            0x48, 0xB9, 0x03, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00,
+            0x48, 0xB8, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00,
+            0x48, 0x83, 0xC0, 0x01,
+            0x48, 0x39, 0xD8,
+            0xE0, 0xF7,
+            0xC3,
+        ];
+        assert_eq!(interpret_arithmetic_probe(&loopne, 24), Ok(3));
+    }
+
+    #[test]
+    fn jrcxz_branches_when_rcx_is_zero() {
+        // mov rcx,0 ; jrcxz target ; mov rax,1 ; ret ; target: mov rax,42 ; ret
+        let code = [
+            0x48, 0xB9, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00,
+            0xE3, 0x0C,
+            0x48, 0xB8, 0x01, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00,
+            0xC3,
+            0x48, 0xB8, 0x2A, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00,
+            0xC3,
+        ];
+        assert_eq!(interpret_arithmetic_probe(&code, 12), Ok(42));
     }
 
     #[test]
