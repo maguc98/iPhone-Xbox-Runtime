@@ -2274,6 +2274,65 @@ mod tests {
     }
 
     #[test]
+    fn pshufd_selects_and_repeats_source_dword_lanes() {
+        let mut state = CpuState::new();
+        let mut source = [0_u8; 16];
+        for (lane, value) in [0x1111_1111_u32, 0x2222_2222, 0x3333_3333, 0x4444_4444]
+            .into_iter()
+            .enumerate()
+        {
+            source[lane * 4..lane * 4 + 4].copy_from_slice(&value.to_le_bytes());
+        }
+        assert!(state.set_xmm_register(Register::XMM1, source));
+        // pshufd xmm0,xmm1,0x1B reverses the four dword lanes.
+        let result =
+            execute_x86_64(&[0x66, 0x0F, 0x70, 0xC1, 0x1B, 0xC3], state, 4).unwrap();
+        let actual = result.xmm_register(Register::XMM0).unwrap();
+        let mut expected = [0_u8; 16];
+        for (lane, value) in [0x4444_4444_u32, 0x3333_3333, 0x2222_2222, 0x1111_1111]
+            .into_iter()
+            .enumerate()
+        {
+            expected[lane * 4..lane * 4 + 4].copy_from_slice(&value.to_le_bytes());
+        }
+        assert_eq!(actual, expected);
+
+        // Control byte 0x00 broadcasts source dword zero to every lane.
+        let broadcast =
+            execute_x86_64(&[0x66, 0x0F, 0x70, 0xC1, 0x00, 0xC3], {
+                let mut state = CpuState::new();
+                assert!(state.set_xmm_register(Register::XMM1, source));
+                state
+            }, 4)
+            .unwrap();
+        assert_eq!(broadcast.xmm_register(Register::XMM0), Some([0x11, 0x11, 0x11, 0x11].repeat(4).try_into().unwrap()));
+    }
+
+    #[test]
+    fn pshufd_accepts_unaligned_bounded_memory_sources() {
+        let mut state = CpuState::new();
+        assert!(state.set_register(Register::RBX, 0x3801));
+        let source: [u8; 16] = [10_u32, 20, 30, 40]
+            .into_iter()
+            .flat_map(u32::to_le_bytes)
+            .collect::<Vec<_>>()
+            .try_into()
+            .unwrap();
+        assert!(state.write_memory(0x3801, &source));
+        // pshufd xmm0,[rbx],0x29 => lanes [1,2,2,0].
+        let result =
+            execute_x86_64(&[0x66, 0x0F, 0x70, 0x03, 0x29, 0xC3], state, 4).unwrap();
+        let output = result.xmm_register(Register::XMM0).unwrap();
+        let expected: [u8; 16] = [20_u32, 30, 30, 10]
+            .into_iter()
+            .flat_map(u32::to_le_bytes)
+            .collect::<Vec<_>>()
+            .try_into()
+            .unwrap();
+        assert_eq!(output, expected);
+    }
+
+    #[test]
     fn punpck_low_high_interleave_each_integer_lane_width() {
         let lhs: [u8; 16] = core::array::from_fn(|index| index as u8);
         let rhs: [u8; 16] = core::array::from_fn(|index| (index + 16) as u8);
