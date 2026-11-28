@@ -464,6 +464,9 @@ pub mod codec;
 /// Validated, budgeted tables for compressed resource chunks.
 pub mod chunks;
 
+/// Host-side bounded chunk packer that keeps incompressible chunks stored.
+pub mod packer;
+
 #[cfg(test)]
 mod budget_first_copy_tests {
     use super::*;
