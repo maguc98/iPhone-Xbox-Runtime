@@ -126,7 +126,11 @@ impl GraphicsBackend for MetalBackend {
     fn create_texture(&self, descriptor: TextureDescriptor) -> Result<Self::Texture, BackendError> {
         let pixel_format = metal_pixel_format(descriptor.format)?;
         let metal_descriptor = MetalTextureDescriptor::new();
-        metal_descriptor.set_texture_type(MTLTextureType::D2);
+        metal_descriptor.set_texture_type(if descriptor.array_length > 1 {
+            MTLTextureType::D2Array
+        } else {
+            MTLTextureType::D2
+        });
         metal_descriptor.set_width(u64::from(descriptor.width));
         metal_descriptor.set_height(u64::from(descriptor.height));
         metal_descriptor.set_depth(1);
