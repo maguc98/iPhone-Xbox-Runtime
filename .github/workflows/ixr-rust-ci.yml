@@ -34,8 +34,14 @@ jobs:
       - name: iOS ARM64 compile check
         run: cargo check --workspace --target aarch64-apple-ios
 
+      - name: Build iOS ARM64 Rust static library
+        run: cargo build -p ixr-ffi --target aarch64-apple-ios --release
+
       - name: iOS simulator compile check
         run: cargo check --workspace --target aarch64-apple-ios-sim
+
+      - name: Build iOS simulator Rust static library
+        run: cargo build -p ixr-ffi --target aarch64-apple-ios-sim --release
 
       - name: iOS ARM64 test code compile check
         run: cargo check --workspace --tests --target aarch64-apple-ios
