@@ -1227,9 +1227,99 @@ mod tests {
     }
 
     #[test]
-    fn rejects_non_64bit_register_access_through_state_api() {
-        assert_eq!(CpuState::new().register(Register::EAX), None);
+    fn public_register_api_observes_alias_width_and_write_rules() {
         let mut state = CpuState::new();
-        assert!(!state.set_register(Register::EAX, 1));
+        assert!(state.set_register(Register::RAX, 0x1122_3344_5566_7788));
+        assert_eq!(state.register(Register::EAX), Some(0x5566_7788));
+        assert_eq!(state.register(Register::AX), Some(0x7788));
+        assert_eq!(state.register(Register::AL), Some(0x88));
+        assert_eq!(state.register(Register::AH), Some(0x77));
+
+        assert!(state.set_register(Register::AH, 0xAB));
+        assert_eq!(state.register(Register::RAX), Some(0x1122_3344_5566_AB88));
+        assert!(state.set_register(Register::AX, 0xCDEF));
+        assert_eq!(state.register(Register::RAX), Some(0x1122_3344_5566_CDEF));
+        assert!(state.set_register(Register::EAX, 0xAABB_CCDD));
+        assert_eq!(state.register(Register::RAX), Some(0x0000_0000_AABB_CCDD));
+
+        assert!(state.set_register(Register::R8D, 0x1234_5678));
+        assert_eq!(state.register(Register::R8), Some(0x1234_5678));
+    }
+
+    #[test]
+    fn mov_ax_al_and_ah_preserve_unmodified_parent_register_bits() {
+        // mov rax,0x1122334455667788 ; mov ax,0xABCD ; mov al,0xEF
+        // mov ah,0xBE ; ret
+        let code = [
+            0x48, 0xB8, 0x88, 0x77, 0x66, 0x55, 0x44, 0x33, 0x22, 0x11,
+            0x66, 0xB8, 0xCD, 0xAB,
+            0xB0, 0xEF,
+            0xB4, 0xBE,
+            0xC3,
+        ];
+        let result = execute_x86_64(&code, CpuState::new(), 12).unwrap();
+        assert_eq!(result.rax(), 0x1122_3344_5566_BEEF);
+    }
+
+    #[test]
+    fn mov_eax_and_r8d_zero_extend_to_their_full_registers() {
+        // mov rax,-1 ; mov eax,0x12345678 ; mov r8d,0xAABBCCDD ; ret
+        let code = [
+            0x48, 0xB8, 0xFF, 0xFF, 0xFF, 0xFF, 0xFF, 0xFF, 0xFF, 0xFF,
+            0xB8, 0x78, 0x56, 0x34, 0x12,
+            0x41, 0xB8, 0xDD, 0xCC, 0xBB, 0xAA,
+            0xC3,
+        ];
+        let result = execute_x86_64(&code, CpuState::new(), 12).unwrap();
+        assert_eq!(result.register(Register::RAX), Some(0x1234_5678));
+        assert_eq!(result.register(Register::R8), Some(0xAABB_CCDD));
+    }
+
+    #[test]
+    fn byte_arithmetic_updates_width_specific_flags_and_preserves_upper_bits() {
+        // mov rax,0x1122334455667700 ; mov al,0x7F ; add al,1 ; ret
+        let code = [
+            0x48, 0xB8, 0x00, 0x77, 0x66, 0x55, 0x44, 0x33, 0x22, 0x11,
+            0xB0, 0x7F,
+            0x04, 0x01,
+            0xC3,
+        ];
+        let result = execute_x86_64(&code, CpuState::new(), 12).unwrap();
+        assert_eq!(result.rax(), 0x1122_3344_5566_7780);
+        assert!(result.sign);
+        assert!(result.overflow);
+        assert!(!result.carry);
+        assert!(!result.zero);
+    }
+
+    #[test]
+    fn dword_arithmetic_uses_32bit_overflow_and_zero_extends_result() {
+        // mov eax,0x7FFFFFFF ; add eax,1 ; ret
+        let code = [
+            0xB8, 0xFF, 0xFF, 0xFF, 0x7F,
+            0x83, 0xC0, 0x01,
+            0xC3,
+        ];
+        let result = execute_x86_64(&code, CpuState::new(), 8).unwrap();
+        assert_eq!(result.register(Register::RAX), Some(0x8000_0000));
+        assert!(result.sign);
+        assert!(result.overflow);
+        assert!(!result.carry);
+    }
+
+    #[test]
+    fn word_logic_uses_word_width_and_preserves_upper_register_bits() {
+        // mov rax,0x112233445566FFFF ; and ax,0x0F0F ; ret
+        let code = [
+            0x48, 0xB8, 0xFF, 0xFF, 0x66, 0x55, 0x44, 0x33, 0x22, 0x11,
+            0x66, 0x25, 0x0F, 0x0F,
+            0xC3,
+        ];
+        let result = execute_x86_64(&code, CpuState::new(), 8).unwrap();
+        assert_eq!(result.rax(), 0x1122_3344_5566_0F0F);
+        assert!(!result.zero);
+        assert!(!result.sign);
+        assert!(!result.carry);
+        assert!(!result.overflow);
     }
 }
