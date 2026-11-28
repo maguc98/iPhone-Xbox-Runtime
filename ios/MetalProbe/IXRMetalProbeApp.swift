@@ -18,7 +18,7 @@ struct ProbeView: View {
         GeometryReader { geometry in
             VStack(spacing: 12) {
                 header
-                reportCard(height: max(150, min(geometry.size.height * 0.31, 250)))
+                reportCard(height: max(190, min(geometry.size.height * 0.40, 320)))
                 controls
             }
             .padding(.horizontal, 16)
@@ -65,12 +65,20 @@ struct ProbeView: View {
                         .foregroundStyle(.secondary)
                 }
             }
-            ScrollView {
-                Text(report)
-                    .font(.system(.footnote, design: .monospaced))
-                    .foregroundStyle(.primary)
-                    .frame(maxWidth: .infinity, alignment: .leading)
-                    .textSelection(.enabled)
+            ScrollViewReader { proxy in
+                ScrollView {
+                    Text(report)
+                        .font(.system(.footnote, design: .monospaced))
+                        .foregroundStyle(.primary)
+                        .frame(maxWidth: .infinity, alignment: .leading)
+                        .textSelection(.enabled)
+                        .id("latest-report")
+                }
+                .onChange(of: report) { _ in
+                    withAnimation(.easeOut(duration: 0.18)) {
+                        proxy.scrollTo("latest-report", anchor: .bottom)
+                    }
+                }
             }
         }
         .padding(12)
@@ -117,7 +125,7 @@ struct ProbeView: View {
                 .font(.system(.subheadline, weight: .semibold))
                 .lineLimit(1)
                 .minimumScaleFactor(0.78)
-                .frame(maxWidth: .infinity, minHeight: 48)
+                .frame(maxWidth: .infinity, minHeight: 52)
                 .padding(.horizontal, 6)
                 .background(emphasized ? Color.accentColor : Color(uiColor: .secondarySystemBackground), in: RoundedRectangle(cornerRadius: 12))
                 .foregroundStyle(emphasized ? Color.white : Color.primary)
