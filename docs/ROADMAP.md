@@ -15,8 +15,8 @@
 - [x] Add a bounded x86-64 interpreter probe using the MIT-licensed iced-x86 decoder.
 - [x] Add 64-bit GPR arithmetic/logical operations, CF/ZF/SF/OF/PF flags, conditional branches and bounded scalar guest memory.
 - [x] Add LEA, RBP stack frames, LOOP/LOOPE/LOOPNE/JRCXZ, RSP-backed CALL/RET/PUSH/POP/LEAVE.
-- [x] Add SSE2 subset: 16 XMM registers, MOVDQU, PXOR/PAND/PANDN/POR, packed PADD/PSUB byte/word/dword/qword lanes, PCMPEQB/W/D and PMOVMSKB; test unaligned guest memory, independent lane wraparound, compare masks and bit extraction.
-- [x] Validate partial-width GPR aliases, operation-width flags, scalar memory MOV, MOVZX/MOVSX/MOVSXD, memory arithmetic/unary operations, XCHG/XADD/CMPXCHG, SHL/SHR/SAR, one/two/three-operand MUL/IMUL, immediate/memory PUSH, memory POP, LEA aliases, DIV/IDIV, ADC/SBB, CMOVcc/SETcc, BSWAP/BSF/BSR and expanded packed SSE2: 70 CPU tests plus iOS ARM64 and Simulator compile checks passed (run 46135269292).
+- [x] Add SSE2 subset: 16 XMM registers, MOVDQU, PXOR/PAND/PANDN/POR, packed PADD/PSUB byte/word/dword/qword lanes, PCMPEQB/W/D, PMOVMSKB and PUNPCKL/H byte/word/dword/qword; test unaligned guest memory, independent lane wraparound, compare masks, bit extraction and lane interleave.
+- [x] Validate partial-width GPR aliases, operation-width flags, scalar memory MOV, MOVZX/MOVSX/MOVSXD, memory arithmetic/unary operations, XCHG/XADD/CMPXCHG, SHL/SHR/SAR, one/two/three-operand MUL/IMUL, immediate/memory PUSH, memory POP, LEA aliases, DIV/IDIV, ADC/SBB, CMOVcc/SETcc, BSWAP/BSF/BSR and expanded packed SSE2 including PUNPCK: 72 CPU tests plus iOS ARM64 and Simulator compile checks passed (run 46135458317).
 - [ ] Audit larger x86-64 interpreter/translator candidates for ISA coverage, OS assumptions and licenses.
 - [ ] Define the minimum guest ISA, Windows x64 ABI, exception, TLS and unwind requirements.
 - [x] Add self-authored fixtures for 8/16/32/64-bit GPR alias reads/writes, EAX zero-extension, high-byte registers and width-specific arithmetic/logic flags.
@@ -36,6 +36,7 @@
 - [x] Add one-operand MUL/IMUL fixtures for accumulator register pairs, high/low products, signed/unsigned overflow and memory sources.
 - [x] Add packed SSE2 fixtures for PADD/PSUB at all integer lane widths, lane-local wraparound and PAND/PANDN/POR/PXOR memory/register sources.
 - [x] Add PCMPEQB/W/D compare-mask and PMOVMSKB bit-extraction fixtures for XMM operands.
+- [x] Add all eight PUNPCKL/H byte/word/dword/qword interleave fixtures and a bounded memory-source case.
 - [ ] Expand self-authored fixtures for wider SIMD, additional memory corner cases and Windows x64 calling conventions.
 - [ ] Verify executable-memory/JIT feasibility under supported iOS signing and entitlement rules.
 - [ ] Measure correctness, speed, memory and thermal behavior on an actual A14 device.
