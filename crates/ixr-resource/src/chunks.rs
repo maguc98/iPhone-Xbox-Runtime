@@ -155,6 +155,12 @@ impl ChunkTable {
     pub fn len(&self) -> usize { self.chunks.len() }
     pub fn is_empty(&self) -> bool { self.chunks.is_empty() }
     pub fn reserved_bytes(&self) -> usize { self._reservation.bytes() }
+    pub fn max_compressed_chunk_size(&self) -> usize {
+        self.chunks.iter().map(|chunk| chunk.compressed_size as usize).max().unwrap_or(0)
+    }
+    pub fn max_decoded_chunk_size(&self) -> usize {
+        self.chunks.iter().map(|chunk| chunk.decoded_size as usize).max().unwrap_or(0)
+    }
     pub fn chunk(&self, index: usize) -> Option<ChunkDescriptor> { self.chunks.get(index).copied() }
 
     /// Finds the chunk containing a decoded-resource offset.
