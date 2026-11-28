@@ -186,6 +186,70 @@ mod tests {
     }
 
     #[test]
+    fn rpf9_header_ffi_validates_and_copies_raw_header() {
+        let mut input = [0u8; 64];
+        input[..4].copy_from_slice(&ixr_loader::rpf9::RPF9_MAGIC);
+        for (index, byte) in input.iter_mut().enumerate().skip(4) {
+            *byte = (index * 7 % 256) as u8;
+        }
+        let mut raw = [0u8; 64];
+        let mut message = [0_i8; 512];
+        let status = ixr_rpf9_inspect_header(
+            input.as_ptr(), input.len(), raw.as_mut_ptr(), raw.len(),
+            message.as_mut_ptr(), message.len(),
+        );
+        assert_eq!(status, 0);
+        assert_eq!(raw, input);
+        let text = unsafe { CStr::from_ptr(message.as_ptr()) }.to_str().unwrap();
+        assert!(text.contains("RPF9 HEADER PASS"));
+        assert!(text.contains("fields=raw_only"));
+    }
+
+    #[test]
+    fn rpf9_header_ffi_reports_truncated_and_invalid_magic() {
+        let valid = [ixr_loader::rpf9::RPF9_MAGIC, [0u8; 60]].concat();
+        let mut raw = [0u8; 64];
+        let mut message = [0_i8; 256];
+        let truncated = ixr_rpf9_inspect_header(
+            valid.as_ptr(), 63, raw.as_mut_ptr(), raw.len(),
+            message.as_mut_ptr(), message.len(),
+        );
+        assert_eq!(truncated, 1);
+        let text = unsafe { CStr::from_ptr(message.as_ptr()) }.to_str().unwrap();
+        assert!(text.contains("truncated"));
+        let mut invalid = valid;
+        invalid[..4].copy_from_slice(b"RPF7");
+        let invalid_status = ixr_rpf9_inspect_header(
+            invalid.as_ptr(), invalid.len(), raw.as_mut_ptr(), raw.len(),
+            message.as_mut_ptr(), message.len(),
+        );
+        assert_eq!(invalid_status, 2);
+        let text = unsafe { CStr::from_ptr(message.as_ptr()) }.to_str().unwrap();
+        assert!(text.contains("invalid_magic"));
+    }
+
+    #[test]
+    fn rpf9_header_ffi_rejects_null_and_small_output() {
+        let mut raw = [0u8; 64];
+        let mut message = [0_i8; 256];
+        assert_eq!(
+            ixr_rpf9_inspect_header(
+                ptr::null(), 64, raw.as_mut_ptr(), raw.len(),
+                message.as_mut_ptr(), message.len(),
+            ),
+            3,
+        );
+        let valid = [ixr_loader::rpf9::RPF9_MAGIC, [0u8; 60]].concat();
+        assert_eq!(
+            ixr_rpf9_inspect_header(
+                valid.as_ptr(), valid.len(), raw.as_mut_ptr(), 63,
+                message.as_mut_ptr(), message.len(),
+            ),
+            4,
+        );
+    }
+
+    #[test]
     fn diagnostic_handles_null_and_zero_capacity_output_buffers() {
         assert_eq!(ixr_metal_diagnostic(ptr::null_mut(), 0), 3);
         let mut zero_capacity = [0_i8; 1];
