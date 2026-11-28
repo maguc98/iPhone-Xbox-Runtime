@@ -326,7 +326,8 @@ pub fn read_decoded_range_cached_scoped<R: Read + Seek>(
         bytes_read: output_at,
         cache_hits,
         cache_insertions,
-    })}
+    })
+}
 
 /// Reads a bounded range into caller-owned memory, using the shared ChunkCache.
 ///
@@ -334,8 +335,9 @@ pub fn read_decoded_range_cached_scoped<R: Read + Seek>(
 /// On a cache miss, the package is read directly into that buffer. The cache
 /// stores a copy and accounts for it against the runtime MemoryBudget. Cache
 /// pressure is non-fatal: the requested read succeeds even when the chunk
-/// cannot be retained. Cache keys are resource ID + relative offset; callers
-/// should use stable chunk boundaries/sizes when they want repeatable hits.
+/// cannot be retained. Cache keys include namespace, resource ID, and relative
+/// offset. The default wrapper uses namespace 0; Runtime uses package-specific
+/// namespaces so identical IDs in separate packages cannot collide.
 pub fn read_cached_range<R: Read + Seek>(
     reader: &mut PackageReader<R>,
     cache: &mut ChunkCache,
