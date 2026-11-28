@@ -8,11 +8,11 @@ target device is the **iPhone 12 mini (A14, 4 GB RAM)**.
 
 > **Status:** Research prototype. The repository contains a bounded x86-64
 > interpreter subset, a file-backed IXRP research package reader, memory-budget
-> primitives, and an iOS-native Metal allocation backend with an offscreen
-> triangle-rendering diagnostic path. The Metal path is currently compile-checked
-> by CI only; it has not yet been executed or pixel-verified on an iPhone. The
-> project does not run GTA VI, contain game assets, or claim compatibility with
-> any commercial game.
+> primitives, and an iOS-native Metal backend with an offscreen triangle
+> rendering diagnostic. BGRA8 CPU upload/readback and sampled-pixel validation
+> are implemented as device-side diagnostics, but they have not yet been
+> executed or pixel-verified on an iPhone. The project does not run GTA VI,
+> contain game assets, or claim compatibility with any commercial game.
 
 ## Goals
 
@@ -37,13 +37,13 @@ target device is the **iPhone 12 mini (A14, 4 GB RAM)**.
 
 ## Current graphics diagnostic
 
-The iOS-only `MetalBackend::render_test_triangle(width, height)` method
-creates an offscreen BGRA8 texture, compiles the repository's self-authored
-`crates/ixr-graphics/shaders/test_triangle.metal`, clears the render target,
-draws a three-vertex interpolated-color triangle and waits for the command
-buffer to complete. This exercises shader compilation, render-pipeline
-creation, render-pass encoding and command submission. It is not an on-screen
-demo and is not considered device-validated until run on Apple GPU hardware.
+The iOS-only MetalBackend can render the self-authored
+crates/ixr-graphics/shaders/test_triangle.metal into an offscreen BGRA8 target.
+It can upload tightly packed BGRA8 pixels, read pixels back to CPU memory, and
+run validate_test_triangle to compare a center pixel with the cleared corner.
+The readback path is capped at 16 MiB. The GPU command buffer is completed
+before the renderer reads its output. This is not an on-screen demo and is not
+considered device-validated until executed on Apple GPU hardware.
 
 ## Roadmap
 
