@@ -75,9 +75,11 @@
 - Note: the current IXRP prototype is not an adapter for the upstream game's actual archive formats.
 
 ## Phase 5 — Memory Budget & Device Integration
-- [ ] Define a configurable device memory budget with an iOS-safe ceiling.
-- [ ] Track runtime, resource, graphics and transient allocations.
-- [ ] Add cache-pressure response, eviction and telemetry.
+- [x] Add a cloneable atomic MemoryBudget with live/peak/available counters and RAII reservations.
+- [x] Connect ChunkCache to a shared budget; account for insert, replacement, LRU eviction, clear and explicit evict_to.
+- [ ] Define and measure a configurable device memory ceiling and safety reserve on iPhone 12 mini.
+- [ ] Connect decompression, runtime and Metal allocations to the shared budget.
+- [ ] Add iOS memory-pressure callbacks and runtime telemetry.
 - [ ] Build/install a native iOS app shell on iPhone 12 mini.
 - [ ] Run CPU, graphics, resource and memory stress tests on-device.
 - [ ] Record crashes, thermal behavior and frame pacing; set realistic next-device targets.
