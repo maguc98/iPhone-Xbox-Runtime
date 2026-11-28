@@ -433,6 +433,47 @@ mod tests {
     }
 
     #[test]
+    fn texture_and_buffer_reservations_share_budget_and_release_independently() {
+        let budget = MemoryBudget::new(256);
+        let device = GraphicsDevice::new(TestBackend::default(), budget.clone());
+        let texture = device.create_texture(texture(4, 4, 1)).unwrap();
+        let buffer = device
+            .create_buffer(BufferDescriptor {
+                length: 192,
+                usage: BufferUsage::Storage,
+            })
+            .unwrap();
+
+        assert_eq!(texture.size_bytes(), 64);
+        assert_eq!(buffer.size_bytes(), 192);
+        assert_eq!(budget.used_bytes(), 256);
+
+        drop(buffer);
+        assert_eq!(budget.used_bytes(), 64);
+        drop(texture);
+        assert_eq!(budget.used_bytes(), 0);
+    }
+
+    #[test]
+    fn rejected_second_gpu_allocation_preserves_first_live_reservation() {
+        let budget = MemoryBudget::new(96);
+        let device = GraphicsDevice::new(TestBackend::default(), budget.clone());
+        let texture = device.create_texture(texture(4, 4, 1)).unwrap();
+
+        let error = device
+            .create_buffer(BufferDescriptor {
+                length: 33,
+                usage: BufferUsage::Storage,
+            })
+            .unwrap_err();
+
+        assert!(matches!(error, GraphicsError::BudgetExceeded(_)));
+        assert_eq!(budget.used_bytes(), 64);
+        drop(texture);
+        assert_eq!(budget.used_bytes(), 0);
+    }
+
+    #[test]
     fn invalid_buffer_is_rejected_before_reservation() {
         let budget = MemoryBudget::new(64);
         let device = GraphicsDevice::new(TestBackend::default(), budget.clone());
