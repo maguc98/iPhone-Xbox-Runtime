@@ -3,7 +3,8 @@
 **Experimental native iOS ARM64 runtime and compatibility research project.**
 
 IXR explores a native iOS runtime architecture for studying x86-64 execution,
-resource streaming, memory budgeting, and graphics translation. The loader now\nconnects bounded file-backed reads with the budgeted LRU cache. The initial
+resource streaming, memory budgeting, and graphics translation. The loader now
+connects bounded file-backed reads with the budgeted LRU cache. The initial
 target device is the **iPhone 12 mini (A14, 4 GB RAM)**.
 
 > **Status:** Research prototype. The repository contains a bounded x86-64
@@ -35,7 +36,16 @@ target device is the **iPhone 12 mini (A14, 4 GB RAM)**.
 - **IXR Platform iOS:** iOS integration and app-facing bridge.
 - **IXR App:** Swift/SwiftUI test shell.
 
-## Bounded resource streaming\n\nThe loader exposes a cache-aware range-read helper over the file-backed IXRP\nreader. Reads use caller-owned output buffers, report cache hits, and remain\nsuccessful when cache pressure prevents retaining the requested chunk. Cache\ncopy insertion reserves shared MemoryBudget capacity before allocating the\ncache-owned copy. This integration uses the self-authored IXRP research format;\nit is not a commercial game archive parser.\n\n## iOS Metal hardware probe
+## Bounded resource streaming
+
+The loader exposes a cache-aware range-read helper over the file-backed IXRP
+reader. Reads use caller-owned output buffers, report cache hits, and remain
+successful when cache pressure prevents retaining the requested chunk. Cache
+copy insertion reserves shared MemoryBudget capacity before allocating the
+cache-owned copy. This integration uses the self-authored IXRP research format;
+it is not a commercial game archive parser.
+
+## iOS Metal hardware probe
 
 A standalone SwiftUI app is now present at `ios/MetalProbe`. It renders an
 offscreen triangle using Metal, waits for GPU completion, and reports GPU name,
@@ -44,7 +54,13 @@ native iOS Metal API independently; it is not bridged to the Rust backend.
 GitHub Actions builds this probe for the iOS Simulator. Device execution still
 requires installing/signing it on an iPhone.
 
-## Bounded resource pipeline\n\nThe runtime can own file-backed IXRP package readers. Opening a package charges its index and a conservative estimate of retained hash-map storage to the runtime-wide memory budget. The package reader supports bounded chunk reads into a fixed decompression workspace and a caller-supplied decoder callback. Runtime shutdown drops package readers and releases their metadata reservations. The current package format is an IXR research fixture only; no GTA archive format or production game codec is implemented.\n\n## Current graphics diagnostic
+## Bounded resource pipeline
+
+The runtime can own file-backed IXRP package readers and charge index metadata to its shared memory budget. A pure-Rust zlib-wrapped DEFLATE decoder and stored-chunk path decode into fixed budgeted workspaces. Validated in-memory chunk tables describe contiguous encoded and decoded ranges; the loader schedules only chunks intersecting a requested decoded range and caches decoded chunks in the budgeted LRU. Runtime shutdown releases package readers and their metadata reservations. The serialized package format is still IXRP v1 without an on-disk chunk-table representation, and no GTA archive format or GTA-specific codec is implemented.
+
+The CPU probe can also execute a small raw x86-64 program stored as one IXRP resource while Runtime is running. It caps code at 64 KiB, reserves code and guest-memory bytes before allocation, and returns a compact register report. This is an interpreter fixture path, not a Windows process loader or commercial-game runtime.
+
+## Current graphics diagnostic
 
 The iOS-only MetalBackend can render the self-authored
 crates/ixr-graphics/shaders/test_triangle.metal into an offscreen BGRA8 target.
