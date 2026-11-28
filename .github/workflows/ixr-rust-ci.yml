@@ -2,7 +2,7 @@ name: IXR Rust CI
 
 on:
   push:
-    branches: [main]
+    branches: [main, phase4/file-backed-resource-streaming]
   pull_request:
     branches: [main]
   workflow_dispatch:
