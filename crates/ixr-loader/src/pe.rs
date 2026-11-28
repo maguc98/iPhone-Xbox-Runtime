@@ -43,6 +43,8 @@ pub enum PeError {
     OverlappingRawSections { first: usize, second: usize },
     InvalidDataDirectoryCount { count: u32, available: usize },
     InvalidEntryPoint { address: u32 },
+    InvalidDataDirectoryRange { index: u32 },
+    DataDirectoryNotFileBacked { index: u32 },
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -80,6 +82,19 @@ impl PeSection {
     }
 }
 
+/// RVA and byte length of one PE data directory.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct PeDataDirectory {
+    pub virtual_address: u32,
+    pub size: u32,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub struct RelocationReport {
+    pub applied: u32,
+    pub skipped_absolute: u32,
+}
+
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct Pe32PlusImage<'a> {
     file: &'a [u8],
@@ -92,6 +107,8 @@ pub struct Pe32PlusImage<'a> {
     pub size_of_image: u32,
     pub size_of_headers: u32,
     pub sections: Vec<PeSection>,
+    pub import_directory: Option<PeDataDirectory>,
+    pub base_relocation_directory: Option<PeDataDirectory>,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -99,6 +116,11 @@ pub enum PeMapError {
     GuestBaseMismatch { expected: u64, actual: u64 },
     GuestMemoryTooSmall { required: usize, available: usize },
     GuestMemory(GuestMemoryError),
+    MissingRelocationDirectory,
+    MalformedRelocationBlock { offset: usize },
+    UnsupportedRelocationType { kind: u16 },
+    RelocationTargetOutOfImage { rva: u32 },
+    RelocationAddressOverflow { rva: u32 },
 }
 
 impl From<GuestMemoryError> for PeMapError {
@@ -106,9 +128,7 @@ impl From<GuestMemoryError> for PeMapError {
 }
 
 impl<'a> Pe32PlusImage<'a> {
-    /// Maps a validated image into one zero-initialized guest memory region.
-    /// The guest allocation must start at the PE preferred ImageBase and cover
-    /// SizeOfImage. Raw section bytes are copied; virtual tails remain zero.
+    /// Maps at the preferred ImageBase. No relocation is required.
     pub fn map_into(&self, memory: &mut GuestMemory) -> Result<(), PeMapError> {
         if memory.base_address() != self.image_base {
             return Err(PeMapError::GuestBaseMismatch {
@@ -116,6 +136,17 @@ impl<'a> Pe32PlusImage<'a> {
                 actual: memory.base_address(),
             });
         }
+        self.map_into_at(memory).map(|_| ())
+    }
+
+    /// Maps the PE image at the base of the supplied GuestMemory.
+    ///
+    /// If the requested base differs from ImageBase, the relocation directory
+    /// must be present and every relocation must be a supported AMD64 DIR64
+    /// entry (ABSOLUTE padding entries are ignored). Relocation metadata is
+    /// fully validated before guest memory is modified.
+    pub fn map_into_at(&self, memory: &mut GuestMemory) -> Result<RelocationReport, PeMapError> {
+        let load_base = memory.base_address();
         let required = usize::try_from(self.size_of_image).map_err(|_| {
             PeMapError::GuestMemoryTooSmall { required: usize::MAX, available: memory.size() }
         })?;
@@ -125,12 +156,15 @@ impl<'a> Pe32PlusImage<'a> {
                 available: memory.size(),
             });
         }
+        load_base.checked_add(u64::from(self.size_of_image))
+            .ok_or(PeMapError::GuestMemoryTooSmall { required, available: memory.size() })?;
 
-        memory.fill(self.image_base, required, 0)?;
+        let patches = self.build_relocation_patches(load_base)?;
+        memory.fill(load_base, required, 0)?;
         let header_len = usize::try_from(self.size_of_headers).map_err(|_| {
             PeMapError::GuestMemoryTooSmall { required: usize::MAX, available: memory.size() }
         })?;
-        memory.write(self.image_base, &self.file[..header_len])?;
+        memory.write(load_base, &self.file[..header_len])?;
 
         for section in &self.sections {
             if section.raw_size == 0 { continue; }
@@ -140,11 +174,148 @@ impl<'a> Pe32PlusImage<'a> {
             let raw_len = usize::try_from(section.raw_size).map_err(|_| {
                 PeMapError::GuestMemoryTooSmall { required: usize::MAX, available: memory.size() }
             })?;
-            let raw_end = raw_start + raw_len;
-            let guest_address = self.image_base + u64::from(section.virtual_address);
+            let raw_end = raw_start.checked_add(raw_len).ok_or(
+                PeMapError::GuestMemoryTooSmall { required, available: memory.size() }
+            )?;
+            let guest_address = load_base.checked_add(u64::from(section.virtual_address)).ok_or(
+                PeMapError::GuestMemoryTooSmall { required, available: memory.size() }
+            )?;
             memory.write(guest_address, &self.file[raw_start..raw_end])?;
         }
-        Ok(())
+
+        for (rva, value) in &patches {
+            let address = load_base.checked_add(u64::from(*rva)).ok_or(
+                PeMapError::RelocationAddressOverflow { rva: *rva }
+            )?;
+            memory.write(address, &value.to_le_bytes())?;
+        }
+
+        let skipped_absolute = self.relocation_absolute_count(load_base)?;
+        Ok(RelocationReport {
+            applied: u32::try_from(patches.len()).unwrap_or(u32::MAX),
+            skipped_absolute,
+        })
+    }
+
+    pub fn import_directory(&self) -> Option<PeDataDirectory> {
+        self.import_directory
+    }
+
+    pub fn base_relocation_directory(&self) -> Option<PeDataDirectory> {
+        self.base_relocation_directory
+    }
+
+    fn rva_to_file_offset(&self, rva: u32, length: usize) -> Option<usize> {
+        let end = u64::from(rva).checked_add(u64::try_from(length).ok()?)?;
+        if end <= u64::from(self.size_of_headers) {
+            return usize::try_from(rva).ok();
+        }
+        self.sections.iter().find_map(|section| {
+            let start = u64::from(section.virtual_address);
+            let raw_end = start.checked_add(u64::from(section.raw_size))?;
+            if u64::from(rva) >= start && end <= raw_end {
+                let delta = usize::try_from(u64::from(rva) - start).ok()?;
+                usize::try_from(section.raw_offset).ok()?.checked_add(delta)
+            } else {
+                None
+            }
+        })
+    }
+
+    fn build_relocation_patches(&self, load_base: u64) -> Result<Vec<(u32, u64)>, PeMapError> {
+        if load_base == self.image_base {
+            return Ok(Vec::new());
+        }
+        let directory = self.base_relocation_directory
+            .ok_or(PeMapError::MissingRelocationDirectory)?;
+        let offset = self.rva_to_file_offset(
+            directory.virtual_address,
+            usize::try_from(directory.size).unwrap_or(usize::MAX),
+        ).ok_or(PeMapError::MalformedRelocationBlock { offset: 0 })?;
+        let end = offset.checked_add(directory.size as usize)
+            .ok_or(PeMapError::MalformedRelocationBlock { offset })?;
+        let bytes = self.file.get(offset..end)
+            .ok_or(PeMapError::MalformedRelocationBlock { offset })?;
+
+        let delta = i128::from(load_base) - i128::from(self.image_base);
+        let mut patches = Vec::new();
+        let mut cursor = 0usize;
+        while cursor < bytes.len() {
+            let remaining = bytes.len() - cursor;
+            if remaining < 8 {
+                return Err(PeMapError::MalformedRelocationBlock { offset: cursor });
+            }
+            let page_rva = u32_at(bytes, cursor)
+                .map_err(|_| PeMapError::MalformedRelocationBlock { offset: cursor })?;
+            let block_size = u32_at(bytes, cursor + 4)
+                .map_err(|_| PeMapError::MalformedRelocationBlock { offset: cursor + 4 })? as usize;
+            if page_rva % 0x1000 != 0 || block_size < 8 || block_size % 2 != 0
+                || block_size > remaining
+            {
+                return Err(PeMapError::MalformedRelocationBlock { offset: cursor });
+            }
+            let entries = (block_size - 8) / 2;
+            for index in 0..entries {
+                let entry_offset = cursor + 8 + index * 2;
+                let entry = u16_at(bytes, entry_offset)
+                    .map_err(|_| PeMapError::MalformedRelocationBlock { offset: entry_offset })?;
+                let kind = entry >> 12;
+                let within_page = u32::from(entry & 0x0fff);
+                match kind {
+                    0 => {}
+                    10 => {
+                        let target_rva = page_rva.checked_add(within_page)
+                            .ok_or(PeMapError::RelocationTargetOutOfImage { rva: page_rva })?;
+                        if u64::from(target_rva) + 8 > u64::from(self.size_of_image) {
+                            return Err(PeMapError::RelocationTargetOutOfImage { rva: target_rva });
+                        }
+                        let value_offset = self.rva_to_file_offset(target_rva, 8)
+                            .ok_or(PeMapError::RelocationTargetOutOfImage { rva: target_rva })?;
+                        let original = u64_at(self.file, value_offset)
+                            .map_err(|_| PeMapError::RelocationTargetOutOfImage { rva: target_rva })?;
+                        let relocated = i128::from(original) + delta;
+                        if !(0..=i128::from(u64::MAX)).contains(&relocated) {
+                            return Err(PeMapError::RelocationAddressOverflow { rva: target_rva });
+                        }
+                        patches.push((target_rva, relocated as u64));
+                    }
+                    other => return Err(PeMapError::UnsupportedRelocationType { kind: other }),
+                }
+            }
+            cursor += block_size;
+        }
+        Ok(patches)
+    }
+
+    fn relocation_absolute_count(&self, load_base: u64) -> Result<u32, PeMapError> {
+        if load_base == self.image_base { return Ok(0); }
+        let directory = self.base_relocation_directory
+            .ok_or(PeMapError::MissingRelocationDirectory)?;
+        let offset = self.rva_to_file_offset(directory.virtual_address, directory.size as usize)
+            .ok_or(PeMapError::MalformedRelocationBlock { offset: 0 })?;
+        let end = offset.checked_add(directory.size as usize)
+            .ok_or(PeMapError::MalformedRelocationBlock { offset })?;
+        let bytes = self.file.get(offset..end)
+            .ok_or(PeMapError::MalformedRelocationBlock { offset })?;
+        let mut cursor = 0usize;
+        let mut count = 0u32;
+        while cursor < bytes.len() {
+            if bytes.len() - cursor < 8 {
+                return Err(PeMapError::MalformedRelocationBlock { offset: cursor });
+            }
+            let size = u32_at(bytes, cursor + 4)
+                .map_err(|_| PeMapError::MalformedRelocationBlock { offset: cursor + 4 })? as usize;
+            if size < 8 || size % 2 != 0 || size > bytes.len() - cursor {
+                return Err(PeMapError::MalformedRelocationBlock { offset: cursor });
+            }
+            for index in 0..((size - 8) / 2) {
+                let entry = u16_at(bytes, cursor + 8 + index * 2)
+                    .map_err(|_| PeMapError::MalformedRelocationBlock { offset: cursor + 8 + index * 2 })?;
+                if entry >> 12 == 0 { count = count.saturating_add(1); }
+            }
+            cursor += size;
+        }
+        Ok(count)
     }
 
     pub fn section_for_rva(&self, rva: u32) -> Option<(usize, &PeSection)> {
@@ -344,6 +515,31 @@ pub fn parse_pe32_plus(bytes: &[u8]) -> Result<Pe32PlusImage<'_>, PeError> {
         sections.push(section);
     }
 
+    let read_directory = |index: u32| -> Result<Option<PeDataDirectory>, PeError> {
+        if directory_count <= index { return Ok(None); }
+        let entry_offset = OPTIONAL_HEADER_FIXED_SIZE
+            .checked_add(index as usize * 8).ok_or(PeError::OffsetOverflow)?;
+        let virtual_address = u32_at(optional, entry_offset)?;
+        let size = u32_at(optional, entry_offset + 4)?;
+        if virtual_address == 0 && size == 0 { return Ok(None); }
+        let end = u64::from(virtual_address) + u64::from(size);
+        if virtual_address == 0 || size == 0 || end > u64::from(size_of_image) {
+            return Err(PeError::InvalidDataDirectoryRange { index });
+        }
+        let header_backed = end <= u64::from(size_of_headers);
+        let section_backed = sections.iter().any(|section| {
+            let start = u64::from(section.virtual_address);
+            let raw_end = start + u64::from(section.raw_size);
+            u64::from(virtual_address) >= start && end <= raw_end
+        });
+        if !header_backed && !section_backed {
+            return Err(PeError::DataDirectoryNotFileBacked { index });
+        }
+        Ok(Some(PeDataDirectory { virtual_address, size }))
+    };
+    let import_directory = read_directory(1)?;
+    let base_relocation_directory = read_directory(5)?;
+
     if entry_point_rva != 0 {
         let executable_entry = sections.iter().any(|section| {
             section.is_executable()
@@ -366,6 +562,8 @@ pub fn parse_pe32_plus(bytes: &[u8]) -> Result<Pe32PlusImage<'_>, PeError> {
         size_of_image,
         size_of_headers,
         sections,
+        import_directory,
+        base_relocation_directory,
     })
 }
 
@@ -453,6 +651,8 @@ mod tests {
         put_u32(&mut bytes, OPTIONAL_OFFSET + 56, 0x2000);
         put_u32(&mut bytes, OPTIONAL_OFFSET + 60, HEADERS_SIZE as u32);
         put_u32(&mut bytes, OPTIONAL_OFFSET + 108, 16);
+        put_u32(&mut bytes, OPTIONAL_OFFSET + 112 + 8, 0x1040);
+        put_u32(&mut bytes, OPTIONAL_OFFSET + 112 + 12, 0x20);
 
         let section = SECTION_TABLE_OFFSET;
         bytes[section..section + 8].copy_from_slice(b".text\0\0\0");
@@ -473,6 +673,11 @@ mod tests {
         assert_eq!(image.entry_point_rva, 0x1000);
         assert_eq!(image.image_base, 0x1_4000_0000);
         assert_eq!(image.sections.len(), 1);
+        assert_eq!(image.import_directory(), Some(PeDataDirectory {
+            virtual_address: 0x1040,
+            size: 0x20,
+        }));
+        assert_eq!(image.base_relocation_directory(), None);
         assert_eq!(image.sections[0].name_bytes(), b".text");
         assert!(image.sections[0].is_executable());
         assert_eq!(image.section_for_rva(0x1100).unwrap().0, 0);
@@ -601,6 +806,90 @@ mod tests {
                 available: 16,
             })
         );
+    }
+
+    fn relocation_fixture() -> Vec<u8> {
+        let mut bytes = valid_fixture();
+        bytes.resize(0x600, 0);
+        put_u16(&mut bytes, PE_OFFSET + 4 + 2, 2);
+        put_u32(&mut bytes, OPTIONAL_OFFSET + 56, 0x3000);
+        put_u32(&mut bytes, OPTIONAL_OFFSET + 112 + 5 * 8, 0x2000);
+        put_u32(&mut bytes, OPTIONAL_OFFSET + 112 + 5 * 8 + 4, 12);
+
+        let text_pointer = RAW_OFFSET + 0x10;
+        put_u64(&mut bytes, text_pointer, 0x1_4000_1234);
+
+        let second = SECTION_TABLE_OFFSET + SECTION_HEADER_SIZE;
+        bytes[second..second + 8].copy_from_slice(b".reloc\0\0");
+        put_u32(&mut bytes, second + 8, 0x200);
+        put_u32(&mut bytes, second + 12, 0x2000);
+        put_u32(&mut bytes, second + 16, 0x200);
+        put_u32(&mut bytes, second + 20, 0x400);
+        put_u32(&mut bytes, second + 36, 0x4200_0040);
+
+        put_u32(&mut bytes, 0x400, 0x1000);
+        put_u32(&mut bytes, 0x404, 12);
+        put_u16(&mut bytes, 0x408, 0xA010);
+        put_u16(&mut bytes, 0x40A, 0x0000);
+        bytes
+    }
+
+    #[test]
+    fn rebases_image_using_dir64_and_skips_absolute_padding() {
+        let file = relocation_fixture();
+        let image = parse_pe32_plus(&file).unwrap();
+        let load_base = image.image_base + 0x10_0000;
+        let budget = MemoryBudget::new(0x3000);
+        let mut memory = GuestMemory::try_new(&budget, load_base, 0x3000).unwrap();
+
+        let report = image.map_into_at(&mut memory).unwrap();
+        let mut relocated = [0u8; 8];
+        memory.read(load_base + 0x1010, &mut relocated).unwrap();
+        assert_eq!(u64::from_le_bytes(relocated), load_base + 0x1234);
+        assert_eq!(report, RelocationReport { applied: 1, skipped_absolute: 1 });
+    }
+
+    #[test]
+    fn rebasing_without_relocation_directory_is_rejected_before_memory_changes() {
+        let file = valid_fixture();
+        let image = parse_pe32_plus(&file).unwrap();
+        let load_base = image.image_base + 0x10_0000;
+        let budget = MemoryBudget::new(0x2000);
+        let mut memory = GuestMemory::try_new(&budget, load_base, 0x2000).unwrap();
+        memory.fill(load_base, 0x2000, 0xCC).unwrap();
+
+        assert_eq!(image.map_into_at(&mut memory), Err(PeMapError::MissingRelocationDirectory));
+        assert!(memory.as_slice().iter().all(|byte| *byte == 0xCC));
+    }
+
+    #[test]
+    fn unsupported_relocation_type_is_rejected_before_mapping() {
+        let mut file = relocation_fixture();
+        put_u16(&mut file, 0x408, 0x3010);
+        let image = parse_pe32_plus(&file).unwrap();
+        let load_base = image.image_base + 0x10_0000;
+        let budget = MemoryBudget::new(0x3000);
+        let mut memory = GuestMemory::try_new(&budget, load_base, 0x3000).unwrap();
+        memory.fill(load_base, 0x3000, 0xCC).unwrap();
+
+        assert_eq!(image.map_into_at(&mut memory),
+            Err(PeMapError::UnsupportedRelocationType { kind: 3 }));
+        assert!(memory.as_slice().iter().all(|byte| *byte == 0xCC));
+    }
+
+    #[test]
+    fn rejects_invalid_directory_ranges_and_unbacked_directories() {
+        let mut file = valid_fixture();
+        put_u32(&mut file, OPTIONAL_OFFSET + 112 + 8, 0x1FF0);
+        put_u32(&mut file, OPTIONAL_OFFSET + 112 + 12, 0x40);
+        assert_eq!(parse_pe32_plus(&file),
+            Err(PeError::InvalidDataDirectoryRange { index: 1 }));
+
+        let mut file = valid_fixture();
+        put_u32(&mut file, OPTIONAL_OFFSET + 112 + 8, 0x1800);
+        put_u32(&mut file, OPTIONAL_OFFSET + 112 + 12, 0x100);
+        assert_eq!(parse_pe32_plus(&file),
+            Err(PeError::DataDirectoryNotFileBacked { index: 1 }));
     }
 
     #[test]
