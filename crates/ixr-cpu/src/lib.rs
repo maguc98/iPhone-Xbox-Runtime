@@ -1418,6 +1418,83 @@ mod tests {
     }
 
     #[test]
+    fn arithmetic_and_compare_instructions_support_guest_memory_destinations() {
+        let mut state = CpuState::new();
+        assert!(state.set_register(Register::RBX, 0x2101));
+        assert!(state.set_register(Register::AL, 1));
+        assert!(state.set_register(Register::CX, 2));
+        assert!(state.set_register(Register::EDX, 0x8000_0000));
+        assert!(state.write_memory(0x2101, &[0x7F, 0, 1, 0, 0, 0, 0, 0]));
+
+        // add byte ptr [rbx],al ; sub word ptr [rbx+2],cx ; cmp dword ptr [rbx+4],edx ; ret
+        let code = [
+            0x00, 0x03,
+            0x66, 0x29, 0x4B, 0x02,
+            0x39, 0x53, 0x04,
+            0xC3,
+        ];
+        let result = execute_x86_64(&code, state, 8).unwrap();
+        assert_eq!(result.memory()[0x2101], 0x80);
+        assert_eq!(&result.memory()[0x2103..0x2105], &[0xFF, 0xFF]);
+        // CMP is non-destructive. 0xFFFF_FF80 - 0x8000_0000 is positive,
+        // so the sign and carry flags are both clear.
+        assert_eq!(
+            &result.memory()[0x2105..0x2109],
+            &[0, 0, 0, 0]
+        );
+
+        // Isolate the byte ADD flags (signed 0x7F + 1 => 0x80, signed overflow).
+        let mut add_state = CpuState::new();
+        assert!(add_state.set_register(Register::RBX, 0x2101));
+        assert!(add_state.set_register(Register::AL, 1));
+        assert!(add_state.write_memory(0x2101, &[0x7F]));
+        let add = execute_x86_64(&[0x00, 0x03, 0xC3], add_state, 4).unwrap();
+        assert!(add.sign);
+        assert!(add.overflow);
+        assert!(!add.carry);
+        assert!(!add.zero);
+
+        // A 16-bit borrow must set CF at the operation width.
+        let mut sub_state = CpuState::new();
+        assert!(sub_state.set_register(Register::RBX, 0x2201));
+        assert!(sub_state.set_register(Register::CX, 2));
+        assert!(sub_state.write_memory(0x2201, &[1, 0]));
+        let sub = execute_x86_64(&[0x66, 0x29, 0x0B, 0xC3], sub_state, 4).unwrap();
+        assert_eq!(&sub.memory()[0x2201..0x2203], &[0xFF, 0xFF]);
+        assert!(sub.carry);
+        assert!(sub.sign);
+    }
+
+    #[test]
+    fn logic_and_test_instructions_support_guest_memory_destinations() {
+        let mut state = CpuState::new();
+        assert!(state.set_register(Register::RBX, 0x2301));
+        assert!(state.set_register(Register::EAX, 0x0F0F_00FF));
+        assert!(state.write_memory(0x2301, &[
+            0xFF, 0x00, 0xFF, 0x00,
+            0x01, 0x00, 0x00, 0x00,
+            0xAA, 0x55, 0xAA, 0x55,
+        ]));
+
+        // and dword ptr [rbx],eax ; or dword ptr [rbx+4],1
+        // xor dword ptr [rbx+8],eax ; test dword ptr [rbx+8],eax ; ret
+        let code = [
+            0x21, 0x03,
+            0x83, 0x4B, 0x04, 0x01,
+            0x31, 0x43, 0x08,
+            0x85, 0x43, 0x08,
+            0xC3,
+        ];
+        let result = execute_x86_64(&code, state, 12).unwrap();
+        assert_eq!(&result.memory()[0x2301..0x2305], &[0xFF, 0x00, 0x0F, 0x00]);
+        assert_eq!(&result.memory()[0x2305..0x2309], &[0x01, 0x00, 0x00, 0x00]);
+        assert_eq!(&result.memory()[0x2309..0x230D], &[0x55, 0x55, 0xA5, 0x55]);
+        // TEST must not modify the memory operand and this value has nonzero
+        // overlap with EAX, so ZF remains clear.
+        assert!(!result.zero);
+    }
+
+    #[test]
     fn scalar_guest_memory_mov_supports_all_gpr_widths_at_unaligned_addresses() {
         let mut state = CpuState::new();
         assert!(state.set_register(Register::RBX, 0x1001));
