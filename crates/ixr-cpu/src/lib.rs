@@ -847,6 +847,18 @@ pub fn execute_x86_64(
                 write_gpr_register(&mut state, instruction.op0_register(), value);
                 state.rip = next_ip;
             }
+            Mnemonic::Mov if instruction.op0_kind() == OpKind::Memory => {
+                let size = instruction.memory_size().size() as usize;
+                if !matches!(size, 1 | 2 | 4 | 8) {
+                    return Err(CpuError::UnsupportedInstruction { ip, mnemonic });
+                }
+                let width = (size * 8) as u8;
+                let value = read_gpr_operand(&state, &instruction, 1, width)
+                    .ok_or(CpuError::UnsupportedInstruction { ip, mnemonic })?;
+                let address = memory_address(&state, &instruction, ip)?;
+                store_gpr_memory(&mut state, ip, address, size, value)?;
+                state.rip = next_ip;
+            }
             Mnemonic::Mov
                 if instruction.op0_kind() == OpKind::Memory
                     && instruction.op1_kind() == OpKind::Register =>
@@ -1177,6 +1189,17 @@ pub fn execute_x86_64(
                 } else {
                     state.rip = next_ip;
                 }
+            }
+            Mnemonic::Push
+                if matches!(
+                    instruction.op0_kind(),
+                    OpKind::Immediate8to64 | OpKind::Immediate32to64
+                ) =>
+            {
+                let value = read_gpr_operand(&state, &instruction, 0, 64)
+                    .ok_or(CpuError::UnsupportedInstruction { ip, mnemonic })?;
+                push_u64(&mut state, ip, value)?;
+                state.rip = next_ip;
             }
             Mnemonic::Push if instruction.op0_kind() == OpKind::Register => {
                 let Some(src) = register_index(instruction.op0_register()) else {
