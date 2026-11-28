@@ -323,7 +323,8 @@ pub fn execute_x86_64(
                     return Err(CpuError::UnsupportedInstruction { ip, mnemonic });
                 };
                 let address = memory_address(&state, &instruction, ip)?;
-                store_u64(&mut state, ip, address, state.gpr[src])?;
+                let value = state.gpr[src];
+                store_u64(&mut state, ip, address, value)?;
                 state.rip = next_ip;
             }
             Mnemonic::Mov if instruction.op0_kind() == OpKind::Register => {
