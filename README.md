@@ -47,12 +47,25 @@ it is not a commercial game archive parser.
 
 ## iOS Metal hardware probe
 
-A standalone SwiftUI app is now present at `ios/MetalProbe`. It renders an
-offscreen triangle using Metal, waits for GPU completion, and reports GPU name,
-corner/center BGRA pixels, and command status. This app currently probes the
-native iOS Metal API independently; it is not bridged to the Rust backend.
-GitHub Actions builds this probe for the iOS Simulator. Device execution still
-requires installing/signing it on an iPhone.
+A standalone SwiftUI app is present at `ios/MetalProbe` and is bridged through
+C ABI to the persistent Rust Runtime and its Runtime-owned `GraphicsDevice<MetalBackend>`.
+The app can start/stop Runtime, run an offscreen Metal triangle diagnostic,
+and retain/release a GPU texture and storage buffer through shared-budget RAII
+reservations.
+
+The 64×64 Rust-to-Metal triangle diagnostic has been reported pixel-verified on
+an iPhone 12 mini (Apple A14 GPU): clear pixel BGRA8 `[23, 14, 9, 255]`,
+center pixel `[228, 196, 91, 255]`. Its temporary 16 KiB budget reservation
+returned to zero after readback. This validates that diagnostic path on that
+device; it does not establish sustained rendering performance or game
+compatibility.
+
+The next retained-resource probe allocates a 256×256 RGBA8 sampled texture
+(262,144 estimated payload bytes) and a 64 KiB storage buffer (65,536 bytes),
+then exposes an explicit release action. This new allocate/release path still
+requires a fresh signed build and on-device verification. Budget numbers are
+logical payload estimates; Metal row padding, metadata, and driver-private
+allocations are not measured.
 
 ## Bounded resource pipeline
 
