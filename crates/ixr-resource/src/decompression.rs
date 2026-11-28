@@ -203,6 +203,28 @@ mod tests {
     }
 
     #[test]
+    fn reusing_a_workspace_clears_the_previous_output_tail() {
+        let budget = MemoryBudget::new(16);
+        let mut workspace = DecompressionWorkspace::try_new(&budget, 4, 12).unwrap();
+
+        let first = workspace
+            .decode(0, |_, output| {
+                output[..6].copy_from_slice(b"secret");
+                Ok::<usize, ()>(6)
+            })
+            .unwrap();
+        assert_eq!(first, b"secret");
+
+        let second = workspace
+            .decode(0, |_, output| {
+                output[..3].copy_from_slice(b"new");
+                Ok::<usize, ()>(6)
+            })
+            .unwrap();
+        assert_eq!(second, b"new\\0\\0\\0");
+    }
+
+    #[test]
     fn rejects_input_length_beyond_the_preallocated_buffer() {
         let budget = MemoryBudget::new(16);
         let mut workspace = DecompressionWorkspace::try_new(&budget, 4, 12).unwrap();
