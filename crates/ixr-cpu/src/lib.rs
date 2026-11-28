@@ -1427,6 +1427,46 @@ pub fn execute_x86_64(
                 divide_gpr_pair(&mut state, divisor, width, mnemonic == Mnemonic::Idiv, ip)?;
                 state.rip = next_ip;
             }
+            Mnemonic::Mul | Mnemonic::Imul
+                if instruction.op_count() == 1
+                    && matches!(instruction.op0_kind(), OpKind::Register | OpKind::Memory) =>
+            {
+                let (source, width) = read_gpr_source(&state, &instruction, 0, ip)?;
+                if !matches!(width, 8 | 16 | 32 | 64) {
+                    return Err(CpuError::UnsupportedInstruction { ip, mnemonic });
+                }
+                let accumulator = accumulator_register(width)
+                    .ok_or(CpuError::UnsupportedInstruction { ip, mnemonic })?;
+                let (_, high_register) = division_register_pair(width)
+                    .ok_or(CpuError::UnsupportedInstruction { ip, mnemonic })?;
+                let accumulator_value = read_gpr_register(&state, accumulator)
+                    .ok_or(CpuError::UnsupportedInstruction { ip, mnemonic })?;
+                let mask = width_mask(width);
+                let (low_result, high_result, overflow) = if mnemonic == Mnemonic::Mul {
+                    let product =
+                        u128::from(accumulator_value & mask) * u128::from(source & mask);
+                    let low = (product & u128::from(mask)) as u64;
+                    let high = ((product >> width) & u128::from(mask)) as u64;
+                    (low, high, high != 0)
+                } else {
+                    let lhs_signed = sign_extend(accumulator_value, width) as i64 as i128;
+                    let rhs_signed = sign_extend(source, width) as i64 as i128;
+                    let product = lhs_signed * rhs_signed;
+                    let bits = product as u128;
+                    let low = (bits & u128::from(mask)) as u64;
+                    let high = ((bits >> width) & u128::from(mask)) as u64;
+                    let min = -(1_i128 << (width - 1));
+                    let max = (1_i128 << (width - 1)) - 1;
+                    (low, high, product < min || product > max)
+                };
+                write_gpr_register(&mut state, accumulator, low_result);
+                write_gpr_register(&mut state, high_register, high_result);
+                state.carry = overflow;
+                state.overflow = overflow;
+                // Other arithmetic flags are undefined for MUL/IMUL and
+                // remain unchanged in this bounded interpreter.
+                state.rip = next_ip;
+            }
             Mnemonic::Imul
                 if instruction.op0_kind() == OpKind::Register
                     && matches!(instruction.op_count(), 2 | 3) =>
