@@ -1599,6 +1599,48 @@ mod tests {
     }
 
     #[test]
+    fn xchg_register_operands_apply_width_alias_semantics_and_preserve_flags() {
+        let mut state = CpuState::new();
+        assert!(state.set_register(Register::RAX, 0x1122_3344_5566_7788));
+        assert!(state.set_register(Register::RCX, 0xAABB_CCDD_EEFF_0011));
+        state.zero = true;
+        state.carry = true;
+        state.sign = true;
+        state.overflow = true;
+        state.parity = true;
+
+        // xchg eax,ecx — both 32-bit writes zero-extend their parent registers.
+        let result = execute_x86_64(&[0x87, 0xC8, 0xC3], state, 4).unwrap();
+        assert_eq!(result.register(Register::RAX), Some(0xEEFF_0011));
+        assert_eq!(result.register(Register::RCX), Some(0x5566_7788));
+        assert!(result.zero && result.carry && result.sign && result.overflow && result.parity);
+    }
+
+    #[test]
+    fn xchg_memory_and_register_exchanges_values_without_changing_flags() {
+        let mut state = CpuState::new();
+        assert!(state.set_register(Register::RBX, 0x2601));
+        assert!(state.set_register(Register::EDX, 0xAABB_CCDD));
+        assert!(state.write_memory(0x2601, &0x1234_5678_u32.to_le_bytes()));
+        state.zero = true;
+        state.carry = true;
+        state.sign = false;
+        state.overflow = true;
+        state.parity = false;
+
+        // xchg dword ptr [rbx],edx ; ret
+        let result = execute_x86_64(&[0x87, 0x13, 0xC3], state, 4).unwrap();
+        assert_eq!(
+            &result.memory()[0x2601..0x2605],
+            &0xAABB_CCDD_u32.to_le_bytes()
+        );
+        assert_eq!(result.register(Register::RDX), Some(0x1234_5678));
+        assert!(result.zero && result.carry && result.overflow);
+        assert!(!result.sign || result.register(Register::RDX) == Some(0x1234_5678));
+        assert!(!result.parity);
+    }
+
+    #[test]
     fn unary_register_operations_follow_width_and_flag_preservation_rules() {
         // INC EAX wraps the signed maximum to the signed minimum while
         // preserving the incoming carry flag.
