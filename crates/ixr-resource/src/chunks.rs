@@ -466,20 +466,23 @@ mod tests {
 
     #[test]
     fn serialized_chunk_table_rejects_discontinuous_ranges() {
-        let budget = MemoryBudget::new(1024);
-        let source = ChunkTable::try_new(&budget, ResourceId(9), 12, 20, &descriptors()).unwrap();
+        let source_budget = MemoryBudget::new(1024);
+        let source = ChunkTable::try_new(
+            &source_budget, ResourceId(9), 12, 20, &descriptors(),
+        ).unwrap();
         let mut encoded = vec![0u8; source.serialized_len().unwrap()];
         source.write_serialized(&mut encoded).unwrap();
         let second = SERIALIZED_CHUNK_TABLE_HEADER_SIZE + SERIALIZED_CHUNK_DESCRIPTOR_SIZE;
         encoded[second..second + 8].copy_from_slice(&9u64.to_le_bytes());
 
+        let parse_budget = MemoryBudget::new(1024);
         assert!(matches!(
-            ChunkTable::parse_serialized(&budget, &encoded),
+            ChunkTable::parse_serialized(&parse_budget, &encoded),
             Err(ChunkTableFormatError::Table(
                 ChunkTableError::CompressedRangesNotContiguous { index: 1, .. }
             )),
         ));
-        assert_eq!(budget.used_bytes(), 0);
+        assert_eq!(parse_budget.used_bytes(), 0);
     }
 
     #[test]
