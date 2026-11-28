@@ -108,3 +108,12 @@
 - [ ] Implement a persistent guest address space, decoded/chunked executable resource mapping, and Windows x64 ABI/process semantics.
 - [x] Attach the Metal backend lifetime to the persistent Runtime handle and share its MemoryBudget.
 - [ ] Add recoverable initialization errors, structured logs and diagnostics.
+
+## Phase 9 — RPF9 Header Inspection Bridge (Synthetic Probe)
+- [x] Expose the conservative 64-byte RPF9 header recognizer through the iOS C ABI.
+- [x] Copy the validated raw header to a caller-provided fixed-size buffer; report raw bytes only, without guessed field names.
+- [x] Add C ABI regression tests for valid, truncated, invalid-magic, null-input and undersized-output cases.
+- [x] Add an iPhone UI probe using self-authored synthetic bytes to exercise the Rust parser through Swift → C ABI → Rust and verify the returned bytes.
+- [ ] Run the RPF9 Header Probe on the iPhone 12 mini and capture the report.
+- [ ] Acquire a lawful, reproducible public or user-authorized sample and document provenance/hash before any archive-region inventory work.
+- [ ] Reconcile field conflicts against verified fixtures; no TOC parsing, decryption, key recovery, or proprietary asset decoding is included.
