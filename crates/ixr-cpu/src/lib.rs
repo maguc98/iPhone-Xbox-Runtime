@@ -909,6 +909,43 @@ pub fn execute_x86_64(
                 store_xmm_memory(&mut state, ip, address, &value)?;
                 state.rip = next_ip;
             }
+            Mnemonic::Punpcklbw
+            | Mnemonic::Punpcklwd
+            | Mnemonic::Punpckldq
+            | Mnemonic::Punpcklqdq
+            | Mnemonic::Punpckhbw
+            | Mnemonic::Punpckhwd
+            | Mnemonic::Punpckhdq
+            | Mnemonic::Punpckhqdq
+                if instruction.op0_kind() == OpKind::Register =>
+            {
+                let Some(dst) = xmm_index(instruction.op0_register()) else {
+                    return Err(CpuError::UnsupportedInstruction { ip, mnemonic });
+                };
+                let rhs = read_xmm_operand(&state, &instruction, ip)?;
+                let (lane_width, high_half) = match mnemonic {
+                    Mnemonic::Punpcklbw => (1_usize, false),
+                    Mnemonic::Punpcklwd => (2, false),
+                    Mnemonic::Punpckldq => (4, false),
+                    Mnemonic::Punpcklqdq => (8, false),
+                    Mnemonic::Punpckhbw => (1, true),
+                    Mnemonic::Punpckhwd => (2, true),
+                    Mnemonic::Punpckhdq => (4, true),
+                    Mnemonic::Punpckhqdq => (8, true),
+                    _ => unreachable!(),
+                };
+                let source_half_start = if high_half { 8 } else { 0 };
+                let old_lhs = state.xmm[dst];
+                for lane in 0..(8 / lane_width) {
+                    let source_offset = source_half_start + lane * lane_width;
+                    let output_offset = lane * lane_width * 2;
+                    state.xmm[dst][output_offset..output_offset + lane_width]
+                        .copy_from_slice(&old_lhs[source_offset..source_offset + lane_width]);
+                    state.xmm[dst][output_offset + lane_width..output_offset + lane_width * 2]
+                        .copy_from_slice(&rhs[source_offset..source_offset + lane_width]);
+                }
+                state.rip = next_ip;
+            }
             Mnemonic::Pcmpeqb | Mnemonic::Pcmpeqw | Mnemonic::Pcmpeqd
                 if instruction.op0_kind() == OpKind::Register =>
             {
