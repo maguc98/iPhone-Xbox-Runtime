@@ -142,6 +142,21 @@ impl MetalBackend {
         width: u32,
         height: u32,
     ) -> Result<MetalTextureReadback, BackendError> {
+        let width_usize = usize::try_from(width)
+            .map_err(|_| BackendError::new("readback width does not fit in memory address space"))?;
+        let height_usize = usize::try_from(height)
+            .map_err(|_| BackendError::new("readback height does not fit in memory address space"))?;
+        let byte_count = width_usize
+            .checked_mul(height_usize)
+            .and_then(|pixels| pixels.checked_mul(4))
+            .ok_or_else(|| BackendError::new("BGRA8 readback size overflow"))?;
+        if byte_count > MAX_DIAGNOSTIC_READBACK_BYTES {
+            return Err(BackendError::new(format!(
+                "BGRA8 CPU pixel transfer exceeds the {} MiB diagnostic limit",
+                MAX_DIAGNOSTIC_READBACK_BYTES / (1024 * 1024)
+            )));
+        }
+
         let texture = self.render_test_triangle(width, height)?;
         let pixels_bgra8 = texture.read_bgra8_pixels()?;
         Ok(MetalTextureReadback {
@@ -207,7 +222,8 @@ impl MetalTextureReadback {
             .checked_mul(self.width as usize)?
             .checked_add(x as usize)?
             .checked_mul(4)?;
-        let pixel = self.pixels_bgra8.get(offset..offset + 4)?;
+        let end = offset.checked_add(4)?;
+        let pixel = self.pixels_bgra8.get(offset..end)?;
         Some([pixel[0], pixel[1], pixel[2], pixel[3]])
     }
 }
@@ -400,6 +416,9 @@ impl GraphicsBackend for MetalBackend {
     }
 
     fn create_texture(&self, descriptor: TextureDescriptor) -> Result<Self::Texture, BackendError> {
+        descriptor
+            .estimated_size_bytes()
+            .map_err(|error| BackendError::new(error.to_string()))?;
         let pixel_format = metal_pixel_format(descriptor.format)?;
         let metal_descriptor = MetalTextureDescriptor::new();
         metal_descriptor.set_texture_type(if descriptor.array_length > 1 {
