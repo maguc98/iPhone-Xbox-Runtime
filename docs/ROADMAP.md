@@ -5,7 +5,9 @@
 - [x] Read upstream architecture/workspace/toolchain metadata.
 - [x] Identify major Windows-only assumptions and D3D12 dependency.
 - [x] Preliminary reuse/adapt/replace/blocked matrix.
-- [ ] Detailed crate/source/dependency audit.
+- [x] Review first candidate crate (`victory-pe`) source and manifest.
+- [ ] Audit candidate crate transitive dependencies and target features.
+- [ ] Inspect `victory-formats` and `victory-pipeline` candidates.
 - [ ] Audit unsafe, build scripts, architecture-specific code, and OS API assumptions.
 - [ ] Verify iOS ARM64 compilation feasibility with a reproducible portable-crate experiment.
 
