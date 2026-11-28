@@ -55,6 +55,8 @@
 - [x] Add budget-first cache copy insertion so streaming cache copies reserve shared memory before allocation.
 - [x] Add bounded stream-to-decode helper using fixed workspace buffers and caller-supplied decoder callback.
 - [x] Reserve package-index memory against shared MemoryBudget before index allocations, and release it with reader lifetime.
+- [x] Add an inspect-only RPF9 64-byte header recognizer that validates the magic and preserves raw bytes without interpreting the TOC.
+- [ ] Reconcile conflicting public RPF9 header-field descriptions against reproducible, lawfully accessible fixtures; no TOC or payload parser until field semantics are established.
 - [ ] Validate upstream format semantics against public specifications and synthetic fixtures.
 - [x] Add a codec-neutral bounded stream-to-decode API that reads one chunk into a budgeted workspace and invokes a caller-supplied decoder.
 - [x] Add a bounded zlib-wrapped DEFLATE codec using flate2's pure-Rust backend; validate invalid, truncated, trailing-input, and undersized-output cases.
