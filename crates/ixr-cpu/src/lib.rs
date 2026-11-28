@@ -828,7 +828,7 @@ fn condition(state: &CpuState, mnemonic: Mnemonic) -> Option<bool> {
 /// Execute a bounded x86-64 subset in a virtual CPU state.
 ///
 /// Supported subset:
-/// - 8/16/32/64-bit GPR MOV/ADD/ADC/SUB/SBB/CMP/AND/OR/XOR/TEST/INC/DEC/NEG/NOT/SHL/SHR/SAR/XCHG
+/// - 8/16/32/64-bit GPR MOV/ADD/ADC/SUB/SBB/CMP/AND/OR/XOR/TEST/INC/DEC/NEG/NOT/SHL/SHR/SAR/XCHG/BSWAP/BSF/BSR
 /// - Bounded guest-memory GPR MOV from registers/immediates, arithmetic/logic/unary/shift/XCHG
 /// - MOVZX/MOVSX/MOVSXD, two/three-operand signed IMUL, bounded DIV/IDIV, partial-width LEA and immediate PUSH
 /// - SSE2 XMM MOVDQU, PXOR and PADDQ (128-bit values, unaligned MOVDQU)
