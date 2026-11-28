@@ -295,28 +295,7 @@ impl<R: Read + Seek> PackageReader<R> {
         Ok(output.len())
     }
 
-    /// Reads a bounded range with an optional runtime-budgeted cache.
-    /// Cache entries are keyed by resource and offset; a cached entry is used
-    /// only when its length exactly matches the requested range. Cache failure
-    /// never fails the underlying file read.
-    pub fn read_range_cached(
-        &mut self,
-        cache: &mut super::ChunkCache,
-        id: ResourceId,
-        relative_offset: u64,
-        output: &mut [u8],
-    ) -> Result<usize, StreamError> {
-        if let Some(cached) = cache.get(id, relative_offset) {
-            if cached.len() == output.len() {
-                output.copy_from_slice(cached);
-                return Ok(output.len());
-            }
-        }
 
-        let read = self.read_range(id, relative_offset, output)?;
-        let _ = cache.insert_copy(id, relative_offset, output);
-        Ok(read)
-    }
 }
 
 impl PackageReader<File> {
@@ -371,29 +350,6 @@ mod tests {
         assert_eq!(reader.read_range(ResourceId(7), 2, &mut output).unwrap(), 3);
         assert_eq!(&output, b"cde");
         assert_eq!(reader.resource_count(), 1);
-    }
-
-    #[test]
-    fn cached_range_reads_reuse_payload_and_obey_budget() {
-        use ixr_memory::MemoryBudget;
-
-        let bytes = package(&[(7, b"abcdefgh")]);
-        let mut reader = PackageReader::from_reader(Cursor::new(bytes)).unwrap();
-        let budget = MemoryBudget::new(8);
-        let mut cache = super::super::ChunkCache::with_budget(8, budget.clone());
-        let mut output = [0u8; 4];
-
-        assert_eq!(reader.read_range_cached(&mut cache, ResourceId(7), 2, &mut output).unwrap(), 4);
-        assert_eq!(&output, b"cdef");
-        assert_eq!(cache.entry_count(), 1);
-        assert_eq!(cache.used_bytes(), 4);
-        assert_eq!(budget.used_bytes(), 4);
-
-        output.fill(0);
-        assert_eq!(reader.read_range_cached(&mut cache, ResourceId(7), 2, &mut output).unwrap(), 4);
-        assert_eq!(&output, b"cdef");
-        assert_eq!(cache.entry_count(), 1);
-        assert_eq!(budget.used_bytes(), 4);
     }
 
     #[test]
