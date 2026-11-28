@@ -18,6 +18,8 @@ IXRRuntimeHandle *ixr_runtime_create(void);
 int32_t ixr_runtime_start(IXRRuntimeHandle *handle, char *message_out, size_t message_capacity);
 int32_t ixr_runtime_stop(IXRRuntimeHandle *handle, char *message_out, size_t message_capacity);
 int32_t ixr_runtime_status(const IXRRuntimeHandle *handle, char *message_out, size_t message_capacity);
+int32_t ixr_runtime_open_package(IXRRuntimeHandle *handle, const char *path, uint32_t *package_index_out, char *message_out, size_t message_capacity);
+int32_t ixr_runtime_read_resource_range(IXRRuntimeHandle *handle, uint32_t package_index, uint64_t resource_id, uint64_t relative_offset, uint8_t *output_buffer, size_t output_capacity, char *message_out, size_t message_capacity);
 void ixr_runtime_destroy(IXRRuntimeHandle *handle);
 #ifdef __cplusplus
 }
