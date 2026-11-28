@@ -2254,6 +2254,59 @@ mod tests {
     }
 
     #[test]
+    fn punpck_low_high_interleave_each_integer_lane_width() {
+        let lhs: [u8; 16] = core::array::from_fn(|index| index as u8);
+        let rhs: [u8; 16] = core::array::from_fn(|index| (index + 16) as u8);
+        for (opcode, lane_width, high_half) in [
+            (0x60_u8, 1_usize, false),
+            (0x61, 2, false),
+            (0x62, 4, false),
+            (0x6C, 8, false),
+            (0x68, 1, true),
+            (0x69, 2, true),
+            (0x6A, 4, true),
+            (0x6D, 8, true),
+        ] {
+            let mut state = CpuState::new();
+            assert!(state.set_xmm_register(Register::XMM0, lhs));
+            assert!(state.set_xmm_register(Register::XMM1, rhs));
+            let code = [0x66, 0x0F, opcode, 0xC1, 0xC3];
+            let result = execute_x86_64(&code, state, 4).unwrap();
+            let actual = result.xmm_register(Register::XMM0).unwrap();
+            let mut expected = [0_u8; 16];
+            let half_start = if high_half { 8 } else { 0 };
+            for lane in 0..(8 / lane_width) {
+                let src = half_start + lane * lane_width;
+                let out = lane * lane_width * 2;
+                expected[out..out + lane_width]
+                    .copy_from_slice(&lhs[src..src + lane_width]);
+                expected[out + lane_width..out + lane_width * 2]
+                    .copy_from_slice(&rhs[src..src + lane_width]);
+            }
+            assert_eq!(actual, expected, "PUNPCK opcode {opcode:#04x}");
+        }
+    }
+
+    #[test]
+    fn punpck_memory_source_uses_a_bounded_128bit_read() {
+        let lhs: [u8; 16] = core::array::from_fn(|index| index as u8);
+        let rhs: [u8; 16] = core::array::from_fn(|index| (index + 16) as u8);
+        let mut state = CpuState::new();
+        assert!(state.set_register(Register::RBX, 0x3701));
+        assert!(state.set_xmm_register(Register::XMM0, lhs));
+        assert!(state.write_memory(0x3701, &rhs));
+        // punpcklqdq xmm0,[rbx]
+        let result = execute_x86_64(&[0x66, 0x0F, 0x6C, 0x03, 0xC3], state, 4).unwrap();
+        assert_eq!(
+            result.xmm_register(Register::XMM0),
+            Some([
+                0, 1, 2, 3, 4, 5, 6, 7,
+                16, 17, 18, 19, 20, 21, 22, 23
+            ])
+        );
+    }
+
+    #[test]
     fn pcmpeqb_pcmpeqw_and_pcmpeqd_generate_lane_masks() {
         let mut byte_state = CpuState::new();
         let lhs = [1_u8, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14, 15, 16];
