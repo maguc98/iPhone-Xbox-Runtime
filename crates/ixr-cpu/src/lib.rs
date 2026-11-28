@@ -1497,12 +1497,13 @@ mod tests {
         let result = execute_x86_64(&code, state, 8).unwrap();
         assert_eq!(result.memory()[0x2101], 0x80);
         assert_eq!(&result.memory()[0x2103..0x2105], &[0xFF, 0xFF]);
-        // CMP is non-destructive. 0xFFFF_FF80 - 0x8000_0000 is positive,
-        // so the sign and carry flags are both clear.
-        assert_eq!(
-            &result.memory()[0x2105..0x2109],
-            &[0, 0, 0, 0]
-        );
+        // CMP is non-destructive. 0x00000000 - 0x80000000 wraps to
+        // 0x80000000, setting CF, SF and OF at the 32-bit operation width.
+        assert_eq!(&result.memory()[0x2105..0x2109], &[0, 0, 0, 0]);
+        assert!(result.carry);
+        assert!(result.sign);
+        assert!(result.overflow);
+        assert!(!result.zero);
 
         // Isolate the byte ADD flags (signed 0x7F + 1 => 0x80, signed overflow).
         let mut add_state = CpuState::new();
