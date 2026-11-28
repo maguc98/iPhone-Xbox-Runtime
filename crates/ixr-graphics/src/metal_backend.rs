@@ -16,13 +16,15 @@ use crate::{
 #[derive(Debug)]
 pub struct MetalBackend {
     device: Device,
+    command_queue: metal::CommandQueue,
 }
 
 impl MetalBackend {
     pub fn new() -> Result<Self, BackendError> {
         let device = Device::system_default()
             .ok_or_else(|| BackendError::new("Metal is unavailable on this device"))?;
-        Ok(Self { device })
+        let command_queue = device.new_command_queue();
+        Ok(Self { device, command_queue })
     }
 
     pub fn device(&self) -> &Device {
@@ -31,6 +33,19 @@ impl MetalBackend {
 
     pub fn name(&self) -> String {
         self.device.name().to_string()
+    }
+
+    /// Returns the native command queue used by this backend.
+    pub fn command_queue(&self) -> &metal::CommandQueue {
+        &self.command_queue
+    }
+
+    /// Submits an empty command buffer and waits for completion.
+    /// This is a minimal command-submission smoke test, not rendering.
+    pub fn submit_empty_command_buffer(&self) {
+        let command_buffer = self.command_queue.new_command_buffer();
+        command_buffer.commit();
+        command_buffer.wait_until_completed();
     }
 }
 
