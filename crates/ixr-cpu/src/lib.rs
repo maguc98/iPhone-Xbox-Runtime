@@ -4,7 +4,7 @@
 //! compatibility layer. It implements a small instruction subset entirely in
 //! safe Rust so guest semantics can be tested before selecting a larger engine.
 //!
-//! Implemented: partial-width GPR moves, arithmetic, logic, unary operations and XCHG, bounded memory,
+//! Implemented: partial-width GPR moves, arithmetic, logic, unary/shift operations and XCHG, bounded memory,
 //! basic SSE2 XMM operations (MOVDQU/PXOR/PADDQ), NOP, branches, CALL/RET,
 //! PUSH/POP and LEAVE. Calls and stack operations use RSP in bounded guest
 //! memory. Full ISA coverage, AVX/AVX2, Windows ABI, exceptions, and generated
@@ -594,8 +594,9 @@ fn shift_gpr_result(
     if count == 0 {
         return Ok(lhs);
     }
-    // CF is architecturally undefined for counts >= operand width on these
-    // narrow shifts. Reject that case rather than inventing flag semantics.
+    // OF is architecturally undefined for multi-bit shifts; this bounded
+    // interpreter normalizes it to false for deterministic test behavior.
+    // CF is also undefined for counts >= operand width, so reject those cases.
     if count >= width {
         return Err(CpuError::UnsupportedInstruction { ip, mnemonic });
     }
@@ -693,8 +694,8 @@ fn condition(state: &CpuState, mnemonic: Mnemonic) -> Option<bool> {
 /// Execute a bounded x86-64 subset in a virtual CPU state.
 ///
 /// Supported subset:
-/// - 8/16/32/64-bit GPR MOV/ADD/SUB/CMP/AND/OR/XOR/TEST/INC/DEC/NEG/NOT/XCHG
-/// - 8/16/32/64-bit guest-memory GPR MOV/arithmetic/logic/unary/XCHG with bounds checks
+/// - 8/16/32/64-bit GPR MOV/ADD/SUB/CMP/AND/OR/XOR/TEST/INC/DEC/NEG/NOT/SHL/SHR/SAR/XCHG
+/// - 8/16/32/64-bit guest-memory GPR MOV/arithmetic/logic/unary/shift/XCHG with bounds checks
 /// - MOVZX/MOVSX/MOVSXD, plus 64-bit LEA
 /// - SSE2 XMM MOVDQU, PXOR and PADDQ (128-bit values, unaligned MOVDQU)
 /// - NOP, direct JMP/Jcc, JRCXZ, LOOP/LOOPE/LOOPNE
