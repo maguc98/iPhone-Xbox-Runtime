@@ -221,7 +221,7 @@ mod tests {
                 Ok::<usize, ()>(6)
             })
             .unwrap();
-        assert_eq!(second, b"new\\0\\0\\0");
+        assert_eq!(second, &[b'n', b'e', b'w', 0, 0, 0]);
     }
 
     #[test]
