@@ -78,7 +78,9 @@
 - [x] Add a cloneable atomic MemoryBudget with live/peak/available counters and RAII reservations.
 - [x] Connect ChunkCache to a shared budget; account for insert, replacement, LRU eviction, clear and explicit evict_to.
 - [ ] Define and measure a configurable device memory ceiling and safety reserve on iPhone 12 mini.
-- [ ] Connect decompression, runtime and Metal allocations to the shared budget.
+- [x] Add a budgeted, fixed-capacity decompression workspace for compressed input and decoded output buffers, with overflow/budget/allocation checks and bounded decoder output.
+- [ ] Integrate a concrete codec and stream chunks from PackageReader into the workspace.
+- [ ] Connect runtime and Metal allocations to the shared budget.
 - [ ] Add iOS memory-pressure callbacks and runtime telemetry.
 - [ ] Build/install a native iOS app shell on iPhone 12 mini.
 - [ ] Run CPU, graphics, resource and memory stress tests on-device.
