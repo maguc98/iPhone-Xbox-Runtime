@@ -235,6 +235,53 @@ fn register_index(register: Register) -> Option<usize> {
     (slice.width == 64 && slice.shift == 0).then_some(slice.index)
 }
 
+fn read_gpr_source(
+    state: &CpuState,
+    instruction: &iced_x86::Instruction,
+    operand: u32,
+    ip: u64,
+) -> Result<(u64, u8), CpuError> {
+    match instruction.op_kind(operand) {
+        OpKind::Register => {
+            let register = instruction.op_register(operand);
+            let Some(slice) = gpr_slice(register) else {
+                return Err(CpuError::UnsupportedInstruction {
+                    ip,
+                    mnemonic: instruction.mnemonic(),
+                });
+            };
+            let value = read_gpr_register(state, register)
+                .ok_or(CpuError::UnsupportedInstruction {
+                    ip,
+                    mnemonic: instruction.mnemonic(),
+                })?;
+            Ok((value, slice.width))
+        }
+        OpKind::Memory => {
+            let size = instruction.memory_size().size() as usize;
+            if !matches!(size, 1 | 2 | 4 | 8) {
+                return Err(CpuError::UnsupportedInstruction {
+                    ip,
+                    mnemonic: instruction.mnemonic(),
+                });
+            }
+            let address = memory_address(state, instruction, ip)?;
+            Ok((load_gpr_memory(state, ip, address, size)?, (size * 8) as u8))
+        }
+        _ => Err(CpuError::UnsupportedInstruction {
+            ip,
+            mnemonic: instruction.mnemonic(),
+        }),
+    }
+}
+
+fn sign_extend(value: u64, source_width: u8) -> u64 {
+    let mask = width_mask(source_width);
+    let value = value & mask;
+    let sign_bit = 1_u64 << (source_width - 1);
+    if value & sign_bit != 0 { value | !mask } else { value }
+}
+
 fn read_gpr_operand(
     state: &CpuState,
     instruction: &iced_x86::Instruction,
@@ -641,6 +688,32 @@ pub fn execute_x86_64(
                 };
                 let address = memory_address(&state, &instruction, ip)?;
                 state.gpr[dst] = address;
+                state.rip = next_ip;
+            }
+            Mnemonic::Movzx | Mnemonic::Movsx | Mnemonic::Movsxd
+                if instruction.op0_kind() == OpKind::Register =>
+            {
+                let Some(dst) = gpr_slice(instruction.op0_register()) else {
+                    return Err(CpuError::UnsupportedInstruction { ip, mnemonic });
+                };
+                let (source, source_width) =
+                    read_gpr_source(&state, &instruction, 1, ip)?;
+                let valid_width = match mnemonic {
+                    Mnemonic::Movsxd => source_width == 32 && dst.width == 64,
+                    Mnemonic::Movzx | Mnemonic::Movsx => {
+                        matches!(source_width, 8 | 16) && source_width < dst.width
+                    }
+                    _ => false,
+                };
+                if !valid_width {
+                    return Err(CpuError::UnsupportedInstruction { ip, mnemonic });
+                }
+                let value = if matches!(mnemonic, Mnemonic::Movsx | Mnemonic::Movsxd) {
+                    sign_extend(source, source_width)
+                } else {
+                    source & width_mask(source_width)
+                };
+                write_gpr_register(&mut state, instruction.op0_register(), value);
                 state.rip = next_ip;
             }
             Mnemonic::Mov
