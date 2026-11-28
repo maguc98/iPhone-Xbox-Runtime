@@ -1423,6 +1423,30 @@ mod tests {
     }
 
     #[test]
+    fn lea_supports_32_and_16bit_destination_aliases() {
+        let mut dword_state = CpuState::new();
+        assert!(dword_state.set_register(Register::RAX, 0x1122_3344_5566_7788));
+        assert!(dword_state.set_register(Register::RBX, 0x1000));
+        assert!(dword_state.set_register(Register::RCX, 3));
+        // lea eax,[rbx+rcx*4+0x20] — writing EAX clears RAX's upper half.
+        let dword = execute_x86_64(&[0x8D, 0x44, 0x8B, 0x20, 0xC3], dword_state, 4).unwrap();
+        assert_eq!(dword.register(Register::RAX), Some(0x102C));
+
+        let mut word_state = CpuState::new();
+        assert!(word_state.set_register(Register::RAX, 0x1122_3344_5566_7788));
+        assert!(word_state.set_register(Register::RBX, 0x1000));
+        assert!(word_state.set_register(Register::RCX, 3));
+        // lea ax,[rbx+rcx*2+8] — only AX is replaced.
+        let word = execute_x86_64(
+            &[0x66, 0x8D, 0x44, 0x4B, 0x08, 0xC3],
+            word_state,
+            4,
+        )
+        .unwrap();
+        assert_eq!(word.rax(), 0x1122_3344_5566_100E);
+    }
+
+    #[test]
     fn lea_calculates_scaled_index_effective_address() {
         // lea rdx,[rbx+rcx*4+0x20]
         let code = [
