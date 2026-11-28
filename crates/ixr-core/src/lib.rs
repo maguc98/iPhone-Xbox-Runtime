@@ -5,7 +5,10 @@
 //! platform graphics device to the iOS bridge. It is not a game loader.
 
 use ixr_cpu::{execute_x86_64, CpuError, CpuState, DEFAULT_MEMORY_SIZE};
+use ixr_loader::{read_decoded_range_cached, CachedDecodeError, DecodedRangeRead};
 use ixr_memory::{MemoryBudget, ReserveError};
+use ixr_resource::chunks::{ChunkDescriptor, ChunkTable, ChunkTableError};
+use ixr_resource::decompression::{DecompressionWorkspace, WorkspaceError};
 use ixr_resource::stream::{PackageReader, StreamError};
 use ixr_resource::ChunkCache;
 use std::fs::File;
@@ -69,6 +72,11 @@ pub enum RuntimeError {
     GuestProgramTooLarge { bytes: u64, maximum: usize },
     AllocationFailed { bytes: usize },
     PackageIndexOutOfBounds { index: usize },
+    ChunkTable(ChunkTableError),
+    Workspace(WorkspaceError),
+    Loader(CachedDecodeError),
+    ChunkTableIndexOutOfBounds { index: usize },
+    ChunkTablePackageMismatch { table_index: usize, package_index: usize },
 }
 
 impl core::fmt::Display for RuntimeError {
@@ -83,6 +91,11 @@ impl core::fmt::Display for RuntimeError {
             Self::GuestProgramTooLarge { bytes, maximum } => write!(f, "guest program is {bytes} bytes; maximum is {maximum}"),
             Self::AllocationFailed { bytes } => write!(f, "could not allocate {bytes} bytes for guest execution"),
             Self::PackageIndexOutOfBounds { index } => write!(f, "runtime package index {index} does not exist"),
+            Self::ChunkTable(error) => write!(f, "invalid resource chunk table: {error}"),
+            Self::Workspace(error) => write!(f, "resource workspace initialization failed: {error}"),
+            Self::Loader(error) => write!(f, "resource chunk loading failed: {error:?}"),
+            Self::ChunkTableIndexOutOfBounds { index } => write!(f, "runtime chunk table index {index} does not exist"),
+            Self::ChunkTablePackageMismatch { table_index, package_index } => write!(f, "chunk table {table_index} does not belong to package {package_index}"),
         }
     }
 }
@@ -145,6 +158,12 @@ pub struct GuestExecutionReport {
     pub rax: u64,
 }
 
+#[derive(Debug)]
+struct RuntimeChunkTable {
+    package_index: usize,
+    table: ChunkTable,
+}
+
 /// Bootstrap-owned state. Platform graphics ownership is added by the iOS layer.
 #[derive(Debug)]
 pub struct Runtime {
@@ -153,6 +172,7 @@ pub struct Runtime {
     memory_budget: Option<MemoryBudget>,
     resource_cache: Option<ChunkCache>,
     packages: Vec<PackageReader<File>>,
+    chunk_tables: Vec<RuntimeChunkTable>,
 }
 
 impl Runtime {
@@ -163,6 +183,7 @@ impl Runtime {
             memory_budget: None,
             resource_cache: None,
             packages: Vec::new(),
+            chunk_tables: Vec::new(),
         }
     }
 
@@ -199,6 +220,72 @@ impl Runtime {
     /// Mutable access to a runtime-owned package reader for bounded chunk reads.
     pub fn package_reader_mut(&mut self, index: usize) -> Option<&mut PackageReader<File>> {
         self.packages.get_mut(index)
+    }
+
+    pub fn chunk_table_count(&self) -> usize { self.chunk_tables.len() }
+
+    /// Validates and registers in-memory chunk metadata for a resource in an
+    /// already-open package. The table's descriptor allocation is reserved
+    /// against the same Runtime-wide memory budget as the package and cache.
+    pub fn register_chunk_table(
+        &mut self,
+        package_index: usize,
+        resource_id: ixr_resource::ResourceId,
+        decoded_size: u64,
+        descriptors: &[ChunkDescriptor],
+    ) -> Result<usize, RuntimeError> {
+        if !matches!(self.status.state, RuntimeState::Ready | RuntimeState::Running) {
+            return Err(RuntimeError::InvalidTransition {
+                from: self.status.state, to: RuntimeState::Ready,
+            });
+        }
+        let package = self.packages.get(package_index)
+            .ok_or(RuntimeError::PackageIndexOutOfBounds { index: package_index })?;
+        let entry = package.entry(resource_id).map_err(RuntimeError::ResourceStream)?;
+        let budget = self.memory_budget.as_ref().ok_or(RuntimeError::InvalidTransition {
+            from: self.status.state, to: RuntimeState::Ready,
+        })?;
+        let table = ChunkTable::try_new(budget, resource_id, entry.size, decoded_size, descriptors)
+            .map_err(RuntimeError::ChunkTable)?;
+        self.chunk_tables.push(RuntimeChunkTable { package_index, table });
+        Ok(self.chunk_tables.len() - 1)
+    }
+
+    /// Loads an arbitrary decoded range through the Runtime-owned package,
+    /// chunk table, fixed workspace, and shared LRU cache.
+    pub fn load_decoded_range(
+        &mut self,
+        package_index: usize,
+        table_index: usize,
+        decoded_offset: u64,
+        output: &mut [u8],
+    ) -> Result<DecodedRangeRead, RuntimeError> {
+        if !matches!(self.status.state, RuntimeState::Ready | RuntimeState::Running) {
+            return Err(RuntimeError::InvalidTransition {
+                from: self.status.state, to: RuntimeState::Ready,
+            });
+        }
+        let runtime_table = self.chunk_tables.get(table_index)
+            .ok_or(RuntimeError::ChunkTableIndexOutOfBounds { index: table_index })?;
+        if runtime_table.package_index != package_index {
+            return Err(RuntimeError::ChunkTablePackageMismatch { table_index, package_index });
+        }
+        let budget = self.memory_budget.as_ref().ok_or(RuntimeError::InvalidTransition {
+            from: self.status.state, to: RuntimeState::Ready,
+        })?.clone();
+        let mut workspace = DecompressionWorkspace::try_new(
+            &budget,
+            runtime_table.table.max_compressed_chunk_size(),
+            runtime_table.table.max_decoded_chunk_size(),
+        ).map_err(RuntimeError::Workspace)?;
+        let reader = self.packages.get_mut(package_index)
+            .ok_or(RuntimeError::PackageIndexOutOfBounds { index: package_index })?;
+        let cache = self.resource_cache.as_mut().ok_or(RuntimeError::InvalidTransition {
+            from: self.status.state, to: RuntimeState::Ready,
+        })?;
+        read_decoded_range_cached(
+            reader, cache, &runtime_table.table, decoded_offset, &mut workspace, output,
+        ).map_err(RuntimeError::Loader)
     }
 
     /// Executes a raw x86-64 validation program stored as one IXRP resource.
@@ -310,6 +397,7 @@ impl Runtime {
 
     pub fn stop(&mut self) -> Result<(), RuntimeError> {
         self.status.transition(RuntimeState::Stopped)?;
+        self.chunk_tables.clear();
         self.packages.clear();
         self.resource_cache = None;
         self.memory_budget = None;
@@ -445,6 +533,74 @@ mod tests {
         runtime.stop().unwrap();
         assert_eq!(runtime.package_count(), 0);
         assert_eq!(budget.used_bytes(), 0);
+        drop(runtime);
+        std::fs::remove_file(path).unwrap();
+    }
+
+    #[test]
+    fn runtime_loads_decoded_ranges_through_owned_chunk_table_and_lru_cache() {
+        use ixr_resource::chunks::{ChunkDescriptor, ResourceCodec};
+
+        const ZLIB_HELLO: [u8; 28] = [
+            0x78, 0xda, 0xf3, 0x48, 0xcd, 0xc9, 0xc9, 0x57, 0x48, 0x2b, 0xca, 0xcf,
+            0x55, 0xf0, 0x8c, 0x08, 0x52, 0xa8, 0xca, 0xc9, 0x4c, 0x52, 0x04, 0x00,
+            0x49, 0xc9, 0x06, 0xce,
+        ];
+        let path = temporary_package_file_with_payload(&ZLIB_HELLO);
+        let mut runtime = Runtime::new(RuntimeConfig {
+            memory_budget_bytes: 1024, resource_cache_bytes: 64,
+        });
+        runtime.bootstrap().unwrap();
+        let budget = runtime.memory_budget().unwrap().clone();
+        let package_index = runtime.open_package(&path).unwrap();
+        let table_index = runtime.register_chunk_table(
+            package_index,
+            ixr_resource::ResourceId(7),
+            20,
+            &[ChunkDescriptor {
+                compressed_offset: 0, compressed_size: ZLIB_HELLO.len() as u32,
+                decoded_offset: 0, decoded_size: 20, codec: ResourceCodec::Zlib,
+            }],
+        ).unwrap();
+        assert_eq!(runtime.chunk_table_count(), 1);
+
+        let mut output = [0u8; 8];
+        let first = runtime.load_decoded_range(package_index, table_index, 6, &mut output).unwrap();
+        assert_eq!(&output, b"from IXR");
+        assert_eq!(first, DecodedRangeRead { bytes_read: 8, cache_hits: 0, cache_insertions: 1 });
+
+        output.fill(0);
+        let second = runtime.load_decoded_range(package_index, table_index, 6, &mut output).unwrap();
+        assert_eq!(&output, b"from IXR");
+        assert_eq!(second, DecodedRangeRead { bytes_read: 8, cache_hits: 1, cache_insertions: 0 });
+        assert!(budget.used_bytes() > 0);
+
+        runtime.stop().unwrap();
+        assert_eq!(runtime.chunk_table_count(), 0);
+        assert_eq!(budget.used_bytes(), 0);
+        drop(runtime);
+        std::fs::remove_file(path).unwrap();
+    }
+
+    #[test]
+    fn runtime_rejects_chunk_table_for_unknown_package_or_resource() {
+        use ixr_resource::chunks::{ChunkDescriptor, ResourceCodec};
+
+        let path = temporary_package_file();
+        let mut runtime = Runtime::new(RuntimeConfig::default());
+        runtime.bootstrap().unwrap();
+        assert!(matches!(
+            runtime.register_chunk_table(0, ixr_resource::ResourceId(7), 4, &[ChunkDescriptor {
+                compressed_offset: 0, compressed_size: 4, decoded_offset: 0, decoded_size: 4, codec: ResourceCodec::Stored,
+            }]),
+            Err(RuntimeError::PackageIndexOutOfBounds { index: 0 })
+        ));
+        let package_index = runtime.open_package(&path).unwrap();
+        assert!(matches!(
+            runtime.register_chunk_table(package_index, ixr_resource::ResourceId(99), 4, &[]),
+            Err(RuntimeError::ResourceStream(StreamError::ResourceNotFound(ixr_resource::ResourceId(99))))
+        ));
+        runtime.stop().unwrap();
         drop(runtime);
         std::fs::remove_file(path).unwrap();
     }
