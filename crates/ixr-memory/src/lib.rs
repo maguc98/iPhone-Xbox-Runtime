@@ -121,6 +121,128 @@ impl Drop for MemoryReservation {
     }
 }
 
+
+/// A bounded linear guest address space backed by a budget-reserved allocation.
+///
+/// Addresses are guest virtual addresses, never host pointers. This first
+/// implementation owns one contiguous region; page-level mapping and
+/// protection are intentionally deferred until the PE loader is integrated.
+#[derive(Debug)]
+pub struct GuestMemory {
+    base_address: u64,
+    bytes: Vec<u8>,
+    _reservation: MemoryReservation,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum GuestMemoryError {
+    AddressOverflow,
+    OutOfBounds { address: u64, length: usize },
+    AllocationFailed { bytes: usize },
+    Budget(ReserveError),
+}
+
+impl fmt::Display for GuestMemoryError {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        match self {
+            Self::AddressOverflow => f.write_str("guest address range overflow"),
+            Self::OutOfBounds { address, length } => write!(f, "guest memory range {address:#x}+{length} out of bounds"),
+            Self::AllocationFailed { bytes } => write!(f, "could not allocate {bytes} bytes for guest memory"),
+            Self::Budget(error) => write!(f, "guest memory budget reservation failed: {error}"),
+        }
+    }
+}
+impl std::error::Error for GuestMemoryError {}
+
+impl GuestMemory {
+    /// Creates a zero-filled guest region, reserving its full size before allocation.
+    pub fn try_new(budget: &MemoryBudget, base_address: u64, size: usize) -> Result<Self, GuestMemoryError> {
+        let end = base_address.checked_add(size as u64).ok_or(GuestMemoryError::AddressOverflow)?;
+        let reservation = budget.try_reserve(size).map_err(GuestMemoryError::Budget)?;
+        let mut bytes = Vec::new();
+        bytes.try_reserve_exact(size).map_err(|_| GuestMemoryError::AllocationFailed { bytes: size })?;
+        bytes.resize(size, 0);
+        Ok(Self { base_address, bytes, _reservation: reservation })
+    }
+
+    pub fn base_address(&self) -> u64 { self.base_address }
+    pub fn size(&self) -> usize { self.bytes.len() }
+    pub fn end_address(&self) -> u64 { self.base_address + self.bytes.len() as u64 }
+
+    /// Returns true when the complete range lies inside this guest region.
+    pub fn contains(&self, address: u64, length: usize) -> bool {
+        let Some(end) = address.checked_add(length as u64) else { return false; };
+        address >= self.base_address && end <= self.end_address()
+    }
+
+    fn range(&self, address: u64, length: usize) -> Result<std::ops::Range<usize>, GuestMemoryError> {
+        if !self.contains(address, length) {
+            return Err(GuestMemoryError::OutOfBounds { address, length });
+        }
+        let start = usize::try_from(address - self.base_address).map_err(|_| GuestMemoryError::AddressOverflow)?;
+        let end = start.checked_add(length).ok_or(GuestMemoryError::AddressOverflow)?;
+        Ok(start..end)
+    }
+
+    pub fn read(&self, address: u64, output: &mut [u8]) -> Result<(), GuestMemoryError> {
+        let range = self.range(address, output.len())?;
+        output.copy_from_slice(&self.bytes[range]);
+        Ok(())
+    }
+
+    pub fn write(&mut self, address: u64, input: &[u8]) -> Result<(), GuestMemoryError> {
+        let range = self.range(address, input.len())?;
+        self.bytes[range].copy_from_slice(input);
+        Ok(())
+    }
+
+    pub fn fill(&mut self, address: u64, length: usize, value: u8) -> Result<(), GuestMemoryError> {
+        let range = self.range(address, length)?;
+        self.bytes[range].fill(value);
+        Ok(())
+    }
+
+    /// Exposes read-only bytes for diagnostics and controlled loader validation.
+    pub fn as_slice(&self) -> &[u8] { &self.bytes }
+}
+
+#[cfg(test)]
+mod guest_memory_tests {
+    use super::*;
+
+    #[test]
+    fn guest_memory_reserves_budget_and_supports_checked_io() {
+        let budget = MemoryBudget::new(64);
+        let mut memory = GuestMemory::try_new(&budget, 0x1000, 32).unwrap();
+        assert_eq!(budget.used_bytes(), 32);
+        assert!(memory.contains(0x1000, 32));
+        assert!(!memory.contains(0x0fff, 1));
+        memory.write(0x1004, b"IXR").unwrap();
+        let mut output = [0; 3];
+        memory.read(0x1004, &mut output).unwrap();
+        assert_eq!(&output, b"IXR");
+        memory.fill(0x1004, 3, 0xA5).unwrap();
+        memory.read(0x1004, &mut output).unwrap();
+        assert_eq!(output, [0xA5; 3]);
+        assert!(matches!(memory.write(0x101f, b"xx"), Err(GuestMemoryError::OutOfBounds { .. })));
+        drop(memory);
+        assert_eq!(budget.used_bytes(), 0);
+    }
+
+    #[test]
+    fn guest_memory_reservation_precedes_and_limits_allocation() {
+        let budget = MemoryBudget::new(16);
+        assert!(matches!(GuestMemory::try_new(&budget, 0, 17), Err(GuestMemoryError::Budget(_))));
+        assert_eq!(budget.used_bytes(), 0);
+    }
+
+    #[test]
+    fn guest_memory_rejects_virtual_address_overflow() {
+        let budget = MemoryBudget::new(32);
+        assert!(matches!(GuestMemory::try_new(&budget, u64::MAX - 2, 8), Err(GuestMemoryError::AddressOverflow)));
+    }
+}
+
 fn reserve_inner(inner: &BudgetInner, requested_bytes: usize) -> Result<(), ReserveError> {
     let mut used = inner.used_bytes.load(Ordering::Acquire);
     loop {
