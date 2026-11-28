@@ -634,11 +634,11 @@ fn set_adc_flags_width(
     let lhs = lhs & mask;
     let rhs = rhs & mask;
     let result = result & mask;
-    let carry_value = u128::from(carry_in);
+    let carry_value = carry_in as u128;
     let full_sum = u128::from(lhs) + u128::from(rhs) + carry_value;
     let signed_lhs = sign_extend(lhs, width) as i64 as i128;
     let signed_rhs = sign_extend(rhs, width) as i64 as i128;
-    let signed_sum = signed_lhs + signed_rhs + i128::from(carry_in);
+    let signed_sum = signed_lhs + signed_rhs + carry_in as i128;
     let min = -(1_i128 << (width - 1));
     let max = (1_i128 << (width - 1)) - 1;
 
@@ -662,10 +662,10 @@ fn set_sbb_flags_width(
     let lhs = lhs & mask;
     let rhs = rhs & mask;
     let result = result & mask;
-    let subtrahend = u128::from(rhs) + u128::from(borrow_in);
+    let subtrahend = u128::from(rhs) + borrow_in as u128;
     let signed_lhs = sign_extend(lhs, width) as i64 as i128;
     let signed_rhs = sign_extend(rhs, width) as i64 as i128;
-    let signed_difference = signed_lhs - signed_rhs - i128::from(borrow_in);
+    let signed_difference = signed_lhs - signed_rhs - borrow_in as i128;
     let min = -(1_i128 << (width - 1));
     let max = (1_i128 << (width - 1)) - 1;
 
@@ -1098,13 +1098,13 @@ pub fn execute_x86_64(
                     }
                     Mnemonic::Adc => {
                         let carry_in = state.carry;
-                        let result = (u128::from(lhs) + u128::from(rhs) + u128::from(carry_in)) as u64 & mask;
+                        let result = (u128::from(lhs) + u128::from(rhs) + carry_in as u128) as u64 & mask;
                         set_adc_flags_width(&mut state, lhs, rhs, carry_in, result, width);
                         result
                     }
                     Mnemonic::Sbb => {
                         let borrow_in = state.carry;
-                        let result = lhs.wrapping_sub(rhs).wrapping_sub(u64::from(borrow_in)) & mask;
+                        let result = lhs.wrapping_sub(rhs).wrapping_sub(borrow_in as u64) & mask;
                         set_sbb_flags_width(&mut state, lhs, rhs, borrow_in, result, width);
                         result
                     }
@@ -1281,7 +1281,7 @@ pub fn execute_x86_64(
                     }
                     Mnemonic::Adc => {
                         let carry_in = state.carry;
-                        let result = (u128::from(lhs) + u128::from(rhs) + u128::from(carry_in)) as u64 & dst.mask();
+                        let result = (u128::from(lhs) + u128::from(rhs) + carry_in as u128) as u64 & dst.mask();
                         set_adc_flags_width(&mut state, lhs, rhs, carry_in, result, dst.width);
                         result
                     }
@@ -1292,7 +1292,7 @@ pub fn execute_x86_64(
                     }
                     Mnemonic::Sbb => {
                         let borrow_in = state.carry;
-                        let result = lhs.wrapping_sub(rhs).wrapping_sub(u64::from(borrow_in)) & dst.mask();
+                        let result = lhs.wrapping_sub(rhs).wrapping_sub(borrow_in as u64) & dst.mask();
                         set_sbb_flags_width(&mut state, lhs, rhs, borrow_in, result, dst.width);
                         result
                     }
@@ -2011,6 +2011,62 @@ mod tests {
         assert_eq!(result.register(Register::RAX), Some(0x1234_5678));
         assert_eq!(result.register(Register::RBX), Some(u64::MAX));
         assert_eq!(result.register(Register::RSP), Some(original_rsp));
+    }
+
+    #[test]
+    fn adc_and_sbb_register_forms_include_carry_and_borrow_inputs() {
+        // adc al,0 with AL=0xFF and CF=1 wraps to zero and generates CF.
+        let mut adc_state = CpuState::new();
+        assert!(adc_state.set_register(Register::AL, 0xFF));
+        adc_state.carry = true;
+        let adc = execute_x86_64(&[0x14, 0x00, 0xC3], adc_state, 4).unwrap();
+        assert_eq!(adc.register(Register::AL), Some(0));
+        assert!(adc.carry);
+        assert!(adc.zero);
+        assert!(!adc.overflow);
+
+        // adc eax,0 with EAX=INT32_MAX and CF=1 overflows signed 32-bit.
+        let mut adc_overflow_state = CpuState::new();
+        assert!(adc_overflow_state.set_register(Register::EAX, 0x7FFF_FFFF));
+        adc_overflow_state.carry = true;
+        let adc_overflow =
+            execute_x86_64(&[0x83, 0xD0, 0x00, 0xC3], adc_overflow_state, 4).unwrap();
+        assert_eq!(adc_overflow.register(Register::EAX), Some(0x8000_0000));
+        assert!(adc_overflow.overflow);
+        assert!(adc_overflow.sign);
+        assert!(!adc_overflow.carry);
+
+        // sbb eax,0 with EAX=0 and CF=1 yields 0xFFFFFFFF and a borrow.
+        let mut sbb_state = CpuState::new();
+        assert!(sbb_state.set_register(Register::EAX, 0));
+        sbb_state.carry = true;
+        let sbb = execute_x86_64(&[0x83, 0xD8, 0x00, 0xC3], sbb_state, 4).unwrap();
+        assert_eq!(sbb.register(Register::EAX), Some(0xFFFF_FFFF));
+        assert!(sbb.carry && sbb.sign);
+        assert!(!sbb.overflow);
+    }
+
+    #[test]
+    fn adc_and_sbb_memory_forms_write_back_carry_arithmetic() {
+        // adc byte ptr [rbx],al with 0xFF + 0 + CF => 0x00.
+        let mut adc_state = CpuState::new();
+        assert!(adc_state.set_register(Register::RBX, 0x2B01));
+        assert!(adc_state.set_register(Register::AL, 0));
+        assert!(adc_state.write_memory(0x2B01, &[0xFF]));
+        adc_state.carry = true;
+        let adc = execute_x86_64(&[0x10, 0x03, 0xC3], adc_state, 4).unwrap();
+        assert_eq!(adc.memory()[0x2B01], 0);
+        assert!(adc.carry && adc.zero);
+
+        // sbb qword ptr [rbx],rax with zero operands and CF=1 yields -1.
+        let mut sbb_state = CpuState::new();
+        assert!(sbb_state.set_register(Register::RBX, 0x2C01));
+        assert!(sbb_state.set_register(Register::RAX, 0));
+        assert!(sbb_state.write_memory(0x2C01, &[0; 8]));
+        sbb_state.carry = true;
+        let sbb = execute_x86_64(&[0x48, 0x19, 0x03, 0xC3], sbb_state, 4).unwrap();
+        assert_eq!(&sbb.memory()[0x2C01..0x2C09], &[0xFF; 8]);
+        assert!(sbb.carry && sbb.sign);
     }
 
     #[test]
