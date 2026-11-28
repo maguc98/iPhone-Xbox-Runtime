@@ -1265,9 +1265,9 @@ pub fn execute_x86_64(
             | Mnemonic::Seto
             | Mnemonic::Setp
             | Mnemonic::Sets => {
-                let value = u64::from(condition(&state, mnemonic).ok_or(
+                let value = if condition(&state, mnemonic).ok_or(
                     CpuError::UnsupportedInstruction { ip, mnemonic },
-                )?);
+                )? { 1_u64 } else { 0_u64 };
                 match instruction.op0_kind() {
                     OpKind::Register => {
                         let register = instruction.op0_register();
@@ -2092,6 +2092,57 @@ mod tests {
         assert_eq!(result.register(Register::RAX), Some(0x1234_5678));
         assert_eq!(result.register(Register::RBX), Some(u64::MAX));
         assert_eq!(result.register(Register::RSP), Some(original_rsp));
+    }
+
+    #[test]
+    fn cmovcc_moves_only_when_its_condition_is_true() {
+        let mut true_state = CpuState::new();
+        assert!(true_state.set_register(Register::EAX, 1));
+        assert!(true_state.set_register(Register::ECX, 42));
+        true_state.zero = true;
+        true_state.carry = false;
+        true_state.sign = true;
+        true_state.overflow = true;
+        true_state.parity = true;
+        // cmove eax,ecx ; ret
+        let moved = execute_x86_64(&[0x0F, 0x44, 0xC1, 0xC3], true_state, 4).unwrap();
+        assert_eq!(moved.register(Register::RAX), Some(42));
+        assert!(moved.zero && moved.sign && moved.overflow && moved.parity);
+        assert!(!moved.carry);
+
+        let mut false_state = CpuState::new();
+        assert!(false_state.set_register(Register::EAX, 7));
+        assert!(false_state.set_register(Register::ECX, 42));
+        false_state.zero = true;
+        // cmovne eax,ecx must leave EAX unchanged because ZF=1.
+        let unchanged =
+            execute_x86_64(&[0x0F, 0x45, 0xC1, 0xC3], false_state, 4).unwrap();
+        assert_eq!(unchanged.register(Register::RAX), Some(7));
+    }
+
+    #[test]
+    fn setcc_writes_one_byte_register_and_memory_destinations() {
+        let mut state = CpuState::new();
+        assert!(state.set_register(Register::RAX, 0x1122_3344_5566_7788));
+        assert!(state.set_register(Register::RBX, 0x2D01));
+        assert!(state.write_memory(0x2D01, &[0x77]));
+        state.zero = true;
+        state.carry = false;
+        state.sign = true;
+        state.overflow = true;
+        state.parity = true;
+
+        // sete al ; setne byte ptr [rbx] ; ret
+        let result = execute_x86_64(
+            &[0x0F, 0x94, 0xC0, 0x0F, 0x95, 0x03, 0xC3],
+            state,
+            8,
+        )
+        .unwrap();
+        assert_eq!(result.register(Register::RAX), Some(0x1122_3344_5566_7701));
+        assert_eq!(result.memory()[0x2D01], 0);
+        assert!(result.zero && result.sign && result.overflow && result.parity);
+        assert!(!result.carry);
     }
 
     #[test]
