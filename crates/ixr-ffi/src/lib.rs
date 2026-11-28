@@ -7,15 +7,15 @@ use core::ptr;
 #[cfg(target_os = "ios")]
 use ixr_graphics::MetalBackend;
 
-#[no_mangle]
+#[unsafe(no_mangle)]
 pub extern "C" fn ixr_ffi_abi_version() -> u32 { 1 }
 
-#[no_mangle]
+#[unsafe(no_mangle)]
 pub extern "C" fn ixr_ffi_ping() -> u32 { 0x49585231 }
 
 /// Run Rust-owned Metal validation on iOS. Call from a background thread.
 /// Returns 0 success, 1 Metal unavailable, 2 diagnostic error, 3 non-iOS.
-#[no_mangle]
+#[unsafe(no_mangle)]
 pub extern "C" fn ixr_metal_diagnostic(message_out: *mut c_char, message_capacity: usize) -> i32 {
     fn write_message(out: *mut c_char, capacity: usize, message: &str) {
         if out.is_null() || capacity == 0 { return; }
