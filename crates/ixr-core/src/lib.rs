@@ -5,7 +5,10 @@
 //! platform graphics device to the iOS bridge. It is not a game loader.
 
 use ixr_cpu::{execute_x86_64, CpuError, CpuState, DEFAULT_MEMORY_SIZE};
-use ixr_loader::{read_decoded_range_cached, CachedDecodeError, DecodedRangeRead};
+use ixr_loader::{
+    pe::{parse_pe32_plus, PeError, PeMapError},
+    read_decoded_range_cached, CachedDecodeError, DecodedRangeRead,
+};
 use ixr_memory::{GuestMemory, GuestMemoryError, MemoryBudget, ReserveError};
 use ixr_resource::chunks::{ChunkDescriptor, ChunkTable, ChunkTableError};
 use ixr_resource::decompression::{DecompressionWorkspace, WorkspaceError};
@@ -79,6 +82,9 @@ pub enum RuntimeError {
     ChunkTablePackageMismatch { table_index: usize, package_index: usize },
     GuestMemory(GuestMemoryError),
     GuestMemoryAlreadyAllocated,
+    PeImage(PeError),
+    PeMapping(PeMapError),
+    PeImageTooLarge { bytes: u32 },
 }
 
 impl core::fmt::Display for RuntimeError {
@@ -100,6 +106,9 @@ impl core::fmt::Display for RuntimeError {
             Self::ChunkTablePackageMismatch { table_index, package_index } => write!(f, "chunk table {table_index} does not belong to package {package_index}"),
             Self::GuestMemory(error) => write!(f, "guest address-space allocation failed: {error}"),
             Self::GuestMemoryAlreadyAllocated => f.write_str("runtime guest address space is already allocated"),
+            Self::PeImage(error) => write!(f, "invalid PE32+ guest image: {error:?}"),
+            Self::PeMapping(error) => write!(f, "PE32+ guest image mapping failed: {error:?}"),
+            Self::PeImageTooLarge { bytes } => write!(f, "PE32+ image size {bytes} cannot fit this host address space"),
         }
     }
 }
@@ -160,6 +169,16 @@ pub struct GuestExecutionReport {
     pub program_bytes: usize,
     pub final_instruction_pointer: u64,
     pub rax: u64,
+}
+
+/// Metadata for a PE32+ image that has been copied into Runtime-owned Guest Memory.
+/// This reports mapping only; relocations, imports, and code execution are separate stages.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct Pe32PlusLoadReport {
+    pub image_base: u64,
+    pub image_size: usize,
+    pub entry_point_rva: u32,
+    pub section_count: usize,
 }
 
 #[derive(Debug)]
@@ -225,6 +244,42 @@ impl Runtime {
 
     pub fn guest_memory(&self) -> Option<&GuestMemory> { self.guest_memory.as_ref() }
     pub fn guest_memory_mut(&mut self) -> Option<&mut GuestMemory> { self.guest_memory.as_mut() }
+
+    /// Validates and maps one AMD64 PE32+ image into Runtime-owned Guest Memory.
+    ///
+    /// Parsing occurs before allocation. The image is loaded at its preferred
+    /// ImageBase; relocation and import resolution are not performed. If mapping
+    /// fails, the newly reserved guest region is dropped and the budget restored.
+    pub fn load_pe32_plus(&mut self, bytes: &[u8]) -> Result<Pe32PlusLoadReport, RuntimeError> {
+        if !matches!(self.status.state, RuntimeState::Ready | RuntimeState::Running) {
+            return Err(RuntimeError::InvalidTransition {
+                from: self.status.state,
+                to: RuntimeState::Ready,
+            });
+        }
+
+        let image = parse_pe32_plus(bytes).map_err(RuntimeError::PeImage)?;
+        let image_size = usize::try_from(image.size_of_image)
+            .map_err(|_| RuntimeError::PeImageTooLarge { bytes: image.size_of_image })?;
+
+        self.allocate_guest_memory(image.image_base, image_size)?;
+
+        let mapping_result = match self.guest_memory.as_mut() {
+            Some(memory) => image.map_into(memory).map_err(RuntimeError::PeMapping),
+            None => Err(RuntimeError::GuestMemoryAlreadyAllocated),
+        };
+        if let Err(error) = mapping_result {
+            self.guest_memory = None;
+            return Err(error);
+        }
+
+        Ok(Pe32PlusLoadReport {
+            image_base: image.image_base,
+            image_size,
+            entry_point_rva: image.entry_point_rva,
+            section_count: image.sections.len(),
+        })
+    }
 
     pub fn resource_cache(&self) -> Option<&ChunkCache> { self.resource_cache.as_ref() }
 
@@ -524,6 +579,39 @@ mod tests {
         temporary_package_file_with_payload(b"data")
     }
 
+    fn pe32_plus_fixture() -> Vec<u8> {
+        const PE_OFFSET: usize = 0x80;
+        const OPTIONAL_OFFSET: usize = PE_OFFSET + 4 + 20;
+        const SECTION_OFFSET: usize = OPTIONAL_OFFSET + 0xf0;
+        let mut bytes = vec![0u8; 0x400];
+        bytes[0..2].copy_from_slice(b"MZ");
+        bytes[0x3c..0x40].copy_from_slice(&(PE_OFFSET as u32).to_le_bytes());
+        bytes[PE_OFFSET..PE_OFFSET + 4].copy_from_slice(b"PE\0\0");
+
+        let coff = PE_OFFSET + 4;
+        bytes[coff..coff + 2].copy_from_slice(&0x8664u16.to_le_bytes());
+        bytes[coff + 2..coff + 4].copy_from_slice(&1u16.to_le_bytes());
+        bytes[coff + 16..coff + 18].copy_from_slice(&0xf0u16.to_le_bytes());
+
+        bytes[OPTIONAL_OFFSET..OPTIONAL_OFFSET + 2].copy_from_slice(&0x020bu16.to_le_bytes());
+        bytes[OPTIONAL_OFFSET + 16..OPTIONAL_OFFSET + 20].copy_from_slice(&0x1000u32.to_le_bytes());
+        bytes[OPTIONAL_OFFSET + 24..OPTIONAL_OFFSET + 32].copy_from_slice(&0x1_4000_0000u64.to_le_bytes());
+        bytes[OPTIONAL_OFFSET + 32..OPTIONAL_OFFSET + 36].copy_from_slice(&0x1000u32.to_le_bytes());
+        bytes[OPTIONAL_OFFSET + 36..OPTIONAL_OFFSET + 40].copy_from_slice(&0x200u32.to_le_bytes());
+        bytes[OPTIONAL_OFFSET + 56..OPTIONAL_OFFSET + 60].copy_from_slice(&0x2000u32.to_le_bytes());
+        bytes[OPTIONAL_OFFSET + 60..OPTIONAL_OFFSET + 64].copy_from_slice(&0x200u32.to_le_bytes());
+        bytes[OPTIONAL_OFFSET + 108..OPTIONAL_OFFSET + 112].copy_from_slice(&16u32.to_le_bytes());
+
+        bytes[SECTION_OFFSET..SECTION_OFFSET + 8].copy_from_slice(b".text\0\0\0");
+        bytes[SECTION_OFFSET + 8..SECTION_OFFSET + 12].copy_from_slice(&0x300u32.to_le_bytes());
+        bytes[SECTION_OFFSET + 12..SECTION_OFFSET + 16].copy_from_slice(&0x1000u32.to_le_bytes());
+        bytes[SECTION_OFFSET + 16..SECTION_OFFSET + 20].copy_from_slice(&0x200u32.to_le_bytes());
+        bytes[SECTION_OFFSET + 20..SECTION_OFFSET + 24].copy_from_slice(&0x200u32.to_le_bytes());
+        bytes[SECTION_OFFSET + 36..SECTION_OFFSET + 40].copy_from_slice(&0x6000_0000u32.to_le_bytes());
+        bytes[0x200..0x400].fill(0xA5);
+        bytes
+    }
+
     #[test]
     fn runtime_owns_file_backed_packages_and_charges_the_shared_budget() {
         let path = temporary_package_file();
@@ -590,6 +678,64 @@ mod tests {
         runtime.stop().unwrap();
         assert_eq!(budget.used_bytes(), 0);
         assert!(runtime.guest_memory().is_none());
+    }
+
+    #[test]
+    fn runtime_loads_validated_pe32_plus_into_budgeted_guest_memory() {
+        let bytes = pe32_plus_fixture();
+        let mut runtime = Runtime::new(RuntimeConfig {
+            memory_budget_bytes: 0x4000,
+            resource_cache_bytes: 0x100,
+        });
+        runtime.bootstrap().unwrap();
+        let budget = runtime.memory_budget().unwrap().clone();
+
+        let report = runtime.load_pe32_plus(&bytes).unwrap();
+        assert_eq!(report.image_base, 0x1_4000_0000);
+        assert_eq!(report.image_size, 0x2000);
+        assert_eq!(report.entry_point_rva, 0x1000);
+        assert_eq!(report.section_count, 1);
+        assert_eq!(budget.used_bytes(), 0x2000);
+
+        let memory = runtime.guest_memory().unwrap();
+        assert_eq!(&memory.as_slice()[..0x200], &bytes[..0x200]);
+        assert_eq!(&memory.as_slice()[0x1000..0x1200], &bytes[0x200..0x400]);
+        assert!(memory.as_slice()[0x1200..0x1300].iter().all(|byte| *byte == 0));
+
+        runtime.stop().unwrap();
+        assert_eq!(budget.used_bytes(), 0);
+    }
+
+    #[test]
+    fn runtime_rejects_invalid_pe_before_allocating_guest_memory() {
+        let mut runtime = Runtime::new(RuntimeConfig::default());
+        runtime.bootstrap().unwrap();
+        let budget = runtime.memory_budget().unwrap().clone();
+
+        assert!(matches!(
+            runtime.load_pe32_plus(b"not a PE"),
+            Err(RuntimeError::PeImage(PeError::InvalidDosSignature))
+        ));
+        assert!(runtime.guest_memory().is_none());
+        assert_eq!(budget.used_bytes(), 0);
+    }
+
+    #[test]
+    fn runtime_enforces_shared_budget_for_pe_image_mapping() {
+        let bytes = pe32_plus_fixture();
+        let mut runtime = Runtime::new(RuntimeConfig {
+            memory_budget_bytes: 0x1000,
+            resource_cache_bytes: 0x100,
+        });
+        runtime.bootstrap().unwrap();
+        let budget = runtime.memory_budget().unwrap().clone();
+
+        assert!(matches!(
+            runtime.load_pe32_plus(&bytes),
+            Err(RuntimeError::GuestMemory(GuestMemoryError::Budget(_)))
+        ));
+        assert!(runtime.guest_memory().is_none());
+        assert_eq!(budget.used_bytes(), 0);
     }
 
     #[test]
