@@ -102,7 +102,7 @@ mod tests {
         assert_eq!(read_range(&p,e,2,&mut b).unwrap(),3); assert_eq!(&b,b"cde");
     }
     #[test] fn rejects_invalid_header_and_range() {
-        let mut p=package(); p[0]=0; assert_eq!(ResourceIndex::parse(&p),Err(ResourceError::InvalidHeader));
+        let mut p=package(); p[0]=0; assert_eq!(ResourceIndex::parse(&p).unwrap_err(),ResourceError::InvalidHeader);
         let p=package(); let e=ResourceIndex::parse(&p).unwrap().get(ResourceId(7)).unwrap(); let mut b=[0;2];
         assert_eq!(read_range(&p,e,7,&mut b),Err(ResourceError::RangeOutOfBounds));
     }
