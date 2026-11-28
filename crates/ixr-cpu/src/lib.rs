@@ -2353,6 +2353,83 @@ mod tests {
     }
 
     #[test]
+    fn packed_sse2_shifts_support_logical_arithmetic_and_overflow_counts() {
+        let mut logical_state = CpuState::new();
+        let mut words = [0_u8; 16];
+        for (lane, value) in [0x8001_u16, 0xFFFF, 0x0003, 0x4000, 0x8000, 0x0001, 0xAAAA, 0x5555]
+            .into_iter()
+            .enumerate()
+        {
+            words[lane * 2..lane * 2 + 2].copy_from_slice(&value.to_le_bytes());
+        }
+        assert!(logical_state.set_xmm_register(Register::XMM0, words));
+        // psrlw xmm0,1
+        let logical =
+            execute_x86_64(&[0x66, 0x0F, 0x71, 0xD0, 0x01, 0xC3], logical_state, 4).unwrap();
+        let output = logical.xmm_register(Register::XMM0).unwrap();
+        let first = u16::from_le_bytes(output[..2].try_into().unwrap());
+        let second = u16::from_le_bytes(output[2..4].try_into().unwrap());
+        assert_eq!(first, 0x4000);
+        assert_eq!(second, 0x7FFF);
+
+        let mut arithmetic_state = CpuState::new();
+        let mut signed_words = [0_u8; 16];
+        for (lane, value) in [0x8000_u16, 0x7FFF, 0xFFFF, 0x0001, 0x9000, 0x0000, 0xAAAA, 0x5555]
+            .into_iter()
+            .enumerate()
+        {
+            signed_words[lane * 2..lane * 2 + 2].copy_from_slice(&value.to_le_bytes());
+        }
+        assert!(arithmetic_state.set_xmm_register(Register::XMM1, signed_words));
+        // psraw xmm1,15: negative values sign-fill; positive values become zero.
+        let arithmetic =
+            execute_x86_64(&[0x66, 0x0F, 0x71, 0xE1, 0x0F, 0xC3], arithmetic_state, 4).unwrap();
+        let result = arithmetic.xmm_register(Register::XMM1).unwrap();
+        assert_eq!(&result[..2], &[0xFF, 0xFF]);
+        assert_eq!(&result[2..4], &[0x00, 0x00]);
+        assert_eq!(&result[4..6], &[0xFF, 0xFF]);
+
+        let mut over_count_state = CpuState::new();
+        assert!(over_count_state.set_xmm_register(Register::XMM2, [0xFF; 16]));
+        // psll dword lanes by 32 => zero in each lane.
+        let over_count =
+            execute_x86_64(&[0x66, 0x0F, 0x72, 0xF2, 0x20, 0xC3], over_count_state, 4).unwrap();
+        assert_eq!(over_count.xmm_register(Register::XMM2), Some([0; 16]));
+    }
+
+    #[test]
+    fn sse2_byte_shifts_move_the_whole_xmm_register() {
+        let original: [u8; 16] = core::array::from_fn(|index| index as u8);
+
+        let mut right_state = CpuState::new();
+        assert!(right_state.set_xmm_register(Register::XMM3, original));
+        // psrldq xmm3,3
+        let right =
+            execute_x86_64(&[0x66, 0x0F, 0x73, 0xDB, 0x03, 0xC3], right_state, 4).unwrap();
+        assert_eq!(
+            right.xmm_register(Register::XMM3),
+            Some([3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14, 15, 0, 0, 0])
+        );
+
+        let mut left_state = CpuState::new();
+        assert!(left_state.set_xmm_register(Register::XMM4, original));
+        // pslldq xmm4,2
+        let left =
+            execute_x86_64(&[0x66, 0x0F, 0x73, 0xFC, 0x02, 0xC3], left_state, 4).unwrap();
+        assert_eq!(
+            left.xmm_register(Register::XMM4),
+            Some([0, 0, 0, 1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13])
+        );
+
+        let mut zero_state = CpuState::new();
+        assert!(zero_state.set_xmm_register(Register::XMM4, original));
+        // pslldq xmm4,16 clears the whole register.
+        let zero =
+            execute_x86_64(&[0x66, 0x0F, 0x73, 0xFC, 0x10, 0xC3], zero_state, 4).unwrap();
+        assert_eq!(zero.xmm_register(Register::XMM4), Some([0; 16]));
+    }
+
+    #[test]
     fn pshufd_selects_and_repeats_source_dword_lanes() {
         let mut state = CpuState::new();
         let mut source = [0_u8; 16];
