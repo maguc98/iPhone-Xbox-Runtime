@@ -39,14 +39,20 @@ costs before the memory ceiling is treated as a reliable device limit.
 
 ## Explicitly not implemented yet
 
-This milestone does not create an `MTLDevice`, `MTLCommandQueue`,
-`MTLBuffer`, or `MTLTexture`. There is no native Metal renderer, command
-submission, synchronization, render pipeline, shader compiler, DXIL translation,
-or test scene yet. The test backend only verifies ownership, accounting and
-error behavior; it is not a GPU implementation.
+The iOS-only `metal_backend` module now creates a system `MTLDevice` and
+allocates native `MTLBuffer` and 2D `MTLTexture` objects. It supports the
+uncompressed formats represented by `TextureFormat` and maps the portable usage
+flags to Metal usage flags. Buffers use shared storage mode to make later CPU
+upload work possible on iOS.
 
-The next graphics milestone is a small Apple-platform Metal adapter that
-implements `GraphicsBackend`, followed by command-buffer submission and a
+The backend currently does **not** create a command queue, submit command
+buffers, perform texture uploads, render a drawable, compile shaders, translate
+DXIL, or provide a test scene. The portable `GraphicsDevice` can wrap the native
+backend so its logical allocation estimates remain reserved for the resource
+lifetime. Metal's actual allocation sizes and driver overhead are still not
+measured.
+
+The next milestone is command queue/command buffer support, followed by a
 self-authored clear/triangle test scene. The adapter must be validated by
 compiling both iOS device and simulator targets, and ultimately by running on
 real A14 hardware.
