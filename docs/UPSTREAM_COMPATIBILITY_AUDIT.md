@@ -53,8 +53,8 @@ The first pass distinguishes an instruction decoder from a complete runtime. Non
 - Added `crates/ixr-cpu` using `iced-x86 1.22.0` with only the `std` and `decoder` features. The iced-x86 source manifest declares MIT.
 - Expanded the interpreter to 64-bit GPR MOV/ADD/SUB/CMP, arithmetic flags, NOP, direct JMP/Jcc, direct CALL/RET and 64-bit MOV loads/stores through base/index/displacement addressing.
 - Added a bounded 64 KiB guest byte array; guest memory accesses validate the entire range before reading or writing. No guest address is treated as a host pointer.
-- Tests cover register arithmetic, negative immediates, zero-flag conditional branch, virtual call/return, memory round-trip, out-of-bounds guest memory, unsupported instruction, step limit and invalid branch target.
-- The final memory-support code commit (`b9438365f365aefe6c3da6cba39280244502fe2a`) passed GitHub Actions run [46130112399](https://github.com/maguc98/iPhone-Xbox-Runtime/actions/runs/46130112399): host tests, iOS ARM64 compile, and iOS Simulator compile all succeeded. This remains a tiny interpreter validation slice: it does not emit ARM64 code, implement a full guest address space, SSE/AVX, Windows ABI, exceptions, TLS, or game compatibility. This is not a device execution test.
+- Tests cover register arithmetic, negative immediates, SUB, zero-flag branches, unsigned carry branches, signed overflow branches, virtual call/return, base+displacement and scaled-index memory round-trips, out-of-bounds guest memory, unsupported instructions, step limit and invalid branch target.
+- The final code commit (`2e92379ad593d580b08823c704ecb31015b9250e`) passed GitHub Actions run [46130308503](https://github.com/maguc98/iPhone-Xbox-Runtime/actions/runs/46130308503): all 14 host unit tests, iOS ARM64 compile, and iOS Simulator compile succeeded. This remains a tiny interpreter validation slice: it does not emit ARM64 code, implement a full guest address space, SSE/AVX, Windows ABI, exceptions, TLS, or game compatibility. This is not a device execution test.
 
 ## iOS-specific blockers
 
@@ -83,7 +83,8 @@ Do not port the upstream repository wholesale, and do not let the custom `IXRP` 
 **M1: ARM64 guest-execution feasibility spike**
 - [x] Screen initial emulator/decoder candidates and record their OS-ABI and license boundaries.
 - [x] Add a portable x86-64 instruction decoder and bounded arithmetic interpreter probe.
-- [x] Extend the interpreter with GPR arithmetic, flags, conditional control flow, virtual calls/returns and bounded 64-bit guest memory (run 46130112399 passed host tests and both iOS compile targets).
+- [x] Extend the interpreter with GPR arithmetic, CF/ZF/SF/OF flags, conditional control flow, virtual calls/returns and bounded 64-bit guest memory (run 46130308503 passed host tests and both iOS compile targets).
+- [x] Test scaled-index addressing and signed/unsigned branch conditions using self-authored byte fixtures.
 - [ ] Continue expanding only with isolated, self-authored instruction fixtures; SIMD and broader memory semantics remain unsupported.
 - [ ] Decide whether a larger interpreter/translator can cover the required x86-64 ISA, including SSE/AVX2, flags, memory and control flow.
 - [ ] Determine whether generated ARM64 code can be executed under the intended iOS signing path, without bypassing platform security.
