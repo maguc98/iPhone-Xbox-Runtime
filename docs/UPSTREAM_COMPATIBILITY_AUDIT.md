@@ -53,7 +53,7 @@ The first pass distinguishes an instruction decoder from a complete runtime. Non
 - Added `crates/ixr-cpu` using `iced-x86 1.22.0` with only the `std` and `decoder` features. The iced-x86 source manifest declares MIT.
 - Added a tiny interpreter for a self-authored probe containing only `MOV RAX, imm64`, `ADD RAX, sign-extended imm8`, and `RET`.
 - Added tests for expected arithmetic, negative immediate sign extension, unsupported instructions, step limits and missing return.
-- This is an interpreter correctness smoke test only. It does not emit ARM64 code, use JIT memory, emulate threads, or establish useful performance. The current CI must still confirm host tests and iOS target compilation.
+- This is an interpreter correctness smoke test only. It does not emit ARM64 code, use JIT memory, emulate threads, or establish useful performance. The final code commit (`d017b7bbc793ee670082bdca971f2d23486da402`) passed GitHub Actions run [46129581838](https://github.com/maguc98/iPhone-Xbox-Runtime/actions/runs/46129581838): host tests, iOS ARM64 compile, and iOS Simulator compile all succeeded. This is still not a device execution test.
 
 ## iOS-specific blockers
 
@@ -82,7 +82,7 @@ Do not port the upstream repository wholesale, and do not let the custom `IXRP` 
 **M1: ARM64 guest-execution feasibility spike**
 - [x] Screen initial emulator/decoder candidates and record their OS-ABI and license boundaries.
 - [x] Add a portable x86-64 instruction decoder and bounded arithmetic interpreter probe.
-- [ ] Confirm CI host tests and iOS ARM64 / Simulator compilation for the new CPU probe.
+- [x] Confirm CI host tests and iOS ARM64 / Simulator compilation for the new CPU probe (run 46129581838 passed).
 - [ ] Expand the instruction subset only after the first probe passes CI.
 - [ ] Decide whether a larger interpreter/translator can cover the required x86-64 ISA, including SSE/AVX2, flags, memory and control flow.
 - [ ] Determine whether generated ARM64 code can be executed under the intended iOS signing path, without bypassing platform security.
