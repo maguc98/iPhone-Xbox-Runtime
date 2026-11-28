@@ -320,6 +320,112 @@ pub extern "C" fn ixr_runtime_open_package(
     }
 }
 
+/// Opens a file-backed IXRP v2 package through the persistent Runtime.
+/// The v2 package embeds per-resource IXCT chunk tables in its package data.
+#[unsafe(no_mangle)]
+pub extern "C" fn ixr_runtime_open_package_v2(
+    handle: *mut IXRRuntimeHandle,
+    path: *const c_char,
+    package_index_out: *mut u32,
+    message_out: *mut c_char,
+    message_capacity: usize,
+) -> i32 {
+    if handle.is_null() || path.is_null() || package_index_out.is_null() {
+        write_message(message_out, message_capacity, "Runtime handle, v2 package path, and package index output are required");
+        return 2;
+    }
+    let path = match unsafe { CStr::from_ptr(path) }.to_str() {
+        Ok(path) => path,
+        Err(_) => {
+            write_message(message_out, message_capacity, "Package path is not valid UTF-8");
+            return 2;
+        }
+    };
+
+    let controller = unsafe { &mut *handle };
+    match controller.runtime.open_package_v2(path) {
+        Ok(index) => {
+            let Ok(index_u32) = u32::try_from(index) else {
+                write_message(message_out, message_capacity, "Package index exceeds C ABI range");
+                return 2;
+            };
+            unsafe { *package_index_out = index_u32; }
+            write_message(
+                message_out,
+                message_capacity,
+                &format!(
+                    "IXRP V2 PACKAGE OPENED | index={} | packages={}",
+                    index,
+                    controller.runtime.package_v2_count()
+                ),
+            );
+            0
+        }
+        Err(error) => {
+            write_message(message_out, message_capacity, &format!("IXRP v2 package open failed: {error}"));
+            2
+        }
+    }
+}
+
+/// Reads a decoded range from an IXRP v2 package. The Runtime seeks only the
+/// chunks intersecting the requested range and decodes into a bounded workspace.
+#[unsafe(no_mangle)]
+pub extern "C" fn ixr_runtime_read_decoded_range_v2(
+    handle: *mut IXRRuntimeHandle,
+    package_index: u32,
+    resource_id: u64,
+    decoded_offset: u64,
+    output_buffer: *mut u8,
+    output_capacity: usize,
+    message_out: *mut c_char,
+    message_capacity: usize,
+) -> i32 {
+    if handle.is_null() {
+        write_message(message_out, message_capacity, "Runtime handle is null");
+        return 2;
+    }
+    let output: &mut [u8] = if output_capacity == 0 {
+        &mut []
+    } else {
+        if output_buffer.is_null() {
+            write_message(message_out, message_capacity, "Output buffer is null");
+            return 2;
+        }
+        unsafe { slice::from_raw_parts_mut(output_buffer, output_capacity) }
+    };
+
+    let controller = unsafe { &mut *handle };
+    let result = match controller.runtime.read_decoded_resource_range_v2(
+        package_index as usize,
+        ixr_resource::ResourceId(resource_id),
+        decoded_offset,
+        output,
+    ) {
+        Ok(result) => result,
+        Err(error) => {
+            write_message(message_out, message_capacity, &format!("IXRP v2 decoded range read failed: {error}"));
+            return 2;
+        }
+    };
+
+    let budget_bytes = controller.runtime.memory_budget()
+        .map_or(0, |budget| budget.used_bytes());
+    write_message(
+        message_out,
+        message_capacity,
+        &format!(
+            "IXRP V2 DECODE PASS | package={} | resource={} | bytes_written={} | chunks_decoded={} | runtime_budget_used={}",
+            package_index,
+            resource_id,
+            result.bytes_written,
+            result.chunks_decoded,
+            budget_bytes
+        ),
+    );
+    0
+}
+
 /// Reads a raw file-backed resource range through the Runtime's package-scoped cache.
 /// output_buffer must address output_capacity writable bytes when output_capacity > 0.
 #[unsafe(no_mangle)]
@@ -917,6 +1023,81 @@ mod persistent_runtime_tests {
         let second_message = unsafe { CStr::from_ptr(message.as_ptr()) }.to_str().unwrap();
         assert!(second_message.contains("cache_hit=true"));
         assert!(second_message.contains("cache_inserted=false"));
+
+        let mut stop_message = [0_i8; 256];
+        assert_eq!(ixr_runtime_stop(handle, stop_message.as_mut_ptr(), stop_message.len()), 0);
+        let stop_report = unsafe { CStr::from_ptr(stop_message.as_ptr()) }.to_str().unwrap();
+        assert!(stop_report.contains("budget_after_stop=0"));
+        ixr_runtime_destroy(handle);
+        std::fs::remove_file(path).unwrap();
+    }
+
+    #[test]
+    fn persistent_runtime_v2_package_api_opens_and_decodes_selected_ranges() {
+        use std::ffi::CString;
+        use std::io::Cursor;
+        use std::sync::atomic::{AtomicU64, Ordering};
+        use ixr_resource::package_v2::PackageWriterV2;
+        use ixr_resource::packer::PackOptions;
+
+        static NEXT_ID: AtomicU64 = AtomicU64::new(0);
+        let path = std::env::temp_dir().join(format!(
+            "ixr-ffi-v2-package-{}-{}.ixrp",
+            std::process::id(),
+            NEXT_ID.fetch_add(1, Ordering::Relaxed),
+        ));
+        let payload = vec![b'Z'; 4096];
+        let file = std::fs::OpenOptions::new()
+            .read(true)
+            .write(true)
+            .create_new(true)
+            .open(&path)
+            .unwrap();
+        let build_budget = ixr_memory::MemoryBudget::new(1024 * 1024);
+        let mut writer = PackageWriterV2::new(file).unwrap();
+        writer.add_resource(
+            ixr_resource::ResourceId(55),
+            &mut Cursor::new(payload.clone()),
+            payload.len() as u64,
+            PackOptions { chunk_size: 1024, ..PackOptions::default() },
+            &build_budget,
+        ).unwrap();
+        writer.finish().unwrap();
+
+        let handle = ixr_runtime_create();
+        let mut bootstrap_message = [0_i8; 256];
+        assert_eq!(
+            ixr_runtime_start(handle, bootstrap_message.as_mut_ptr(), bootstrap_message.len()),
+            3,
+            "host bootstraps Runtime but has no iOS Metal device",
+        );
+
+        let path_c = CString::new(path.to_str().unwrap()).unwrap();
+        let mut package_index = u32::MAX;
+        let mut message = [0_i8; 512];
+        assert_eq!(
+            ixr_runtime_open_package_v2(
+                handle, path_c.as_ptr(), &mut package_index,
+                message.as_mut_ptr(), message.len(),
+            ),
+            0,
+        );
+        assert_eq!(package_index, 0);
+        let open_message = unsafe { CStr::from_ptr(message.as_ptr()) }.to_str().unwrap();
+        assert!(open_message.contains("IXRP V2 PACKAGE OPENED"));
+
+        let mut output = [0u8; 700];
+        assert_eq!(
+            ixr_runtime_read_decoded_range_v2(
+                handle, package_index, 55, 600,
+                output.as_mut_ptr(), output.len(),
+                message.as_mut_ptr(), message.len(),
+            ),
+            0,
+        );
+        assert_eq!(output.as_slice(), &payload[600..1300]);
+        let read_message = unsafe { CStr::from_ptr(message.as_ptr()) }.to_str().unwrap();
+        assert!(read_message.contains("chunks_decoded=2"));
 
         let mut stop_message = [0_i8; 256];
         assert_eq!(ixr_runtime_stop(handle, stop_message.as_mut_ptr(), stop_message.len()), 0);

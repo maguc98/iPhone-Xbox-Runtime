@@ -12,6 +12,7 @@ struct ProbeView: View {
     @State private var retainedResourceSets = 0
     @State private var cacheProbeCompleted = false
     @State private var streamMetalProbeCompleted = false
+    @State private var v2AssetProbeCompleted = false
     @State private var runtimeHandle: OpaquePointer?
 
     var body: some View {
@@ -105,6 +106,9 @@ struct ProbeView: View {
                 probeButton("Stream → Metal", icon: "arrow.down.to.line.compact", disabled: running || !runtimeStarted || streamMetalProbeCompleted || runtimeHandle == nil) {
                     runStreamMetalProbe()
                 }
+                probeButton("V2 Asset Stream", icon: "shippingbox", disabled: running || !runtimeStarted || v2AssetProbeCompleted || runtimeHandle == nil) {
+                    runV2AssetStreamProbe()
+                }
                 probeButton("Allocate GPU +1", icon: "memorychip", disabled: running || !runtimeStarted || retainedResourceSets >= 8 || runtimeHandle == nil) {
                     runGpuResourceAction(allocate: true, setCount: 1)
                 }
@@ -181,6 +185,7 @@ struct ProbeView: View {
                 retainedResourceSets = 0
                 cacheProbeCompleted = false
                 streamMetalProbeCompleted = false
+                v2AssetProbeCompleted = false
                 report = "Stop status: \(status)\n\(text)\nRuntime handle destroyed; next start will create a fresh Runtime."
                 running = false
             }
@@ -365,6 +370,128 @@ struct ProbeView: View {
             DispatchQueue.main.async {
                 report = lines.joined(separator: "\n")
                 streamMetalProbeCompleted = success
+                running = false
+            }
+        }
+    }
+
+    private func runV2AssetStreamProbe() {
+        guard let handle = runtimeHandle, runtimeStarted else {
+            report = "Start Runtime before running the IXRP v2 asset-stream probe."
+            return
+        }
+
+        // Two stored chunks form a small self-authored IXRP v2 package.
+        // The requested range crosses the 1 KiB boundary and must decode only
+        // those two chunks, not materialize the entire package resource.
+        let resourceID: UInt64 = 55
+        let payload = (0..<2048).map { UInt8($0 % 251) }
+        var package = Data()
+
+        func appendLittleEndian<T: FixedWidthInteger>(_ value: T, to data: inout Data) {
+            var littleEndian = value.littleEndian
+            withUnsafeBytes(of: &littleEndian) { data.append(contentsOf: $0) }
+        }
+
+        let payloadOffset: UInt64 = 24
+        let tableOffset = payloadOffset + UInt64(payload.count)
+        let tableSize: UInt64 = 40 + 2 * 32
+        let indexOffset = tableOffset + tableSize
+
+        package.append(contentsOf: [0x49, 0x58, 0x52, 0x50]) // IXRP
+        appendLittleEndian(UInt16(2), to: &package) // package version
+        appendLittleEndian(UInt16(0), to: &package) // reserved
+        appendLittleEndian(UInt32(1), to: &package) // resource count
+        appendLittleEndian(UInt32(40), to: &package) // v2 index entry size
+        appendLittleEndian(indexOffset, to: &package)
+        package.append(contentsOf: payload)
+
+        // IXCT v1 table: 40-byte header, then two 32-byte Stored descriptors.
+        package.append(contentsOf: [0x49, 0x58, 0x43, 0x54]) // IXCT
+        appendLittleEndian(UInt16(1), to: &package)
+        appendLittleEndian(UInt16(0), to: &package)
+        appendLittleEndian(resourceID, to: &package)
+        appendLittleEndian(UInt64(payload.count), to: &package) // encoded size
+        appendLittleEndian(UInt64(payload.count), to: &package) // decoded size
+        appendLittleEndian(UInt32(2), to: &package) // chunk count
+        appendLittleEndian(UInt32(0), to: &package) // reserved
+
+        for chunkIndex in 0..<2 {
+            let chunkOffset = UInt64(chunkIndex * 1024)
+            appendLittleEndian(chunkOffset, to: &package) // encoded offset
+            appendLittleEndian(UInt32(1024), to: &package) // encoded size
+            appendLittleEndian(chunkOffset, to: &package) // decoded offset
+            appendLittleEndian(UInt32(1024), to: &package) // decoded size
+            package.append(0) // Stored codec
+            package.append(contentsOf: [UInt8](repeating: 0, count: 7))
+        }
+
+        // v2 trailing index entry: ID, payload offset/size, table offset/size.
+        appendLittleEndian(resourceID, to: &package)
+        appendLittleEndian(payloadOffset, to: &package)
+        appendLittleEndian(UInt64(payload.count), to: &package)
+        appendLittleEndian(tableOffset, to: &package)
+        appendLittleEndian(tableSize, to: &package)
+
+        let packageURL = FileManager.default.temporaryDirectory
+            .appendingPathComponent("ixr-v2-asset-\(UUID().uuidString).ixrp")
+        do {
+            try package.write(to: packageURL, options: .atomic)
+        } catch {
+            report = "Could not create IXRP v2 probe package: \(error)"
+            return
+        }
+
+        running = true
+        report = "Opening IXRP v2 package and reading 300 bytes across the 1 KiB chunk boundary…"
+        DispatchQueue.global(qos: .userInitiated).async {
+            var packageIndex = UInt32.max
+            var message = [CChar](repeating: 0, count: 1024)
+            let openStatus = withUnsafeMutablePointer(to: &packageIndex) { indexPointer in
+                packageURL.path.withCString { pathPointer in
+                    message.withUnsafeMutableBufferPointer { messagePointer in
+                        ixr_runtime_open_package_v2(
+                            handle,
+                            pathPointer,
+                            indexPointer,
+                            messagePointer.baseAddress!,
+                            messagePointer.count
+                        )
+                    }
+                }
+            }
+
+            var lines = ["Open v2 status: \(openStatus)", String(cString: message)]
+            var success = openStatus == 0
+            if success {
+                let rangeOffset: UInt64 = 900
+                var output = [UInt8](repeating: 0, count: 300)
+                var readMessage = [CChar](repeating: 0, count: 1024)
+                let readStatus = output.withUnsafeMutableBufferPointer { outputPointer in
+                    readMessage.withUnsafeMutableBufferPointer { messagePointer in
+                        ixr_runtime_read_decoded_range_v2(
+                            handle,
+                            packageIndex,
+                            resourceID,
+                            rangeOffset,
+                            outputPointer.baseAddress!,
+                            outputPointer.count,
+                            messagePointer.baseAddress!,
+                            messagePointer.count
+                        )
+                    }
+                }
+                let expected = Array(payload[Int(rangeOffset)..<Int(rangeOffset) + output.count])
+                let matches = output == expected
+                let readText = String(cString: readMessage)
+                lines.append("Decoded range status: \(readStatus) | bytes_match=\(matches) | \(readText)")
+                success = readStatus == 0 && matches && readText.contains("chunks_decoded=2")
+            }
+
+            try? FileManager.default.removeItem(at: packageURL)
+            DispatchQueue.main.async {
+                report = lines.joined(separator: "\n")
+                v2AssetProbeCompleted = success
                 running = false
             }
         }

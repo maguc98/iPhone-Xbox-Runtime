@@ -59,9 +59,14 @@
 - [x] Add memory-budgeted chunk descriptors with contiguous compressed/decoded range validation and stored/zlib codec tags.
 - [x] Add loader dispatch for stored and zlib chunks, decoded LRU caching, and multi-chunk decoded-range scheduling.
 - [x] Let Runtime register memory-budgeted chunk tables and load arbitrary decoded ranges through its owned PackageReader, workspace, and LRU cache.
-- [ ] Define and implement a serialized chunk-table package version; current ChunkTable is validated in-memory metadata only.
+- [x] Define a stable IXCT v1 per-resource chunk-table sidecar record with budget-first parsing and caller-buffer serialization.
+- [x] Add IXRP v2 multi-resource writer and file-backed reader with embedded IXCT tables and selective decoded-range reads.
+- [x] Add a bounded host-side per-resource packer that independently compresses chunks and retains Zlib only when it saves at least the configured threshold; otherwise chunks are stored unchanged.
+- [x] Add a multi-resource IXRP v2 package assembler and trailing versioned index that embeds IXCT records; PackageReader lazily loads metadata and streams decoded ranges.
+- [ ] Add content-hash deduplication and an auditable asset manifest before creating distributable resource packs.
+- [ ] Validate actual game-source archive semantics only against a documented format specification or authorized sample files.
 - [ ] Add corrupted-input and memory-pressure coverage.
-- Note: IXRP is a research fixture format, not an adapter for actual game archives. Zlib-wrapped DEFLATE and stored chunks are generic codecs, not GTA-specific archive codecs. ChunkTable is currently in-memory metadata; a serialized chunk-table package version remains open.
+- Note: IXRP v1/v2 and IXCT are self-authored research formats, not adapters for actual game archives. Zlib-wrapped DEFLATE and stored chunks are generic codecs, not GTA-specific archive codecs. IXCT v1 is embedded in IXRP v2, and Runtime exposes v2 decoded-range reads through the iOS C ABI.
 
 ## Phase 5 — Memory Budget & Device Integration
 - [x] Add cloneable atomic MemoryBudget with live/peak/available counters and RAII reservations.
@@ -91,6 +96,7 @@
 - [x] Connect file-backed PackageReader ownership to Runtime; package indexes share the runtime budget and are released on stop.
 - [x] Make Runtime own registered chunk tables and expose decoded-range reads; stop releases chunk tables, readers, and the LRU cache.
 - [x] Connect the bootstrap coordinator to the Swift/iOS FFI entrypoint.
+- [x] Connect Runtime-owned IXRP v2 packages to decoded-range reads and expose the API through the iOS C ABI with a SwiftUI device probe.
 - [x] Execute a bounded raw x86-64 validation program loaded from a Runtime-owned resource; interpreter guest memory is fallibly allocated and budget-reserved during execution.
 - [ ] Implement a persistent guest address space, decoded/chunked executable resource mapping, and Windows x64 ABI/process semantics.
 - [x] Attach the Metal backend lifetime to the persistent Runtime handle and share its MemoryBudget.

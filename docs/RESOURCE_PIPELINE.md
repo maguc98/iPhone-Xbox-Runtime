@@ -37,11 +37,43 @@ The package payload is never copied wholesale by PackageReader. The caller contr
 
 Each cache has a local capacity and can also share a global `MemoryBudget` with decoder, renderer and runtime allocations. The counter tracks reserved payload bytes, not all process RSS or allocator overhead. Components should reserve memory before creating large temporary decode buffers. On iPhone 12 mini, start with small chunk sizes and tune from on-device measurements rather than reserving the theoretical maximum RAM.
 
+## Serialized chunk-table record
+
+- Adds the standalone IXCT v1 record for one resource's chunk table.
+- The 40-byte little-endian header stores the resource ID, encoded/decoded sizes, and descriptor count.
+- Each descriptor is 32 bytes and records encoded offset/size, decoded offset/size, codec tag, and zeroed reserved bytes.
+- The parser validates version, reserved fields, exact record length, codec tags, contiguous ranges, and complete encoded/decoded coverage before returning a table.
+- Descriptor memory is reserved against the shared MemoryBudget before allocation; parsing does not create an intermediate descriptor vector.
+- The writer fills a caller-owned exact-size buffer and does not allocate.
+
+IXCT is embedded in the self-authored IXRP v2 package format. It is still not a parser for GTA VI's native archive format.
+
+## IXRP v2 multi-resource packages
+
+- Uses a 24-byte v2 header with a 64-bit index offset and fixed 40-byte index entries.
+- Writes each resource's encoded chunk payload followed by its serialized IXCT v1 table; writes the multi-resource index at the end of the file.
+- The v2 reader validates the sequential data layout and bounded index before retaining resource metadata.
+- Chunk tables are loaded lazily and charged to the shared MemoryBudget while their serialized bytes are parsed.
+- Decoded range reads seek only the encoded chunks intersecting the requested range and decode them into the caller's reusable DecompressionWorkspace.
+- The host-side packer processes one bounded chunk at a time, chooses Zlib only when it passes the configured savings threshold, and stores the original chunk otherwise.
+
+IXRP v2 and its codecs are still our own generic runtime package format. They do not establish or parse GTA VI's native archive structure.
+
+## Runtime and iOS bridge
+
+- Runtime can own multiple file-backed IXRP v2 packages and charges the retained package index to its shared `MemoryBudget`.
+- `read_decoded_resource_range_v2` lazily loads the resource's IXCT table, allocates a fixed workspace sized to the table's maximum chunk sizes, and reads only the requested decoded range.
+- The temporary table and workspace reservations are released after the operation; the package index remains owned until Runtime stop.
+- The C ABI exposes v2 package open and decoded-range read functions. The SwiftUI probe builds a tiny two-chunk package and requests a range across the chunk boundary.
+- Unlike the older IXRP v1 path, the first v2 Runtime bridge currently does not use the LRU decoded-chunk cache. Persistent table caching and v2 cache integration are follow-up optimizations.
+- CI compilation and synthetic tests verify the bridge wiring; physical iPhone execution is still required to validate I/O performance, memory use and thermal behavior.
+
 ## Not implemented
 
 - Concrete codec implementations and format-specific decompression
 - Actual Xbox / GTA VI archive format parsing
 - Async or concurrent reads from one reader instance
+- Content-hash deduplication and production asset manifests
 - GPU upload or Metal resource residency
 - On-device memory-pressure integration
 
