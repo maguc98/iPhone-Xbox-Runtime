@@ -15,98 +15,117 @@ struct ProbeView: View {
     @State private var runtimeHandle: OpaquePointer?
 
     var body: some View {
-        VStack(spacing: 16) {
-            Text("IXR Runtime")
-                .font(.largeTitle.weight(.bold))
-            Text("SwiftUI → C ABI → Rust Runtime → Metal")
-                .font(.subheadline).foregroundStyle(.secondary)
-            HStack(spacing: 8) {
-                Circle().fill(runtimeStarted ? .green : .orange).frame(width: 10, height: 10)
-                Text(runtimeStarted ? "RUNNING" : "STOPPED")
-                    .font(.caption.weight(.bold))
+        GeometryReader { geometry in
+            VStack(spacing: 12) {
+                header
+                reportCard(height: max(150, min(geometry.size.height * 0.31, 250)))
+                controls
+            }
+            .padding(.horizontal, 16)
+            .padding(.vertical, 12)
+            .frame(maxWidth: .infinity, maxHeight: .infinity, alignment: .top)
+            .background(Color(uiColor: .systemBackground))
+        }
+        .frame(maxWidth: .infinity, maxHeight: .infinity)
+    }
+
+    private var header: some View {
+        VStack(spacing: 7) {
+            HStack(alignment: .center, spacing: 12) {
+                VStack(alignment: .leading, spacing: 2) {
+                    Text("IXR Runtime")
+                        .font(.system(.title2, design: .rounded, weight: .bold))
+                    Text("SwiftUI · C ABI · Rust · Metal")
+                        .font(.caption)
+                        .foregroundStyle(.secondary)
+                }
+                Spacer(minLength: 8)
+                HStack(spacing: 6) {
+                    Circle().fill(runtimeStarted ? .green : .orange).frame(width: 8, height: 8)
+                    Text(runtimeStarted ? "RUNNING" : "STOPPED")
+                        .font(.caption.weight(.bold))
+                }
+                .padding(.horizontal, 10)
+                .padding(.vertical, 7)
+                .background(.thinMaterial, in: Capsule())
+            }
+        }
+    }
+
+    private func reportCard(height: CGFloat) -> some View {
+        VStack(alignment: .leading, spacing: 8) {
+            HStack {
+                Label("Test Output", systemImage: "terminal")
+                    .font(.subheadline.weight(.semibold))
+                Spacer()
+                if running {
+                    ProgressView().controlSize(.small)
+                    Text("Working")
+                        .font(.caption)
+                        .foregroundStyle(.secondary)
+                }
             }
             ScrollView {
                 Text(report)
-                    .font(.system(.body, design: .monospaced))
+                    .font(.system(.footnote, design: .monospaced))
+                    .foregroundStyle(.primary)
                     .frame(maxWidth: .infinity, alignment: .leading)
-                    .padding()
-                    .background(.thinMaterial, in: RoundedRectangle(cornerRadius: 16))
-            }
-            VStack(spacing: 10) {
-                Button {
-                    startPersistentRuntime()
-                } label: {
-                    Label(running ? "Working…" : "Start Runtime", systemImage: "play.fill")
-                        .frame(maxWidth: .infinity).padding()
-                }
-                .buttonStyle(.borderedProminent)
-                .disabled(running || runtimeStarted)
-
-                Button {
-                    stopPersistentRuntime()
-                } label: {
-                    Label("Stop Runtime", systemImage: "stop.fill")
-                        .frame(maxWidth: .infinity).padding()
-                }
-                .buttonStyle(.bordered)
-                .disabled(running || !runtimeStarted)
-
-                Button {
-                    runMetalDiagnostic()
-                } label: {
-                    Label("Metal Render Diagnostic", systemImage: "cube.transparent")
-                        .frame(maxWidth: .infinity).padding()
-                }
-                .buttonStyle(.bordered)
-                .disabled(running || !runtimeStarted || runtimeHandle == nil)
-
-                Button {
-                    runFileCacheProbe()
-                } label: {
-                    Label("Run File Cache Probe", systemImage: "doc.text.magnifyingglass")
-                        .frame(maxWidth: .infinity).padding()
-                }
-                .buttonStyle(.bordered)
-                .disabled(running || !runtimeStarted || cacheProbeCompleted || runtimeHandle == nil)
-
-                Button {
-                    runStreamMetalProbe()
-                } label: {
-                    Label("Run Streaming → Metal Probe", systemImage: "arrow.down.to.line.compact")
-                        .frame(maxWidth: .infinity).padding()
-                }
-                .buttonStyle(.bordered)
-                .disabled(running || !runtimeStarted || streamMetalProbeCompleted || runtimeHandle == nil)
-
-                Button {
-                    runGpuResourceAction(allocate: true, setCount: 1)
-                } label: {
-                    Label("Allocate 1 GPU Resource Set", systemImage: "memorychip")
-                        .frame(maxWidth: .infinity).padding()
-                }
-                .buttonStyle(.bordered)
-                .disabled(running || !runtimeStarted || retainedResourceSets >= 8 || runtimeHandle == nil)
-
-                Button {
-                    runGpuResourceAction(allocate: true, setCount: 4)
-                } label: {
-                    Label("Allocate Batch (×4)", systemImage: "square.stack.3d.up")
-                        .frame(maxWidth: .infinity).padding()
-                }
-                .buttonStyle(.bordered)
-                .disabled(running || !runtimeStarted || retainedResourceSets > 4 || runtimeHandle == nil)
-
-                Button {
-                    runGpuResourceAction(allocate: false)
-                } label: {
-                    Label("Release All GPU Resources", systemImage: "arrow.uturn.backward")
-                        .frame(maxWidth: .infinity).padding()
-                }
-                .buttonStyle(.bordered)
-                .disabled(running || !runtimeStarted || retainedResourceSets == 0 || runtimeHandle == nil)
+                    .textSelection(.enabled)
             }
         }
-        .padding()
+        .padding(12)
+        .frame(height: height)
+        .background(Color(uiColor: .secondarySystemBackground), in: RoundedRectangle(cornerRadius: 16))
+        .overlay(RoundedRectangle(cornerRadius: 16).stroke(.quaternary, lineWidth: 1))
+    }
+
+    private var controls: some View {
+        ScrollView {
+            LazyVGrid(columns: [GridItem(.flexible(), spacing: 10), GridItem(.flexible(), spacing: 10)], spacing: 10) {
+                probeButton("Start Runtime", icon: "play.fill", emphasized: true, disabled: running || runtimeStarted) {
+                    startPersistentRuntime()
+                }
+                probeButton("Stop Runtime", icon: "stop.fill", disabled: running || !runtimeStarted) {
+                    stopPersistentRuntime()
+                }
+                probeButton("Metal Diagnostic", icon: "cube.transparent", disabled: running || !runtimeStarted || runtimeHandle == nil) {
+                    runMetalDiagnostic()
+                }
+                probeButton("File Cache Probe", icon: "doc.text.magnifyingglass", disabled: running || !runtimeStarted || cacheProbeCompleted || runtimeHandle == nil) {
+                    runFileCacheProbe()
+                }
+                probeButton("Stream → Metal", icon: "arrow.down.to.line.compact", disabled: running || !runtimeStarted || streamMetalProbeCompleted || runtimeHandle == nil) {
+                    runStreamMetalProbe()
+                }
+                probeButton("Allocate GPU +1", icon: "memorychip", disabled: running || !runtimeStarted || retainedResourceSets >= 8 || runtimeHandle == nil) {
+                    runGpuResourceAction(allocate: true, setCount: 1)
+                }
+                probeButton("Allocate GPU ×4", icon: "square.stack.3d.up", disabled: running || !runtimeStarted || retainedResourceSets > 4 || runtimeHandle == nil) {
+                    runGpuResourceAction(allocate: true, setCount: 4)
+                }
+                probeButton("Release GPU", icon: "arrow.uturn.backward", disabled: running || !runtimeStarted || retainedResourceSets == 0 || runtimeHandle == nil) {
+                    runGpuResourceAction(allocate: false)
+                }
+            }
+            .padding(.bottom, 2)
+        }
+    }
+
+    private func probeButton(_ title: String, icon: String, emphasized: Bool = false, disabled: Bool, action: @escaping () -> Void) -> some View {
+        Button(action: action) {
+            Label(title, systemImage: icon)
+                .font(.system(.subheadline, weight: .semibold))
+                .lineLimit(1)
+                .minimumScaleFactor(0.78)
+                .frame(maxWidth: .infinity, minHeight: 48)
+                .padding(.horizontal, 6)
+                .background(emphasized ? Color.accentColor : Color(uiColor: .secondarySystemBackground), in: RoundedRectangle(cornerRadius: 12))
+                .foregroundStyle(emphasized ? Color.white : Color.primary)
+                .overlay(RoundedRectangle(cornerRadius: 12).stroke(.quaternary, lineWidth: emphasized ? 0 : 1))
+        }
+        .buttonStyle(.plain)
+        .disabled(disabled)
+        .opacity(disabled ? 0.48 : 1)
     }
 
     private func startPersistentRuntime() {
