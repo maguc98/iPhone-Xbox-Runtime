@@ -2641,6 +2641,63 @@ mod tests {
     }
 
     #[test]
+    fn one_operand_mul_writes_unsigned_products_to_accumulator_pairs() {
+        let mut byte_state = CpuState::new();
+        assert!(byte_state.set_register(Register::AL, 0x10));
+        assert!(byte_state.set_register(Register::BL, 0x10));
+        // mul bl => AX=0x0100, with a nonzero high byte.
+        let byte = execute_x86_64(&[0xF6, 0xE3, 0xC3], byte_state, 4).unwrap();
+        assert_eq!(byte.register(Register::AX), Some(0x0100));
+        assert!(byte.carry && byte.overflow);
+
+        let mut dword_state = CpuState::new();
+        assert!(dword_state.set_register(Register::EAX, 0xFFFF_FFFF));
+        assert!(dword_state.set_register(Register::EBX, 2));
+        // mul ebx => EDX:EAX=1:0xFFFFFFFE.
+        let dword = execute_x86_64(&[0xF7, 0xE3, 0xC3], dword_state, 4).unwrap();
+        assert_eq!(dword.register(Register::RAX), Some(0xFFFF_FFFE));
+        assert_eq!(dword.register(Register::RDX), Some(1));
+        assert!(dword.carry && dword.overflow);
+    }
+
+    #[test]
+    fn one_operand_imul_handles_signed_products_and_overflow_flags() {
+        let mut qword_state = CpuState::new();
+        assert!(qword_state.set_register(Register::RAX, (-5_i64) as u64));
+        assert!(qword_state.set_register(Register::RCX, 6));
+        qword_state.zero = true;
+        qword_state.sign = true;
+        qword_state.parity = true;
+        // imul rcx => RDX:RAX=-30, fits signed 64-bit; high half is sign extension.
+        let qword = execute_x86_64(&[0x48, 0xF7, 0xE9, 0xC3], qword_state, 4).unwrap();
+        assert_eq!(qword.rax(), (-30_i64) as u64);
+        assert_eq!(qword.register(Register::RDX), Some(u64::MAX));
+        assert!(!qword.carry && !qword.overflow);
+        assert!(qword.zero && qword.sign && qword.parity);
+
+        let mut byte_state = CpuState::new();
+        assert!(byte_state.set_register(Register::AL, 0x80));
+        assert!(byte_state.set_register(Register::BL, 0xFF));
+        // imul bl => signed -128 * -1 = 128, which overflows signed byte.
+        let byte = execute_x86_64(&[0xF6, 0xEB, 0xC3], byte_state, 4).unwrap();
+        assert_eq!(byte.register(Register::AX), Some(0x0080));
+        assert!(byte.carry && byte.overflow);
+    }
+
+    #[test]
+    fn one_operand_multiply_accepts_bounded_memory_sources() {
+        let mut state = CpuState::new();
+        assert!(state.set_register(Register::EAX, 7));
+        assert!(state.set_register(Register::RBX, 0x3501));
+        assert!(state.write_memory(0x3501, &6_u32.to_le_bytes()));
+        // mul dword ptr [rbx] => EDX:EAX=0:42.
+        let result = execute_x86_64(&[0xF7, 0x23, 0xC3], state, 4).unwrap();
+        assert_eq!(result.register(Register::RAX), Some(42));
+        assert_eq!(result.register(Register::RDX), Some(0));
+        assert!(!result.carry && !result.overflow);
+    }
+
+    #[test]
     fn imul_two_and_three_operand_forms_compute_signed_products_and_overflow() {
         // imul eax,ebx: (-2) * 3 = -6, with no signed overflow.
         let mut two_state = CpuState::new();
