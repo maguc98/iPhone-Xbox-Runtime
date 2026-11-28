@@ -1,6 +1,7 @@
 //! Loader validation and bounded resource-streaming integration.
 
 pub mod pe;
+pub mod rpf9;
 
 use ixr_resource::{
     codec::{decode_zlib, ZlibError},

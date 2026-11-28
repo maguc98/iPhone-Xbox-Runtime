@@ -381,69 +381,93 @@ struct ProbeView: View {
             return
         }
 
-        // Two stored chunks form a small self-authored IXRP v2 package.
-        // The requested range crosses the 1 KiB boundary and must decode only
-        // those two chunks, not materialize the entire package resource.
-        let resourceID: UInt64 = 55
-        let payload = (0..<2048).map { UInt8($0 % 251) }
-        var package = Data()
+        // Three self-authored resources, each stored as two independently
+        // addressable 1 KiB chunks. This exercises multi-resource package
+        // indexing, sequential range reads, and decoded-chunk cache reuse.
+        let resources: [(id: UInt64, payload: [UInt8])] = (0..<3).map { resourceIndex in
+            let id = UInt64(55 + resourceIndex)
+            let payload = (0..<2048).map { byteIndex in
+                UInt8((byteIndex * 13 + resourceIndex * 29) % 251)
+            }
+            return (id: id, payload: payload)
+        }
 
         func appendLittleEndian<T: FixedWidthInteger>(_ value: T, to data: inout Data) {
             var littleEndian = value.littleEndian
             withUnsafeBytes(of: &littleEndian) { data.append(contentsOf: $0) }
         }
 
-        let payloadOffset: UInt64 = 24
-        let tableOffset = payloadOffset + UInt64(payload.count)
+        // Build the file-backed v2 data section first so all payload/table
+        // offsets are known before writing the 24-byte header and trailing index.
+        let headerSize: UInt64 = 24
         let tableSize: UInt64 = 40 + 2 * 32
-        let indexOffset = tableOffset + tableSize
+        var dataSection = Data()
+        var entries: [(id: UInt64, payloadOffset: UInt64, payloadSize: UInt64, tableOffset: UInt64, tableSize: UInt64)] = []
 
+        for resource in resources {
+            let payloadOffset = headerSize + UInt64(dataSection.count)
+            dataSection.append(contentsOf: resource.payload)
+            let tableOffset = headerSize + UInt64(dataSection.count)
+
+            // IXCT v1: 40-byte header followed by two 32-byte Stored descriptors.
+            dataSection.append(contentsOf: [0x49, 0x58, 0x43, 0x54]) // IXCT
+            appendLittleEndian(UInt16(1), to: &dataSection)
+            appendLittleEndian(UInt16(0), to: &dataSection)
+            appendLittleEndian(resource.id, to: &dataSection)
+            appendLittleEndian(UInt64(resource.payload.count), to: &dataSection) // encoded size
+            appendLittleEndian(UInt64(resource.payload.count), to: &dataSection) // decoded size
+            appendLittleEndian(UInt32(2), to: &dataSection) // chunk count
+            appendLittleEndian(UInt32(0), to: &dataSection) // reserved
+
+            for chunkIndex in 0..<2 {
+                let chunkOffset = UInt64(chunkIndex * 1024)
+                appendLittleEndian(chunkOffset, to: &dataSection) // encoded offset
+                appendLittleEndian(UInt32(1024), to: &dataSection) // encoded size
+                appendLittleEndian(chunkOffset, to: &dataSection) // decoded offset
+                appendLittleEndian(UInt32(1024), to: &dataSection) // decoded size
+                dataSection.append(0) // Stored codec
+                dataSection.append(contentsOf: [UInt8](repeating: 0, count: 7))
+            }
+
+            entries.append((
+                id: resource.id,
+                payloadOffset: payloadOffset,
+                payloadSize: UInt64(resource.payload.count),
+                tableOffset: tableOffset,
+                tableSize: tableSize
+            ))
+        }
+
+        let indexOffset = headerSize + UInt64(dataSection.count)
+        var package = Data()
         package.append(contentsOf: [0x49, 0x58, 0x52, 0x50]) // IXRP
         appendLittleEndian(UInt16(2), to: &package) // package version
         appendLittleEndian(UInt16(0), to: &package) // reserved
-        appendLittleEndian(UInt32(1), to: &package) // resource count
+        appendLittleEndian(UInt32(resources.count), to: &package) // resource count
         appendLittleEndian(UInt32(40), to: &package) // v2 index entry size
         appendLittleEndian(indexOffset, to: &package)
-        package.append(contentsOf: payload)
+        package.append(dataSection)
 
-        // IXCT v1 table: 40-byte header, then two 32-byte Stored descriptors.
-        package.append(contentsOf: [0x49, 0x58, 0x43, 0x54]) // IXCT
-        appendLittleEndian(UInt16(1), to: &package)
-        appendLittleEndian(UInt16(0), to: &package)
-        appendLittleEndian(resourceID, to: &package)
-        appendLittleEndian(UInt64(payload.count), to: &package) // encoded size
-        appendLittleEndian(UInt64(payload.count), to: &package) // decoded size
-        appendLittleEndian(UInt32(2), to: &package) // chunk count
-        appendLittleEndian(UInt32(0), to: &package) // reserved
-
-        for chunkIndex in 0..<2 {
-            let chunkOffset = UInt64(chunkIndex * 1024)
-            appendLittleEndian(chunkOffset, to: &package) // encoded offset
-            appendLittleEndian(UInt32(1024), to: &package) // encoded size
-            appendLittleEndian(chunkOffset, to: &package) // decoded offset
-            appendLittleEndian(UInt32(1024), to: &package) // decoded size
-            package.append(0) // Stored codec
-            package.append(contentsOf: [UInt8](repeating: 0, count: 7))
+        // v2 trailing index: ID, payload offset/size, table offset/size per resource.
+        for entry in entries {
+            appendLittleEndian(entry.id, to: &package)
+            appendLittleEndian(entry.payloadOffset, to: &package)
+            appendLittleEndian(entry.payloadSize, to: &package)
+            appendLittleEndian(entry.tableOffset, to: &package)
+            appendLittleEndian(entry.tableSize, to: &package)
         }
 
-        // v2 trailing index entry: ID, payload offset/size, table offset/size.
-        appendLittleEndian(resourceID, to: &package)
-        appendLittleEndian(payloadOffset, to: &package)
-        appendLittleEndian(UInt64(payload.count), to: &package)
-        appendLittleEndian(tableOffset, to: &package)
-        appendLittleEndian(tableSize, to: &package)
-
         let packageURL = FileManager.default.temporaryDirectory
-            .appendingPathComponent("ixr-v2-asset-\(UUID().uuidString).ixrp")
+            .appendingPathComponent("ixr-v2-multi-resource-\(UUID().uuidString).ixrp")
         do {
             try package.write(to: packageURL, options: .atomic)
         } catch {
-            report = "Could not create IXRP v2 probe package: \(error)"
+            report = "Could not create multi-resource IXRP v2 probe package: \(error)"
             return
         }
 
         running = true
-        report = "Opening IXRP v2 package and reading 300 bytes across the 1 KiB chunk boundary…"
+        report = "Opening 3-resource IXRP v2 package and testing sequential reads, cache reuse and Metal upload…"
         DispatchQueue.global(qos: .userInitiated).async {
             var packageIndex = UInt32.max
             var message = [CChar](repeating: 0, count: 1024)
@@ -463,46 +487,85 @@ struct ProbeView: View {
 
             var lines = ["Open v2 status: \(openStatus)", String(cString: message)]
             var success = openStatus == 0
+            var totalChunksUsed = 0
+
             if success {
-                let rangeOffset: UInt64 = 900
-                var output = [UInt8](repeating: 0, count: 300)
-                var readMessage = [CChar](repeating: 0, count: 1024)
-                let readStatus = output.withUnsafeMutableBufferPointer { outputPointer in
-                    readMessage.withUnsafeMutableBufferPointer { messagePointer in
-                        ixr_runtime_read_decoded_range_v2(
-                            handle,
-                            packageIndex,
-                            resourceID,
-                            rangeOffset,
-                            outputPointer.baseAddress!,
-                            outputPointer.count,
-                            messagePointer.baseAddress!,
-                            messagePointer.count
-                        )
+                // Read a 300-byte range crossing the 1 KiB boundary in each
+                // resource. Each resource should touch exactly two chunks.
+                for resource in resources {
+                    let rangeOffset: UInt64 = 900
+                    var output = [UInt8](repeating: 0, count: 300)
+                    var readMessage = [CChar](repeating: 0, count: 1024)
+                    let readStatus = output.withUnsafeMutableBufferPointer { outputPointer in
+                        readMessage.withUnsafeMutableBufferPointer { messagePointer in
+                            ixr_runtime_read_decoded_range_v2(
+                                handle,
+                                packageIndex,
+                                resource.id,
+                                rangeOffset,
+                                outputPointer.baseAddress!,
+                                outputPointer.count,
+                                messagePointer.baseAddress!,
+                                messagePointer.count
+                            )
+                        }
                     }
+                    let expected = Array(resource.payload[Int(rangeOffset)..<Int(rangeOffset) + output.count])
+                    let matches = output == expected
+                    let readText = String(cString: readMessage)
+                    lines.append("Resource \(resource.id) range: status=\(readStatus) | bytes_match=\(matches) | \(readText)")
+                    success = readStatus == 0 && matches && readText.contains("chunks_used=2")
+                    if !success { break }
+                    totalChunksUsed += 2
                 }
-                let expected = Array(payload[Int(rangeOffset)..<Int(rangeOffset) + output.count])
-                let matches = output == expected
-                let readText = String(cString: readMessage)
-                lines.append("Decoded range status: \(readStatus) | bytes_match=\(matches) | \(readText)")
-                success = readStatus == 0 && matches && readText.contains("chunks_decoded=2")
-                lines.append("Decoded range expected: bytes=300 | cross_chunk=true | matched=\(matches)")
+                lines.append("V2 MULTI-RESOURCE READ \(success ? "PASS" : "FAIL") | resources=\(success ? resources.count : 0)/\(resources.count) | chunks_used_total=\(totalChunksUsed)")
+
+                // The last resource's two chunks should now be in the shared
+                // decoded LRU. Reading it again should be a cache-only hit.
+                if success {
+                    let cachedResource = resources[2]
+                    var cachedOutput = [UInt8](repeating: 0, count: cachedResource.payload.count)
+                    var cacheMessage = [CChar](repeating: 0, count: 1024)
+                    let cacheStatus = cachedOutput.withUnsafeMutableBufferPointer { outputPointer in
+                        cacheMessage.withUnsafeMutableBufferPointer { messagePointer in
+                            ixr_runtime_read_decoded_range_v2(
+                                handle,
+                                packageIndex,
+                                cachedResource.id,
+                                0,
+                                outputPointer.baseAddress!,
+                                outputPointer.count,
+                                messagePointer.baseAddress!,
+                                messagePointer.count
+                            )
+                        }
+                    }
+                    let cacheText = String(cString: cacheMessage)
+                    let cacheMatches = cachedOutput == cachedResource.payload
+                    lines.append("V2 cache repeat: status=\(cacheStatus) | bytes_match=\(cacheMatches) | \(cacheText)")
+                    success = cacheStatus == 0
+                        && cacheMatches
+                        && cacheText.contains("chunks_decoded=0")
+                        && cacheText.contains("cache_hits=2")
+                }
 
                 if success {
-                    // Repeat upload/readback five times to validate transient
-                    // texture and CPU staging reservations return to baseline.
+                    // Repeat upload/readback five times. The first resource
+                    // was decoded and cached in the sequential-read pass.
                     let stressPasses = 5
+                    let textureResource = resources[0]
                     var passResults: [String] = []
                     var baselineAfterDrop: String?
                     var stableBudget = true
                     var allPasses = true
+
                     for pass in 1...stressPasses {
                         var metalMessage = [CChar](repeating: 0, count: 1024)
                         let metalStatus = metalMessage.withUnsafeMutableBufferPointer { messagePointer in
                             ixr_runtime_stream_decoded_range_v2_to_metal(
                                 handle,
                                 packageIndex,
-                                resourceID,
+                                textureResource.id,
                                 0,
                                 16,
                                 32,
@@ -517,12 +580,13 @@ struct ProbeView: View {
                         if afterDrop != baselineAfterDrop { stableBudget = false }
                         let passOK = metalStatus == 0
                             && metalText.contains("bytes_match=true")
-                            && metalText.contains("chunks_decoded=2")
+                            && metalText.contains("chunks_used=2")
                             && !afterDrop.isEmpty
                         allPasses = allPasses && passOK
-                        passResults.append("V2 Metal pass \(pass)/\(stressPasses): status=\(metalStatus) | bytes_match=\(metalText.contains("bytes_match=true")) | chunks=2 | budget_after_drop=\(afterDrop)")
+                        passResults.append("V2 Metal pass \(pass)/\(stressPasses): status=\(metalStatus) | bytes_match=\(metalText.contains("bytes_match=true")) | chunks_used=2 | cache_hits=\(metalText.contains("cache_hits=2")) | budget_after_drop=\(afterDrop)")
                         if !passOK { break }
                     }
+
                     lines.append(contentsOf: passResults)
                     lines.append("V2 METAL STRESS \(allPasses && stableBudget ? "PASS" : "FAIL") | passes=\(passResults.count)/\(stressPasses) | budget_stable=\(stableBudget) | baseline_after_drop=\(baselineAfterDrop ?? "unknown")")
                     success = allPasses && stableBudget && passResults.count == stressPasses

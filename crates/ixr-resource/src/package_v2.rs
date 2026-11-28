@@ -19,7 +19,7 @@ use crate::chunks::{
 use crate::codec::{decode_zlib, ZlibError};
 use crate::decompression::{DecodeError, DecompressionWorkspace};
 use crate::packer::{pack_resource, PackError, PackOptions, PackStats};
-use crate::ResourceId;
+use crate::{ChunkCache, ResourceId};
 
 pub const PACKAGE_V2_VERSION: u16 = 2;
 pub const PACKAGE_V2_HEADER_SIZE: usize = 24;
@@ -86,7 +86,12 @@ pub enum PackageDecodeError {
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct DecodedRangeStats {
     pub bytes_written: usize,
+    /// Chunks read from the package and decoded during this request.
     pub chunks_decoded: usize,
+    /// Chunks copied from the shared decoded LRU cache.
+    pub cache_hits: usize,
+    /// Newly decoded chunks retained in the shared LRU cache.
+    pub cache_insertions: usize,
 }
 
 /// Sequential package writer. Call add_resource repeatedly, then finish.
@@ -469,6 +474,41 @@ impl<R: Read + Seek> PackageReaderV2<R> {
         output: &mut [u8],
         workspace: &mut DecompressionWorkspace,
     ) -> Result<DecodedRangeStats, PackageV2Error> {
+        self.read_decoded_range_inner(table, relative_offset, output, workspace, None)
+    }
+
+    /// Reads a decoded range with the shared decoded-chunk LRU cache.
+    ///
+    /// Cache insertion is opportunistic: a cache-capacity or shared-budget
+    /// failure never fails the requested read. The package index supplies a
+    /// stable namespace so equal resource IDs in different packages cannot
+    /// alias one another's decoded chunks.
+    pub fn read_decoded_range_cached(
+        &mut self,
+        table: &ChunkTable,
+        relative_offset: u64,
+        output: &mut [u8],
+        workspace: &mut DecompressionWorkspace,
+        cache: &mut ChunkCache,
+        namespace: u64,
+    ) -> Result<DecodedRangeStats, PackageV2Error> {
+        self.read_decoded_range_inner(
+            table,
+            relative_offset,
+            output,
+            workspace,
+            Some((cache, namespace)),
+        )
+    }
+
+    fn read_decoded_range_inner(
+        &mut self,
+        table: &ChunkTable,
+        relative_offset: u64,
+        output: &mut [u8],
+        workspace: &mut DecompressionWorkspace,
+        mut cache: Option<(&mut ChunkCache, u64)>,
+    ) -> Result<DecodedRangeStats, PackageV2Error> {
         let entry = self.entry(table.resource_id())?;
         if table.compressed_size() != entry.payload_size {
             return Err(PackageV2Error::TablePayloadSizeMismatch {
@@ -485,12 +525,19 @@ impl<R: Read + Seek> PackageReaderV2<R> {
             return Err(PackageV2Error::RangeOutOfBounds);
         }
         if output.is_empty() {
-            return Ok(DecodedRangeStats { bytes_written: 0, chunks_decoded: 0 });
+            return Ok(DecodedRangeStats {
+                bytes_written: 0,
+                chunks_decoded: 0,
+                cache_hits: 0,
+                cache_insertions: 0,
+            });
         }
 
         let mut current_offset = relative_offset;
         let mut output_cursor = 0usize;
         let mut chunks_decoded = 0usize;
+        let mut cache_hits = 0usize;
+        let mut cache_insertions = 0usize;
 
         while output_cursor < output.len() {
             let (_, chunk) = table.chunk_for_decoded_offset(current_offset)
@@ -508,59 +555,97 @@ impl<R: Read + Seek> PackageReaderV2<R> {
                 });
             }
 
-            let absolute_offset = entry.payload_offset.checked_add(chunk.compressed_offset)
-                .ok_or(PackageV2Error::ArithmeticOverflow)?;
-            let absolute_end = absolute_offset.checked_add(u64::from(chunk.compressed_size))
-                .ok_or(PackageV2Error::ArithmeticOverflow)?;
-            let payload_end = entry.payload_offset.checked_add(entry.payload_size)
-                .ok_or(PackageV2Error::ArithmeticOverflow)?;
-            if absolute_end > payload_end {
-                return Err(PackageV2Error::InvalidDataLayout);
-            }
-
-            self.reader.seek(SeekFrom::Start(absolute_offset))
-                .map_err(|error| PackageV2Error::Io(error.kind()))?;
-            self.reader.read_exact(&mut workspace.input_buffer_mut()[..compressed_len])
-                .map_err(|error| PackageV2Error::Io(error.kind()))?;
-
-            let decoded = workspace.decode(compressed_len, |encoded, target| {
-                let target = target.get_mut(..decoded_len)
-                    .ok_or(PackageDecodeError::StoredSizeMismatch)?;
-                match chunk.codec {
-                    ResourceCodec::Stored => {
-                        if encoded.len() != decoded_len {
-                            return Err(PackageDecodeError::StoredSizeMismatch);
-                        }
-                        target.copy_from_slice(encoded);
-                        Ok(decoded_len)
-                    }
-                    ResourceCodec::Zlib => decode_zlib(encoded, target)
-                        .map_err(PackageDecodeError::Zlib),
-                }
-            }).map_err(PackageV2Error::Decode)?;
-
-            if decoded.len() != decoded_len {
-                return Err(PackageV2Error::DecodedSizeMismatch {
-                    expected: decoded_len,
-                    actual: decoded.len(),
-                });
-            }
-
             let within_chunk = usize::try_from(current_offset - chunk.decoded_offset)
                 .map_err(|_| PackageV2Error::ArithmeticOverflow)?;
-            let available = decoded.len().checked_sub(within_chunk)
-                .ok_or(PackageV2Error::RangeOutOfBounds)?;
-            let copy_len = available.min(output.len() - output_cursor);
-            output[output_cursor..output_cursor + copy_len]
-                .copy_from_slice(&decoded[within_chunk..within_chunk + copy_len]);
-
-            output_cursor += copy_len;
-            current_offset = current_offset.checked_add(copy_len as u64)
+            let segment_len = (decoded_len - within_chunk)
+                .min(output.len() - output_cursor);
+            let segment_end = within_chunk.checked_add(segment_len)
                 .ok_or(PackageV2Error::ArithmeticOverflow)?;
-            chunks_decoded += 1;
+            let cache_key = chunk.compressed_offset;
+
+            let mut cache_hit = false;
+            if let Some((cache_ref, namespace)) = cache.as_mut() {
+                if let Some(cached) = cache_ref.get_scoped(
+                    *namespace,
+                    table.resource_id(),
+                    cache_key,
+                ) {
+                    if cached.len() == decoded_len {
+                        output[output_cursor..output_cursor + segment_len]
+                            .copy_from_slice(&cached[within_chunk..segment_end]);
+                        cache_hit = true;
+                    }
+                }
+            }
+
+            if cache_hit {
+                cache_hits += 1;
+            } else {
+                let absolute_offset = entry.payload_offset.checked_add(chunk.compressed_offset)
+                    .ok_or(PackageV2Error::ArithmeticOverflow)?;
+                let absolute_end = absolute_offset.checked_add(u64::from(chunk.compressed_size))
+                    .ok_or(PackageV2Error::ArithmeticOverflow)?;
+                let payload_end = entry.payload_offset.checked_add(entry.payload_size)
+                    .ok_or(PackageV2Error::ArithmeticOverflow)?;
+                if absolute_end > payload_end {
+                    return Err(PackageV2Error::InvalidDataLayout);
+                }
+
+                self.reader.seek(SeekFrom::Start(absolute_offset))
+                    .map_err(|error| PackageV2Error::Io(error.kind()))?;
+                self.reader.read_exact(&mut workspace.input_buffer_mut()[..compressed_len])
+                    .map_err(|error| PackageV2Error::Io(error.kind()))?;
+
+                let decoded = workspace.decode(compressed_len, |encoded, target| {
+                    let target = target.get_mut(..decoded_len)
+                        .ok_or(PackageDecodeError::StoredSizeMismatch)?;
+                    match chunk.codec {
+                        ResourceCodec::Stored => {
+                            if encoded.len() != decoded_len {
+                                return Err(PackageDecodeError::StoredSizeMismatch);
+                            }
+                            target.copy_from_slice(encoded);
+                            Ok(decoded_len)
+                        }
+                        ResourceCodec::Zlib => decode_zlib(encoded, target)
+                            .map_err(PackageDecodeError::Zlib),
+                    }
+                }).map_err(PackageV2Error::Decode)?;
+
+                if decoded.len() != decoded_len {
+                    return Err(PackageV2Error::DecodedSizeMismatch {
+                        expected: decoded_len,
+                        actual: decoded.len(),
+                    });
+                }
+
+                output[output_cursor..output_cursor + segment_len]
+                    .copy_from_slice(&decoded[within_chunk..segment_end]);
+
+                if let Some((cache_ref, namespace)) = cache.as_mut() {
+                    if cache_ref.insert_copy_scoped(
+                        *namespace,
+                        table.resource_id(),
+                        cache_key,
+                        decoded,
+                    ) {
+                        cache_insertions += 1;
+                    }
+                }
+                chunks_decoded += 1;
+            }
+
+            output_cursor += segment_len;
+            current_offset = current_offset.checked_add(segment_len as u64)
+                .ok_or(PackageV2Error::ArithmeticOverflow)?;
         }
 
-        Ok(DecodedRangeStats { bytes_written: output_cursor, chunks_decoded })
+        Ok(DecodedRangeStats {
+            bytes_written: output_cursor,
+            chunks_decoded,
+            cache_hits,
+            cache_insertions,
+        })
     }
 }
 
@@ -718,6 +803,6 @@ mod tests {
         let mut empty = [];
         let mut workspace = DecompressionWorkspace::try_new(&budget, 0, 0).unwrap();
         let stats = reader.read_decoded_range(&table, 0, &mut empty, &mut workspace).unwrap();
-        assert_eq!(stats, DecodedRangeStats { bytes_written: 0, chunks_decoded: 0 });
+        assert_eq!(stats, DecodedRangeStats { bytes_written: 0, chunks_decoded: 0, cache_hits: 0, cache_insertions: 0 });
     }
 }

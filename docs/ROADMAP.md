@@ -55,6 +55,8 @@
 - [x] Add budget-first cache copy insertion so streaming cache copies reserve shared memory before allocation.
 - [x] Add bounded stream-to-decode helper using fixed workspace buffers and caller-supplied decoder callback.
 - [x] Reserve package-index memory against shared MemoryBudget before index allocations, and release it with reader lifetime.
+- [x] Add an inspect-only RPF9 64-byte header recognizer that validates the magic and preserves raw bytes without interpreting the TOC.
+- [ ] Reconcile conflicting public RPF9 header-field descriptions against reproducible, lawfully accessible fixtures; no TOC or payload parser until field semantics are established.
 - [ ] Validate upstream format semantics against public specifications and synthetic fixtures.
 - [x] Add a codec-neutral bounded stream-to-decode API that reads one chunk into a budgeted workspace and invokes a caller-supplied decoder.
 - [x] Add a bounded zlib-wrapped DEFLATE codec using flate2's pure-Rust backend; validate invalid, truncated, trailing-input, and undersized-output cases.
@@ -63,11 +65,14 @@
 - [x] Let Runtime register memory-budgeted chunk tables and load arbitrary decoded ranges through its owned PackageReader, workspace, and LRU cache.
 - [x] Define a stable IXCT v1 per-resource chunk-table sidecar record with budget-first parsing and caller-buffer serialization.
 - [x] Add IXRP v2 multi-resource writer and file-backed reader with embedded IXCT tables and selective decoded-range reads.
+- [x] Add bounded Runtime LRU caching for parsed v2 IXCT tables and shared decoded-chunk LRU reuse for v2 ranges.
+- [x] Add multi-resource sequential-read, decoded-cache-hit, cache-pressure eviction, and stop-release tests.
 - [x] Add a bounded host-side per-resource packer that independently compresses chunks and retains Zlib only when it saves at least the configured threshold; otherwise chunks are stored unchanged.
 - [x] Add a multi-resource IXRP v2 package assembler and trailing versioned index that embeds IXCT records; PackageReader lazily loads metadata and streams decoded ranges.
 - [ ] Add content-hash deduplication and an auditable asset manifest before creating distributable resource packs.
 - [ ] Validate actual game-source archive semantics only against a documented format specification or authorized sample files.
-- [ ] Add corrupted-input and memory-pressure coverage.
+- [ ] Add corrupted-input and larger adversarial memory-pressure coverage.
+- [ ] Run multi-resource v2 cache-pressure and sustained streaming tests on iPhone 12 mini.
 - Note: IXRP v1/v2 and IXCT are self-authored research formats, not adapters for actual game archives. Zlib-wrapped DEFLATE and stored chunks are generic codecs, not GTA-specific archive codecs. IXCT v1 is embedded in IXRP v2, and Runtime exposes v2 decoded-range reads through the iOS C ABI.
 
 ## Phase 5 — Memory Budget & Device Integration

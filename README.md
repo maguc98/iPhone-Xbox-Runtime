@@ -100,3 +100,8 @@ IXR is a compatibility/runtime research project. It will not distribute propriet
 ## License
 
 License selection is pending. Until a license is added, the repository is not granted an open-source license by this README.
+
+
+## GTA VI format research
+
+- [GTA VI RPF9 research ledger](docs/GTA_VI_RPF9_RESEARCH.md) — public observations, unresolved field conflicts and the read-only header inspector scope.

@@ -415,11 +415,14 @@ pub extern "C" fn ixr_runtime_read_decoded_range_v2(
         message_out,
         message_capacity,
         &format!(
-            "IXRP V2 DECODE PASS | package={} | resource={} | bytes_written={} | chunks_decoded={} | runtime_budget_used={}",
+            "IXRP V2 DECODE PASS | package={} | resource={} | bytes_written={} | chunks_decoded={} | cache_hits={} | chunks_used={} | cache_insertions={} | runtime_budget_used={}",
             package_index,
             resource_id,
             result.bytes_written,
             result.chunks_decoded,
+            result.cache_hits,
+            result.chunks_decoded + result.cache_hits,
+            result.cache_insertions,
             budget_bytes
         ),
     );
@@ -992,12 +995,15 @@ pub extern "C" fn ixr_runtime_stream_decoded_range_v2_to_metal(
             message_out,
             message_capacity,
             &format!(
-                "IXRP V2→METAL PASS | package={} | resource={} | decoded_offset={} | decoded_bytes={} | chunks_decoded={} | bytes_match=true | texture={}x{} | texture_bytes={} | cpu_staging_reserved={} | shared_budget_before={} | shared_budget_during={} | shared_budget_after_drop={}",
+                "IXRP V2→METAL PASS | package={} | resource={} | decoded_offset={} | decoded_bytes={} | chunks_decoded={} | cache_hits={} | chunks_used={} | cache_insertions={} | bytes_match=true | texture={}x{} | texture_bytes={} | cpu_staging_reserved={} | shared_budget_before={} | shared_budget_during={} | shared_budget_after_drop={}",
                 package_index,
                 resource_id,
                 decoded_offset,
                 decoded.bytes_written,
                 decoded.chunks_decoded,
+                decoded.cache_hits,
+                decoded.chunks_decoded + decoded.cache_hits,
+                decoded.cache_insertions,
                 width,
                 height,
                 texture_bytes,
@@ -1266,7 +1272,8 @@ mod persistent_runtime_tests {
         );
         assert_eq!(output.as_slice(), &payload[600..1300]);
         let read_message = unsafe { CStr::from_ptr(message.as_ptr()) }.to_str().unwrap();
-        assert!(read_message.contains("chunks_decoded=2"));
+        assert!(read_message.contains("chunks_used=2"));
+        assert!(read_message.contains("cache_insertions=2"));
 
         let mut stop_message = [0_i8; 256];
         assert_eq!(ixr_runtime_stop(handle, stop_message.as_mut_ptr(), stop_message.len()), 0);
