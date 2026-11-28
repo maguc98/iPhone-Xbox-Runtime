@@ -4,7 +4,7 @@
 //! compatibility layer. It implements a small instruction subset entirely in
 //! safe Rust so guest semantics can be tested before selecting a larger engine.
 //!
-//! Implemented: 64-bit GPR MOV/ADD/SUB/CMP and logic, bounded 64-bit memory,
+//! Implemented: partial-width and 64-bit GPR MOV/ADD/SUB/CMP and logic, bounded memory,
 //! basic SSE2 XMM operations (MOVDQU/PXOR/PADDQ), NOP, branches, CALL/RET,
 //! PUSH/POP and LEAVE. Calls and stack operations use RSP in bounded guest
 //! memory. Full ISA coverage, AVX/AVX2, Windows ABI, exceptions, and generated
@@ -90,16 +90,21 @@ impl CpuState {
         self.rip
     }
 
+    /// Reads a general-purpose register at its architectural width.
+    ///
+    /// 32-bit aliases return only their low 32 bits; 8/16-bit aliases return
+    /// their corresponding slice. This API does not expose segment or vector
+    /// registers.
     pub fn register(&self, register: Register) -> Option<u64> {
-        register_index(register).map(|index| self.gpr[index])
+        read_gpr_register(self, register)
     }
 
+    /// Writes a general-purpose register using x86-64 alias semantics.
+    ///
+    /// In particular, writing EAX clears the upper half of RAX, while writing
+    /// AX/AL/AH preserves the other bits of the parent register.
     pub fn set_register(&mut self, register: Register, value: u64) -> bool {
-        let Some(index) = register_index(register) else {
-            return false;
-        };
-        self.gpr[index] = value;
-        true
+        write_gpr_register(self, register, value)
     }
 
     pub fn rax(&self) -> u64 {
@@ -139,26 +144,124 @@ impl CpuState {
     }
 }
 
-fn register_index(register: Register) -> Option<usize> {
-    Some(match register {
-        Register::RAX => 0,
-        Register::RCX => 1,
-        Register::RDX => 2,
-        Register::RBX => 3,
-        Register::RSP => 4,
-        Register::RBP => 5,
-        Register::RSI => 6,
-        Register::RDI => 7,
-        Register::R8 => 8,
-        Register::R9 => 9,
-        Register::R10 => 10,
-        Register::R11 => 11,
-        Register::R12 => 12,
-        Register::R13 => 13,
-        Register::R14 => 14,
-        Register::R15 => 15,
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+struct GprSlice {
+    index: usize,
+    width: u8,
+    shift: u8,
+}
+
+impl GprSlice {
+    fn mask(self) -> u64 {
+        if self.width == 64 {
+            u64::MAX
+        } else {
+            (1_u64 << self.width) - 1
+        }
+    }
+}
+
+fn gpr_slice(register: Register) -> Option<GprSlice> {
+    let (index, width, shift) = match register {
+        Register::RAX => (0, 64, 0), Register::RCX => (1, 64, 0),
+        Register::RDX => (2, 64, 0), Register::RBX => (3, 64, 0),
+        Register::RSP => (4, 64, 0), Register::RBP => (5, 64, 0),
+        Register::RSI => (6, 64, 0), Register::RDI => (7, 64, 0),
+        Register::R8 => (8, 64, 0), Register::R9 => (9, 64, 0),
+        Register::R10 => (10, 64, 0), Register::R11 => (11, 64, 0),
+        Register::R12 => (12, 64, 0), Register::R13 => (13, 64, 0),
+        Register::R14 => (14, 64, 0), Register::R15 => (15, 64, 0),
+
+        Register::EAX => (0, 32, 0), Register::ECX => (1, 32, 0),
+        Register::EDX => (2, 32, 0), Register::EBX => (3, 32, 0),
+        Register::ESP => (4, 32, 0), Register::EBP => (5, 32, 0),
+        Register::ESI => (6, 32, 0), Register::EDI => (7, 32, 0),
+        Register::R8D => (8, 32, 0), Register::R9D => (9, 32, 0),
+        Register::R10D => (10, 32, 0), Register::R11D => (11, 32, 0),
+        Register::R12D => (12, 32, 0), Register::R13D => (13, 32, 0),
+        Register::R14D => (14, 32, 0), Register::R15D => (15, 32, 0),
+
+        Register::AX => (0, 16, 0), Register::CX => (1, 16, 0),
+        Register::DX => (2, 16, 0), Register::BX => (3, 16, 0),
+        Register::SP => (4, 16, 0), Register::BP => (5, 16, 0),
+        Register::SI => (6, 16, 0), Register::DI => (7, 16, 0),
+        Register::R8W => (8, 16, 0), Register::R9W => (9, 16, 0),
+        Register::R10W => (10, 16, 0), Register::R11W => (11, 16, 0),
+        Register::R12W => (12, 16, 0), Register::R13W => (13, 16, 0),
+        Register::R14W => (14, 16, 0), Register::R15W => (15, 16, 0),
+
+        Register::AL => (0, 8, 0), Register::CL => (1, 8, 0),
+        Register::DL => (2, 8, 0), Register::BL => (3, 8, 0),
+        Register::SPL => (4, 8, 0), Register::BPL => (5, 8, 0),
+        Register::SIL => (6, 8, 0), Register::DIL => (7, 8, 0),
+        Register::R8L => (8, 8, 0), Register::R9L => (9, 8, 0),
+        Register::R10L => (10, 8, 0), Register::R11L => (11, 8, 0),
+        Register::R12L => (12, 8, 0), Register::R13L => (13, 8, 0),
+        Register::R14L => (14, 8, 0), Register::R15L => (15, 8, 0),
+
+        // The legacy high-byte registers exist only without a REX prefix.
+        Register::AH => (0, 8, 8), Register::CH => (1, 8, 8),
+        Register::DH => (2, 8, 8), Register::BH => (3, 8, 8),
         _ => return None,
-    })
+    };
+    Some(GprSlice { index, width, shift })
+}
+
+fn read_gpr_register(state: &CpuState, register: Register) -> Option<u64> {
+    let slice = gpr_slice(register)?;
+    Some((state.gpr[slice.index] >> slice.shift) & slice.mask())
+}
+
+fn write_gpr_register(state: &mut CpuState, register: Register, value: u64) -> bool {
+    let Some(slice) = gpr_slice(register) else {
+        return false;
+    };
+    let value = value & slice.mask();
+    if slice.width == 64 {
+        state.gpr[slice.index] = value;
+    } else if slice.width == 32 {
+        // Any 32-bit GPR write zero-extends to the full 64-bit register.
+        state.gpr[slice.index] = value;
+    } else {
+        let shifted_mask = slice.mask() << slice.shift;
+        state.gpr[slice.index] =
+            (state.gpr[slice.index] & !shifted_mask) | (value << slice.shift);
+    }
+    true
+}
+
+fn register_index(register: Register) -> Option<usize> {
+    let slice = gpr_slice(register)?;
+    (slice.width == 64 && slice.shift == 0).then_some(slice.index)
+}
+
+fn read_gpr_operand(
+    state: &CpuState,
+    instruction: &iced_x86::Instruction,
+    operand: u32,
+    width: u8,
+) -> Option<u64> {
+    let value = match instruction.op_kind(operand) {
+        OpKind::Register => {
+            let register = instruction.op_register(operand);
+            let slice = gpr_slice(register)?;
+            if slice.width != width {
+                return None;
+            }
+            read_gpr_register(state, register)?
+        }
+        OpKind::Immediate8to16 => instruction.immediate8to16() as i64 as u64,
+        OpKind::Immediate8to32 => instruction.immediate8to32() as i64 as u64,
+        OpKind::Immediate8to64 => instruction.immediate8to64() as u64,
+        OpKind::Immediate32to64 => instruction.immediate32to64() as u64,
+        OpKind::Immediate8 => instruction.immediate8() as u64,
+        OpKind::Immediate16 => instruction.immediate16() as u64,
+        OpKind::Immediate32 => instruction.immediate32() as u64,
+        OpKind::Immediate64 => instruction.immediate64(),
+        _ => return None,
+    };
+    let mask = if width == 64 { u64::MAX } else { (1_u64 << width) - 1 };
+    Some(value & mask)
 }
 
 fn xmm_index(register: Register) -> Option<usize> {
@@ -183,25 +286,6 @@ fn xmm_index(register: Register) -> Option<usize> {
     })
 }
 
-fn read_64bit_operand(
-    state: &CpuState,
-    instruction: &iced_x86::Instruction,
-    operand: u32,
-) -> Option<u64> {
-    match instruction.op_kind(operand) {
-        OpKind::Register => {
-            let index = register_index(instruction.op_register(operand))?;
-            Some(state.gpr[index])
-        }
-        OpKind::Immediate8to64 => Some(instruction.immediate8to64() as u64),
-        OpKind::Immediate32to64 => Some(instruction.immediate32to64() as u64),
-        OpKind::Immediate64 => Some(instruction.immediate64()),
-        OpKind::Immediate32 => Some(instruction.immediate32() as u64),
-        OpKind::Immediate16 => Some(instruction.immediate16() as u64),
-        OpKind::Immediate8 => Some(instruction.immediate8() as u64),
-        _ => None,
-    }
-}
 
 fn memory_address(
     state: &CpuState,
@@ -359,25 +443,40 @@ fn pop_u64(state: &mut CpuState, ip: u64) -> Result<u64, CpuError> {
     Ok(value)
 }
 
-fn set_sub_flags(state: &mut CpuState, lhs: u64, rhs: u64, result: u64) {
+fn width_mask(width: u8) -> u64 {
+    if width == 64 { u64::MAX } else { (1_u64 << width) - 1 }
+}
+
+fn set_sub_flags_width(state: &mut CpuState, lhs: u64, rhs: u64, result: u64, width: u8) {
+    let mask = width_mask(width);
+    let sign_bit = 1_u64 << (width - 1);
+    let lhs = lhs & mask;
+    let rhs = rhs & mask;
+    let result = result & mask;
     state.zero = result == 0;
-    state.sign = (result >> 63) != 0;
+    state.sign = (result & sign_bit) != 0;
     state.parity = (result as u8).count_ones().is_multiple_of(2);
     state.carry = lhs < rhs;
-    state.overflow = ((lhs ^ rhs) & (lhs ^ result) & (1_u64 << 63)) != 0;
+    state.overflow = ((lhs ^ rhs) & (lhs ^ result) & sign_bit) != 0;
 }
 
-fn set_add_flags(state: &mut CpuState, lhs: u64, rhs: u64, result: u64) {
+fn set_add_flags_width(state: &mut CpuState, lhs: u64, rhs: u64, result: u64, width: u8) {
+    let mask = width_mask(width);
+    let sign_bit = 1_u64 << (width - 1);
+    let lhs = lhs & mask;
+    let rhs = rhs & mask;
+    let result = result & mask;
     state.zero = result == 0;
-    state.sign = (result >> 63) != 0;
+    state.sign = (result & sign_bit) != 0;
     state.parity = (result as u8).count_ones().is_multiple_of(2);
-    state.carry = result < lhs;
-    state.overflow = (!(lhs ^ rhs) & (lhs ^ result) & (1_u64 << 63)) != 0;
+    state.carry = (lhs as u128 + rhs as u128) > mask as u128;
+    state.overflow = (!(lhs ^ rhs) & (lhs ^ result) & sign_bit) != 0;
 }
 
-fn set_logic_flags(state: &mut CpuState, result: u64) {
+fn set_logic_flags_width(state: &mut CpuState, result: u64, width: u8) {
+    let result = result & width_mask(width);
     state.zero = result == 0;
-    state.sign = (result >> 63) != 0;
+    state.sign = (result & (1_u64 << (width - 1))) != 0;
     state.parity = (result as u8).count_ones().is_multiple_of(2);
     state.carry = false;
     state.overflow = false;
@@ -408,7 +507,7 @@ fn condition(state: &CpuState, mnemonic: Mnemonic) -> Option<bool> {
 /// Execute a bounded x86-64 subset in a virtual CPU state.
 ///
 /// Supported subset:
-/// - 64-bit GPR MOV/ADD/SUB/CMP/AND/OR/XOR/TEST, plus LEA
+/// - 8/16/32/64-bit GPR MOV/ADD/SUB/CMP/AND/OR/XOR/TEST, plus 64-bit LEA
 /// - 64-bit guest-memory MOV with base/index/scale/displacement addressing
 /// - SSE2 XMM MOVDQU, PXOR and PADDQ (128-bit values, unaligned MOVDQU)
 /// - NOP, direct JMP/Jcc, JRCXZ, LOOP/LOOPE/LOOPNE
@@ -548,57 +647,62 @@ pub fn execute_x86_64(
                 state.rip = next_ip;
             }
             Mnemonic::Mov if instruction.op0_kind() == OpKind::Register => {
-                let Some(dst) = register_index(instruction.op0_register()) else {
+                let Some(dst) = gpr_slice(instruction.op0_register()) else {
                     return Err(CpuError::UnsupportedInstruction { ip, mnemonic });
                 };
-                let Some(value) = read_64bit_operand(&state, &instruction, 1) else {
+                let Some(value) = read_gpr_operand(&state, &instruction, 1, dst.width) else {
                     return Err(CpuError::UnsupportedInstruction { ip, mnemonic });
                 };
-                state.gpr[dst] = value;
+                write_gpr_register(&mut state, instruction.op0_register(), value);
                 state.rip = next_ip;
             }
             Mnemonic::And | Mnemonic::Or | Mnemonic::Xor | Mnemonic::Test
                 if instruction.op0_kind() == OpKind::Register =>
             {
-                let Some(dst) = register_index(instruction.op0_register()) else {
+                let Some(dst) = gpr_slice(instruction.op0_register()) else {
                     return Err(CpuError::UnsupportedInstruction { ip, mnemonic });
                 };
-                let Some(rhs) = read_64bit_operand(&state, &instruction, 1) else {
+                let Some(lhs) = read_gpr_register(&state, instruction.op0_register()) else {
                     return Err(CpuError::UnsupportedInstruction { ip, mnemonic });
                 };
-                let lhs = state.gpr[dst];
+                let Some(rhs) = read_gpr_operand(&state, &instruction, 1, dst.width) else {
+                    return Err(CpuError::UnsupportedInstruction { ip, mnemonic });
+                };
                 let result = match mnemonic {
                     Mnemonic::And | Mnemonic::Test => lhs & rhs,
                     Mnemonic::Or => lhs | rhs,
                     Mnemonic::Xor => lhs ^ rhs,
                     _ => unreachable!(),
-                };
-                set_logic_flags(&mut state, result);
+                } & dst.mask();
+                set_logic_flags_width(&mut state, result, dst.width);
                 if mnemonic != Mnemonic::Test {
-                    state.gpr[dst] = result;
+                    write_gpr_register(&mut state, instruction.op0_register(), result);
                 }
                 state.rip = next_ip;
             }
             Mnemonic::Add | Mnemonic::Sub | Mnemonic::Cmp
                 if instruction.op0_kind() == OpKind::Register =>
             {
-                let Some(dst) = register_index(instruction.op0_register()) else {
+                let Some(dst) = gpr_slice(instruction.op0_register()) else {
                     return Err(CpuError::UnsupportedInstruction { ip, mnemonic });
                 };
-                let Some(rhs) = read_64bit_operand(&state, &instruction, 1) else {
+                let Some(lhs) = read_gpr_register(&state, instruction.op0_register()) else {
                     return Err(CpuError::UnsupportedInstruction { ip, mnemonic });
                 };
-                let lhs = state.gpr[dst];
-                if mnemonic == Mnemonic::Add {
-                    let result = lhs.wrapping_add(rhs);
-                    set_add_flags(&mut state, lhs, rhs, result);
-                    state.gpr[dst] = result;
+                let Some(rhs) = read_gpr_operand(&state, &instruction, 1, dst.width) else {
+                    return Err(CpuError::UnsupportedInstruction { ip, mnemonic });
+                };
+                let result = if mnemonic == Mnemonic::Add {
+                    let result = lhs.wrapping_add(rhs) & dst.mask();
+                    set_add_flags_width(&mut state, lhs, rhs, result, dst.width);
+                    result
                 } else {
-                    let result = lhs.wrapping_sub(rhs);
-                    set_sub_flags(&mut state, lhs, rhs, result);
-                    if mnemonic == Mnemonic::Sub {
-                        state.gpr[dst] = result;
-                    }
+                    let result = lhs.wrapping_sub(rhs) & dst.mask();
+                    set_sub_flags_width(&mut state, lhs, rhs, result, dst.width);
+                    result
+                };
+                if mnemonic != Mnemonic::Cmp {
+                    write_gpr_register(&mut state, instruction.op0_register(), result);
                 }
                 state.rip = next_ip;
             }
