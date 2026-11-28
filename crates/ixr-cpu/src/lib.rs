@@ -1709,6 +1709,73 @@ mod tests {
     }
 
     #[test]
+    fn register_shifts_support_immediate_cl_counts_and_zero_count() {
+        // shl eax,1: the sign bit is shifted out and the result becomes 2.
+        let mut shl_state = CpuState::new();
+        assert!(shl_state.set_register(Register::EAX, 0x8000_0001));
+        let shl = execute_x86_64(&[0xD1, 0xE0, 0xC3], shl_state, 4).unwrap();
+        assert_eq!(shl.register(Register::RAX), Some(2));
+        assert!(shl.carry);
+        assert!(shl.overflow);
+        assert!(!shl.sign);
+
+        // shr eax,cl with CL=1 moves the original sign bit into CF.
+        let mut shr_state = CpuState::new();
+        assert!(shr_state.set_register(Register::EAX, 0x8000_0000));
+        assert!(shr_state.set_register(Register::CL, 1));
+        let shr = execute_x86_64(&[0xD3, 0xE8, 0xC3], shr_state, 4).unwrap();
+        assert_eq!(shr.register(Register::EAX), Some(0x4000_0000));
+        assert!(!shr.carry);
+        assert!(shr.overflow);
+        assert!(!shr.sign);
+
+        // sar al,1 sign-fills the high bit.
+        let mut sar_state = CpuState::new();
+        assert!(sar_state.set_register(Register::AL, 0x80));
+        let sar = execute_x86_64(&[0xC0, 0xF8, 0x01, 0xC3], sar_state, 4).unwrap();
+        assert_eq!(sar.register(Register::AL), Some(0xC0));
+        assert!(sar.sign);
+        assert!(!sar.carry);
+        assert!(!sar.overflow);
+
+        // A zero shift count leaves destination and every tracked flag intact.
+        let mut zero_state = CpuState::new();
+        assert!(zero_state.set_register(Register::EAX, 0x1234_5678));
+        assert!(zero_state.set_register(Register::CL, 0));
+        zero_state.zero = true;
+        zero_state.carry = true;
+        zero_state.sign = true;
+        zero_state.overflow = true;
+        zero_state.parity = true;
+        let zero = execute_x86_64(&[0xD3, 0xE0, 0xC3], zero_state, 4).unwrap();
+        assert_eq!(zero.register(Register::RAX), Some(0x1234_5678));
+        assert!(zero.zero && zero.carry && zero.sign && zero.overflow && zero.parity);
+    }
+
+    #[test]
+    fn shifts_support_bounded_guest_memory_and_reject_undefined_count_flags() {
+        let mut state = CpuState::new();
+        assert!(state.set_register(Register::RBX, 0x2701));
+        assert!(state.write_memory(0x2701, &0x4000_0000_u32.to_le_bytes()));
+        // shl dword ptr [rbx],1 ; ret
+        let result = execute_x86_64(&[0xC1, 0x23, 0x01, 0xC3], state, 4).unwrap();
+        assert_eq!(
+            &result.memory()[0x2701..0x2705],
+            &0x8000_0000_u32.to_le_bytes()
+        );
+        assert!(result.sign);
+        assert!(result.overflow);
+        assert!(!result.carry);
+
+        // A byte shift by 8 has architecturally undefined CF here; the
+        // interpreter rejects it instead of inventing a value.
+        assert!(matches!(
+            execute_x86_64(&[0xC0, 0xE0, 0x08, 0xC3], CpuState::new(), 4),
+            Err(CpuError::UnsupportedInstruction { mnemonic: Mnemonic::Shl, .. })
+        ));
+    }
+
+    #[test]
     fn xchg_register_operands_apply_width_alias_semantics_and_preserve_flags() {
         let mut state = CpuState::new();
         assert!(state.set_register(Register::RAX, 0x1122_3344_5566_7788));
