@@ -465,6 +465,24 @@ mod tests {
     }
 
     #[test]
+    fn serialized_chunk_table_reserves_budget_before_allocating_descriptors() {
+        let source_budget = MemoryBudget::new(1024);
+        let source = ChunkTable::try_new(
+            &source_budget, ResourceId(9), 12, 20, &descriptors(),
+        ).unwrap();
+        let mut encoded = vec![0u8; source.serialized_len().unwrap()];
+        source.write_serialized(&mut encoded).unwrap();
+
+        let constrained_budget = MemoryBudget::new(1);
+        assert!(matches!(
+            ChunkTable::parse_serialized(&constrained_budget, &encoded),
+            Err(ChunkTableFormatError::Table(ChunkTableError::MemoryBudget(_))),
+        ));
+        assert_eq!(constrained_budget.used_bytes(), 0);
+        assert_eq!(constrained_budget.peak_bytes(), 0);
+    }
+
+    #[test]
     fn serialized_chunk_table_rejects_discontinuous_ranges() {
         let source_budget = MemoryBudget::new(1024);
         let source = ChunkTable::try_new(
