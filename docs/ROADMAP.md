@@ -61,7 +61,8 @@
 - [x] Let Runtime register memory-budgeted chunk tables and load arbitrary decoded ranges through its owned PackageReader, workspace, and LRU cache.
 - [x] Define a stable IXCT v1 per-resource chunk-table sidecar record with budget-first parsing and caller-buffer serialization.
 - [ ] Embed IXCT records in a versioned IXRP package index and teach PackageReader to stream decoded resource ranges directly from it.
-- [ ] Add a compact host-side asset packer that independently compresses chunks and stores already-compressed or incompressible chunks unchanged.
+- [x] Add a bounded host-side per-resource packer that independently compresses chunks and retains Zlib only when it saves at least the configured threshold; otherwise chunks are stored unchanged.
+- [ ] Add a multi-resource IXRP package assembler and a versioned index that embeds IXCT records for PackageReader.
 - [ ] Add content-hash deduplication and an auditable asset manifest before creating distributable resource packs.
 - [ ] Validate actual game-source archive semantics only against a documented format specification or authorized sample files.
 - [ ] Add corrupted-input and memory-pressure coverage.
