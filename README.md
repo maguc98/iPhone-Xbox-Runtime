@@ -35,6 +35,15 @@ target device is the **iPhone 12 mini (A14, 4 GB RAM)**.
 - **IXR Platform iOS:** iOS integration and app-facing bridge.
 - **IXR App:** Swift/SwiftUI test shell.
 
+## iOS Metal hardware probe
+
+A standalone SwiftUI app is now present at `ios/MetalProbe`. It renders an
+offscreen triangle using Metal, waits for GPU completion, and reports GPU name,
+corner/center BGRA pixels, and command status. This app currently probes the
+native iOS Metal API independently; it is not bridged to the Rust backend.
+GitHub Actions builds this probe for the iOS Simulator. Device execution still
+requires installing/signing it on an iPhone.
+
 ## Current graphics diagnostic
 
 The iOS-only MetalBackend can render the self-authored
