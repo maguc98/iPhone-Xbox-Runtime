@@ -4,7 +4,7 @@
 
 IXR explores a native iOS runtime architecture for studying compatibility, resource streaming, memory budgeting, and graphics translation. The initial target device is the **iPhone 12 mini (A14, 4 GB RAM)**.
 
-> **Status:** Phase 0 — Architecture & Compatibility Audit. This repository is research scaffolding. It does not run GTA VI, contain game assets, or claim compatibility with any commercial game.
+> **Status:** Research prototype — the x86-64 interpreter feasibility work and bounded resource pipeline are in progress. This branch adds file-backed IXRP range reads. The project does not run GTA VI, contain game assets, or claim compatibility with any commercial game.
 
 ## Goals
 
