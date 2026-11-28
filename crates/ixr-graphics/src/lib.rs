@@ -3,6 +3,12 @@
 pub mod resources;
 pub use resources::*;
 
+#[cfg(target_os = "ios")]
+pub mod metal_backend;
+
+#[cfg(target_os = "ios")]
+pub use metal_backend::{MetalBackend, MetalBuffer, MetalTexture};
+
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum RendererState {
     Uninitialized,
