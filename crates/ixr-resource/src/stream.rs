@@ -9,6 +9,7 @@ use std::fs::File;
 use std::io::{self, Read, Seek, SeekFrom};
 use std::path::Path;
 
+use super::decompression::{DecodeError, DecompressionWorkspace};
 use super::{HEADER_SIZE, INDEX_ENTRY_SIZE, PACKAGE_MAGIC, PACKAGE_VERSION, ResourceEntry, ResourceId};
 
 /// Maximum index allocation accepted by this first streaming implementation.
@@ -52,6 +53,14 @@ impl std::fmt::Display for StreamError {
 }
 
 impl std::error::Error for StreamError {}
+
+/// Failure while reading and decoding one bounded resource chunk.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum StreamDecodeError<E> {
+    Stream(StreamError),
+    Decode(DecodeError<E>),
+}
+
 
 fn io_error(error: io::Error) -> StreamError {
     StreamError::Io(error.kind())
@@ -136,6 +145,42 @@ impl<R: Read + Seek> PackageReader<R> {
 
     pub fn entry(&self, id: ResourceId) -> Result<ResourceEntry, StreamError> {
         self.entries.get(&id).copied().ok_or(StreamError::ResourceNotFound(id))
+    }
+
+    /// Reads one encoded resource chunk into a budgeted workspace and decodes it.
+    ///
+    /// compressed_len describes one independently decodable chunk and must
+    /// fit the workspace input buffer. The decoder writes only to the fixed
+    /// output slice; this API cannot grow that allocation.
+    ///
+    /// This is codec-neutral. The caller must supply a decoder for a format
+    /// it has independently validated; this does not implement game codecs.
+    pub fn read_and_decode<'w, E>(
+        &mut self,
+        id: ResourceId,
+        relative_offset: u64,
+        compressed_len: usize,
+        workspace: &'w mut DecompressionWorkspace,
+        decoder: impl FnOnce(&[u8], &mut [u8]) -> Result<usize, E>,
+    ) -> Result<&'w [u8], StreamDecodeError<E>> {
+        let input_capacity = workspace.input_capacity();
+        if compressed_len > input_capacity {
+            return Err(StreamDecodeError::Decode(DecodeError::InputTooLarge {
+                supplied_bytes: compressed_len,
+                input_capacity,
+            }));
+        }
+
+        self.read_range(
+            id,
+            relative_offset,
+            &mut workspace.input_buffer_mut()[..compressed_len],
+        )
+        .map_err(StreamDecodeError::Stream)?;
+
+        workspace
+            .decode(compressed_len, decoder)
+            .map_err(StreamDecodeError::Decode)
     }
 
     /// Reads exactly output.len() bytes from a resource-relative range.
@@ -269,6 +314,109 @@ mod tests {
             PackageReader::from_reader(Cursor::new(bytes)),
             Err(StreamError::IndexTooLarge { .. })
         ));
+    }
+
+    #[test]
+    fn reads_and_decodes_a_bounded_chunk_through_the_public_pipeline() {
+        use crate::decompression::DecompressionWorkspace;
+        use ixr_memory::MemoryBudget;
+
+        // Test-only RLE fixture; this is not a production game codec.
+        let encoded = [3u8, b'A', 2, b'B'];
+        let bytes = package(&[(91, &encoded)]);
+        let mut reader = PackageReader::from_reader(Cursor::new(bytes)).unwrap();
+        let budget = MemoryBudget::new(32);
+        let mut workspace = DecompressionWorkspace::try_new(&budget, 8, 8).unwrap();
+
+        let decoded = reader
+            .read_and_decode(ResourceId(91), 0, encoded.len(), &mut workspace, |input, output| {
+                if input.len() % 2 != 0 {
+                    return Err("malformed RLE fixture");
+                }
+                let mut written = 0usize;
+                for pair in input.chunks_exact(2) {
+                    let end = written.checked_add(pair[0] as usize).ok_or("length overflow")?;
+                    let target = output.get_mut(written..end).ok_or("output capacity exceeded")?;
+                    target.fill(pair[1]);
+                    written = end;
+                }
+                Ok(written)
+            })
+            .unwrap();
+
+        assert_eq!(decoded, b"AAABB");
+        assert_eq!(budget.used_bytes(), 16);
+        drop(workspace);
+        assert_eq!(budget.used_bytes(), 0);
+    }
+
+    #[test]
+    fn pipeline_rejects_encoded_chunks_larger_than_workspace_before_io_or_decode() {
+        use crate::decompression::DecompressionWorkspace;
+        use ixr_memory::MemoryBudget;
+
+        let bytes = package(&[(91, b"abcd")]);
+        let mut reader = PackageReader::from_reader(Cursor::new(bytes)).unwrap();
+        let budget = MemoryBudget::new(8);
+        let mut workspace = DecompressionWorkspace::try_new(&budget, 2, 6).unwrap();
+        let mut called = false;
+
+        let result = reader.read_and_decode(ResourceId(91), 0, 3, &mut workspace, |_, _| {
+            called = true;
+            Ok::<usize, ()>(0)
+        });
+
+        assert_eq!(
+            result,
+            Err(StreamDecodeError::Decode(DecodeError::InputTooLarge {
+                supplied_bytes: 3,
+                input_capacity: 2,
+            }))
+        );
+        assert!(!called);
+        assert_eq!(budget.used_bytes(), 8);
+    }
+
+    #[test]
+    fn pipeline_propagates_file_range_errors_without_calling_the_decoder() {
+        use crate::decompression::DecompressionWorkspace;
+        use ixr_memory::MemoryBudget;
+
+        let bytes = package(&[(91, b"abcd")]);
+        let mut reader = PackageReader::from_reader(Cursor::new(bytes)).unwrap();
+        let budget = MemoryBudget::new(8);
+        let mut workspace = DecompressionWorkspace::try_new(&budget, 4, 4).unwrap();
+        let mut called = false;
+
+        let result = reader.read_and_decode(ResourceId(91), 3, 2, &mut workspace, |_, _| {
+            called = true;
+            Ok::<usize, ()>(0)
+        });
+
+        assert_eq!(result, Err(StreamDecodeError::Stream(StreamError::RangeOutOfBounds)));
+        assert!(!called);
+        assert_eq!(budget.used_bytes(), 8);
+    }
+
+    #[test]
+    fn pipeline_propagates_decoder_errors_without_releasing_live_workspace() {
+        use crate::decompression::DecompressionWorkspace;
+        use ixr_memory::MemoryBudget;
+
+        let bytes = package(&[(91, b"bad!")]);
+        let mut reader = PackageReader::from_reader(Cursor::new(bytes)).unwrap();
+        let budget = MemoryBudget::new(8);
+        let mut workspace = DecompressionWorkspace::try_new(&budget, 4, 4).unwrap();
+
+        let result = reader.read_and_decode(ResourceId(91), 0, 4, &mut workspace, |_, _| {
+            Err::<usize, _>("corrupt encoded chunk")
+        });
+
+        assert_eq!(
+            result,
+            Err(StreamDecodeError::Decode(DecodeError::Codec("corrupt encoded chunk")))
+        );
+        assert_eq!(budget.used_bytes(), 8);
     }
 
     #[test]
