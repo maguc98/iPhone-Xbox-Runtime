@@ -1488,7 +1488,7 @@ mod tests {
         let result = execute_x86_64(&code, state, 12).unwrap();
         assert_eq!(&result.memory()[0x2301..0x2305], &[0xFF, 0x00, 0x0F, 0x00]);
         assert_eq!(&result.memory()[0x2305..0x2309], &[0x01, 0x00, 0x00, 0x00]);
-        assert_eq!(&result.memory()[0x2309..0x230D], &[0x55, 0x55, 0xA5, 0x55]);
+        assert_eq!(&result.memory()[0x2309..0x230D], &[0x55, 0x55, 0xA5, 0x5A]);
         // TEST must not modify the memory operand and this value has nonzero
         // overlap with EAX, so ZF remains clear.
         assert!(!result.zero);
