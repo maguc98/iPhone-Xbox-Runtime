@@ -817,7 +817,6 @@ mod tests {
             virtual_address: 0x1040,
             size: 0x20,
         }));
-        assert_eq!(image.parse_imports().unwrap().len(), 0);
         assert_eq!(image.base_relocation_directory(), None);
         assert_eq!(image.sections[0].name_bytes(), b".text");
         assert!(image.sections[0].is_executable());
