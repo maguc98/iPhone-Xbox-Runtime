@@ -3,7 +3,7 @@
 **Experimental native iOS ARM64 runtime and compatibility research project.**
 
 IXR explores a native iOS runtime architecture for studying x86-64 execution,
-resource streaming, memory budgeting, and graphics translation. The initial
+resource streaming, memory budgeting, and graphics translation. The loader now\nconnects bounded file-backed reads with the budgeted LRU cache. The initial
 target device is the **iPhone 12 mini (A14, 4 GB RAM)**.
 
 > **Status:** Research prototype. The repository contains a bounded x86-64
@@ -35,7 +35,7 @@ target device is the **iPhone 12 mini (A14, 4 GB RAM)**.
 - **IXR Platform iOS:** iOS integration and app-facing bridge.
 - **IXR App:** Swift/SwiftUI test shell.
 
-## iOS Metal hardware probe
+## Bounded resource streaming\n\nThe loader exposes a cache-aware range-read helper over the file-backed IXRP\nreader. Reads use caller-owned output buffers, report cache hits, and remain\nsuccessful when cache pressure prevents retaining the requested chunk. Cache\ncopy insertion reserves shared MemoryBudget capacity before allocating the\ncache-owned copy. This integration uses the self-authored IXRP research format;\nit is not a commercial game archive parser.\n\n## iOS Metal hardware probe
 
 A standalone SwiftUI app is now present at `ios/MetalProbe`. It renders an
 offscreen triangle using Metal, waits for GPU completion, and reports GPU name,
