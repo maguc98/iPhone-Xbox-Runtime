@@ -801,22 +801,26 @@ fn unary_gpr_result(
 
 fn condition(state: &CpuState, mnemonic: Mnemonic) -> Option<bool> {
     Some(match mnemonic {
-        Mnemonic::Je => state.zero,
-        Mnemonic::Jne => !state.zero,
-        Mnemonic::Jb => state.carry,
-        Mnemonic::Jae => !state.carry,
-        Mnemonic::Jbe => state.carry || state.zero,
-        Mnemonic::Ja => !state.carry && !state.zero,
-        Mnemonic::Jl => state.sign != state.overflow,
-        Mnemonic::Jge => state.sign == state.overflow,
-        Mnemonic::Jle => state.zero || state.sign != state.overflow,
-        Mnemonic::Jg => !state.zero && state.sign == state.overflow,
-        Mnemonic::Js => state.sign,
-        Mnemonic::Jns => !state.sign,
-        Mnemonic::Jo => state.overflow,
-        Mnemonic::Jno => !state.overflow,
-        Mnemonic::Jp => state.parity,
-        Mnemonic::Jnp => !state.parity,
+        Mnemonic::Je | Mnemonic::Cmove | Mnemonic::Sete => state.zero,
+        Mnemonic::Jne | Mnemonic::Cmovne | Mnemonic::Setne => !state.zero,
+        Mnemonic::Jb | Mnemonic::Cmovb | Mnemonic::Setb => state.carry,
+        Mnemonic::Jae | Mnemonic::Cmovae | Mnemonic::Setae => !state.carry,
+        Mnemonic::Jbe | Mnemonic::Cmovbe | Mnemonic::Setbe => state.carry || state.zero,
+        Mnemonic::Ja | Mnemonic::Cmova | Mnemonic::Seta => !state.carry && !state.zero,
+        Mnemonic::Jl | Mnemonic::Cmovl | Mnemonic::Setl => state.sign != state.overflow,
+        Mnemonic::Jge | Mnemonic::Cmovge | Mnemonic::Setge => state.sign == state.overflow,
+        Mnemonic::Jle | Mnemonic::Cmovle | Mnemonic::Setle => {
+            state.zero || state.sign != state.overflow
+        }
+        Mnemonic::Jg | Mnemonic::Cmovg | Mnemonic::Setg => {
+            !state.zero && state.sign == state.overflow
+        }
+        Mnemonic::Js | Mnemonic::Cmovs | Mnemonic::Sets => state.sign,
+        Mnemonic::Jns | Mnemonic::Cmovns | Mnemonic::Setns => !state.sign,
+        Mnemonic::Jo | Mnemonic::Cmovo | Mnemonic::Seto => state.overflow,
+        Mnemonic::Jno | Mnemonic::Cmovno | Mnemonic::Setno => !state.overflow,
+        Mnemonic::Jp | Mnemonic::Cmovp | Mnemonic::Setp => state.parity,
+        Mnemonic::Jnp | Mnemonic::Cmovnp | Mnemonic::Setnp => !state.parity,
         _ => return None,
     })
 }
@@ -1206,6 +1210,83 @@ pub fn execute_x86_64(
                 set_logic_flags_width(&mut state, result, dst.width);
                 if mnemonic != Mnemonic::Test {
                     write_gpr_register(&mut state, instruction.op0_register(), result);
+                }
+                state.rip = next_ip;
+            }
+            Mnemonic::Cmova
+            | Mnemonic::Cmovae
+            | Mnemonic::Cmovb
+            | Mnemonic::Cmovbe
+            | Mnemonic::Cmove
+            | Mnemonic::Cmovg
+            | Mnemonic::Cmovge
+            | Mnemonic::Cmovl
+            | Mnemonic::Cmovle
+            | Mnemonic::Cmovne
+            | Mnemonic::Cmovno
+            | Mnemonic::Cmovnp
+            | Mnemonic::Cmovns
+            | Mnemonic::Cmovo
+            | Mnemonic::Cmovp
+            | Mnemonic::Cmovs
+                if instruction.op0_kind() == OpKind::Register =>
+            {
+                let Some(dst) = gpr_slice(instruction.op0_register()) else {
+                    return Err(CpuError::UnsupportedInstruction { ip, mnemonic });
+                };
+                if !matches!(dst.width, 16 | 32 | 64) {
+                    return Err(CpuError::UnsupportedInstruction { ip, mnemonic });
+                }
+                let (source, source_width) = read_gpr_source(&state, &instruction, 1, ip)?;
+                if source_width != dst.width {
+                    return Err(CpuError::UnsupportedInstruction { ip, mnemonic });
+                }
+                if condition(&state, mnemonic).ok_or(CpuError::UnsupportedInstruction {
+                    ip,
+                    mnemonic,
+                })? {
+                    write_gpr_register(&mut state, instruction.op0_register(), source);
+                }
+                state.rip = next_ip;
+            }
+            Mnemonic::Seta
+            | Mnemonic::Setae
+            | Mnemonic::Setb
+            | Mnemonic::Setbe
+            | Mnemonic::Sete
+            | Mnemonic::Setg
+            | Mnemonic::Setge
+            | Mnemonic::Setl
+            | Mnemonic::Setle
+            | Mnemonic::Setne
+            | Mnemonic::Setno
+            | Mnemonic::Setnp
+            | Mnemonic::Setns
+            | Mnemonic::Seto
+            | Mnemonic::Setp
+            | Mnemonic::Sets => {
+                let value = u64::from(condition(&state, mnemonic).ok_or(
+                    CpuError::UnsupportedInstruction { ip, mnemonic },
+                )?);
+                match instruction.op0_kind() {
+                    OpKind::Register => {
+                        let register = instruction.op0_register();
+                        let Some(dst) = gpr_slice(register) else {
+                            return Err(CpuError::UnsupportedInstruction { ip, mnemonic });
+                        };
+                        if dst.width != 8 {
+                            return Err(CpuError::UnsupportedInstruction { ip, mnemonic });
+                        }
+                        write_gpr_register(&mut state, register, value);
+                    }
+                    OpKind::Memory => {
+                        if instruction.memory_size().size() != 1 {
+                            return Err(CpuError::UnsupportedInstruction { ip, mnemonic });
+                        }
+                        let address = memory_address(&state, &instruction, ip)?;
+                        store_gpr_memory(&mut state, ip, address, 1, value)?;
+                    }
+                    _ => return Err(CpuError::UnsupportedInstruction { ip, mnemonic }),
                 }
                 state.rip = next_ip;
             }
