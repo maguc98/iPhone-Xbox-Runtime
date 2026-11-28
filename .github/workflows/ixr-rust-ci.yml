@@ -37,6 +37,12 @@ jobs:
       - name: iOS simulator compile check
         run: cargo check --workspace --target aarch64-apple-ios-sim
 
+      - name: iOS ARM64 test code compile check
+        run: cargo check --workspace --tests --target aarch64-apple-ios
+
+      - name: iOS simulator test code compile check
+        run: cargo check --workspace --tests --target aarch64-apple-ios-sim
+
       - name: Upload test/build summary
         if: always()
         run: |
