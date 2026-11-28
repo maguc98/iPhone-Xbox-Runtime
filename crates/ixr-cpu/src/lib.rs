@@ -2146,6 +2146,74 @@ mod tests {
     }
 
     #[test]
+    fn bswap_reverses_32_and_64bit_register_bytes_without_changing_flags() {
+        let mut state = CpuState::new();
+        assert!(state.set_register(Register::RAX, 0xAABB_CCDD_1122_3344));
+        assert!(state.set_register(Register::R8, 0x0102_0304_0506_0708));
+        state.zero = true;
+        state.carry = true;
+        state.sign = true;
+        state.overflow = true;
+        state.parity = true;
+
+        // bswap eax ; bswap r8
+        let result = execute_x86_64(
+            &[0x0F, 0xC8, 0x49, 0x0F, 0xC8, 0xC3],
+            state,
+            6,
+        )
+        .unwrap();
+        assert_eq!(result.register(Register::RAX), Some(0x4433_2211));
+        assert_eq!(result.register(Register::R8), Some(0x0807_0605_0403_0201));
+        assert!(result.zero && result.carry && result.sign && result.overflow && result.parity);
+    }
+
+    #[test]
+    fn bsf_bsr_find_lowest_and_highest_set_bit_indices() {
+        let mut state = CpuState::new();
+        assert!(state.set_register(Register::RAX, 0x8000_0100));
+        assert!(state.set_register(Register::RCX, 0xAAAA_AAAA));
+        assert!(state.set_register(Register::RDX, 0xBBBB_BBBB));
+        state.carry = true;
+        state.sign = true;
+        state.overflow = true;
+        state.parity = true;
+
+        // bsf ecx,eax => 8 ; bsr edx,eax => 31
+        let result = execute_x86_64(
+            &[0x0F, 0xBC, 0xC8, 0x0F, 0xBD, 0xD0, 0xC3],
+            state,
+            6,
+        )
+        .unwrap();
+        assert_eq!(result.register(Register::RCX), Some(8));
+        assert_eq!(result.register(Register::RDX), Some(31));
+        assert!(!result.zero);
+        assert!(result.carry && result.sign && result.overflow && result.parity);
+    }
+
+    #[test]
+    fn bsf_bsr_zero_and_memory_sources_follow_bounded_rules() {
+        let mut zero_state = CpuState::new();
+        assert!(zero_state.set_register(Register::EAX, 0));
+        assert!(zero_state.set_register(Register::ECX, 0x1234_5678));
+        zero_state.carry = true;
+        zero_state.sign = true;
+        let zero = execute_x86_64(&[0x0F, 0xBC, 0xC8, 0xC3], zero_state, 4).unwrap();
+        assert_eq!(zero.register(Register::RCX), Some(0x1234_5678));
+        assert!(zero.zero);
+        assert!(zero.carry && zero.sign);
+
+        let mut memory_state = CpuState::new();
+        assert!(memory_state.set_register(Register::RBX, 0x2E01));
+        assert!(memory_state.write_memory(0x2E01, &0x0000_4000_u32.to_le_bytes()));
+        // bsf eax,dword ptr [rbx] => bit index 14
+        let memory = execute_x86_64(&[0x0F, 0xBC, 0x03, 0xC3], memory_state, 4).unwrap();
+        assert_eq!(memory.register(Register::RAX), Some(14));
+        assert!(!memory.zero);
+    }
+
+    #[test]
     fn cmovcc_moves_only_when_its_condition_is_true() {
         let mut true_state = CpuState::new();
         assert!(true_state.set_register(Register::EAX, 1));
