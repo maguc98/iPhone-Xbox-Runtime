@@ -6,7 +6,7 @@
 
 use ixr_cpu::{execute_x86_64, CpuError, CpuState, DEFAULT_MEMORY_SIZE};
 use ixr_loader::{
-    pe::{parse_pe32_plus, PeError, PeMapError},
+    pe::{parse_pe32_plus, Pe32PlusImage, PeDataDirectory, PeError, PeMapError},
     read_decoded_range_cached, CachedDecodeError, DecodedRangeRead,
 };
 use ixr_memory::{GuestMemory, GuestMemoryError, MemoryBudget, ReserveError};
@@ -171,14 +171,20 @@ pub struct GuestExecutionReport {
     pub rax: u64,
 }
 
-/// Metadata for a PE32+ image that has been copied into Runtime-owned Guest Memory.
-/// This reports mapping only; relocations, imports, and code execution are separate stages.
+/// Metadata for a PE32+ image copied into Runtime-owned Guest Memory.
+/// Import resolution and guest code execution remain separate stages.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct Pe32PlusLoadReport {
+    /// Preferred ImageBase from the PE optional header.
     pub image_base: u64,
+    /// Actual guest virtual address used for this mapping.
+    pub mapped_base: u64,
     pub image_size: usize,
     pub entry_point_rva: u32,
     pub section_count: usize,
+    pub import_directory: Option<PeDataDirectory>,
+    pub relocations_applied: u32,
+    pub absolute_relocations_skipped: u32,
 }
 
 #[derive(Debug)]
@@ -245,12 +251,30 @@ impl Runtime {
     pub fn guest_memory(&self) -> Option<&GuestMemory> { self.guest_memory.as_ref() }
     pub fn guest_memory_mut(&mut self) -> Option<&mut GuestMemory> { self.guest_memory.as_mut() }
 
-    /// Validates and maps one AMD64 PE32+ image into Runtime-owned Guest Memory.
-    ///
-    /// Parsing occurs before allocation. The image is loaded at its preferred
-    /// ImageBase; relocation and import resolution are not performed. If mapping
-    /// fails, the newly reserved guest region is dropped and the budget restored.
+    /// Validates and maps one AMD64 PE32+ image at its preferred ImageBase.
     pub fn load_pe32_plus(&mut self, bytes: &[u8]) -> Result<Pe32PlusLoadReport, RuntimeError> {
+        let image = parse_pe32_plus(bytes).map_err(RuntimeError::PeImage)?;
+        let load_base = image.image_base;
+        self.load_parsed_pe32_plus(image, load_base)
+    }
+
+    /// Validates and maps an AMD64 PE32+ image at an explicitly chosen guest base.
+    /// When this differs from ImageBase, the loader requires and applies DIR64
+    /// base relocations. Imports are only surfaced as directory metadata here.
+    pub fn load_pe32_plus_at(
+        &mut self,
+        bytes: &[u8],
+        load_base: u64,
+    ) -> Result<Pe32PlusLoadReport, RuntimeError> {
+        let image = parse_pe32_plus(bytes).map_err(RuntimeError::PeImage)?;
+        self.load_parsed_pe32_plus(image, load_base)
+    }
+
+    fn load_parsed_pe32_plus(
+        &mut self,
+        image: Pe32PlusImage<'_>,
+        load_base: u64,
+    ) -> Result<Pe32PlusLoadReport, RuntimeError> {
         if !matches!(self.status.state, RuntimeState::Ready | RuntimeState::Running) {
             return Err(RuntimeError::InvalidTransition {
                 from: self.status.state,
@@ -258,26 +282,31 @@ impl Runtime {
             });
         }
 
-        let image = parse_pe32_plus(bytes).map_err(RuntimeError::PeImage)?;
         let image_size = usize::try_from(image.size_of_image)
             .map_err(|_| RuntimeError::PeImageTooLarge { bytes: image.size_of_image })?;
-
-        self.allocate_guest_memory(image.image_base, image_size)?;
+        self.allocate_guest_memory(load_base, image_size)?;
 
         let mapping_result = match self.guest_memory.as_mut() {
-            Some(memory) => image.map_into(memory).map_err(RuntimeError::PeMapping),
+            Some(memory) => image.map_into_at(memory).map_err(RuntimeError::PeMapping),
             None => Err(RuntimeError::GuestMemoryAlreadyAllocated),
         };
-        if let Err(error) = mapping_result {
-            self.guest_memory = None;
-            return Err(error);
-        }
+        let relocation_report = match mapping_result {
+            Ok(report) => report,
+            Err(error) => {
+                self.guest_memory = None;
+                return Err(error);
+            }
+        };
 
         Ok(Pe32PlusLoadReport {
             image_base: image.image_base,
+            mapped_base: load_base,
             image_size,
             entry_point_rva: image.entry_point_rva,
             section_count: image.sections.len(),
+            import_directory: image.import_directory(),
+            relocations_applied: relocation_report.applied,
+            absolute_relocations_skipped: relocation_report.skipped_absolute,
         })
     }
 
@@ -692,6 +721,9 @@ mod tests {
 
         let report = runtime.load_pe32_plus(&bytes).unwrap();
         assert_eq!(report.image_base, 0x1_4000_0000);
+        assert_eq!(report.mapped_base, 0x1_4000_0000);
+        assert_eq!(report.relocations_applied, 0);
+        assert_eq!(report.import_directory, None);
         assert_eq!(report.image_size, 0x2000);
         assert_eq!(report.entry_point_rva, 0x1000);
         assert_eq!(report.section_count, 1);
@@ -733,6 +765,21 @@ mod tests {
         assert!(matches!(
             runtime.load_pe32_plus(&bytes),
             Err(RuntimeError::GuestMemory(GuestMemoryError::Budget(_)))
+        ));
+        assert!(runtime.guest_memory().is_none());
+        assert_eq!(budget.used_bytes(), 0);
+    }
+
+    #[test]
+    fn runtime_rejects_rebase_without_relocation_data_and_releases_budget() {
+        let bytes = pe32_plus_fixture();
+        let mut runtime = Runtime::new(RuntimeConfig::default());
+        runtime.bootstrap().unwrap();
+        let budget = runtime.memory_budget().unwrap().clone();
+
+        assert!(matches!(
+            runtime.load_pe32_plus_at(&bytes, 0x1_4001_0000),
+            Err(RuntimeError::PeMapping(PeMapError::MissingRelocationDirectory))
         ));
         assert!(runtime.guest_memory().is_none());
         assert_eq!(budget.used_bytes(), 0);
