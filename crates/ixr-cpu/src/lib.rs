@@ -1405,6 +1405,34 @@ mod tests {
     }
 
     #[test]
+    fn movzx_movsx_and_movsxd_handle_memory_and_register_sources() {
+        let mut state = CpuState::new();
+        assert!(state.set_register(Register::RBX, 0x3001));
+        assert!(state.set_register(Register::RCX, 0x1122_3344_5566_80FF));
+        assert!(state.set_register(Register::R9D, 0x8000_0001));
+        assert!(state.write_memory(0x3001, &[0x80, 0xFF, 0x80, 0xFF]));
+
+        // movzx eax,byte [rbx] ; movsx rcx,byte [rbx+1]
+        // movsx edx,word [rbx+2] ; movzx r10,word [rbx+2]
+        // movzx eax,cl ; movsx rax,cl ; movsxd r8,r9d ; ret
+        let code = [
+            0x0F, 0xB6, 0x03,
+            0x48, 0x0F, 0xBE, 0x4B, 0x01,
+            0x0F, 0xBF, 0x53, 0x02,
+            0x4C, 0x0F, 0xB7, 0x53, 0x02,
+            0x0F, 0xB6, 0xC1,
+            0x48, 0x0F, 0xBE, 0xC1,
+            0x4D, 0x63, 0xC1,
+            0xC3,
+        ];
+        let result = execute_x86_64(&code, state, 20).unwrap();
+        assert_eq!(result.register(Register::RDX), Some(0x0000_0000_FFFF_FF80));
+        assert_eq!(result.register(Register::R10), Some(0xFF80));
+        assert_eq!(result.register(Register::RAX), Some(u64::MAX));
+        assert_eq!(result.register(Register::R8), Some(0xFFFF_FFFF_8000_0001));
+    }
+
+    #[test]
     fn partial_width_guest_memory_access_checks_the_complete_range() {
         let mut state = CpuState::new();
         assert!(state.set_register(Register::RBX, (DEFAULT_MEMORY_SIZE - 3) as u64));
