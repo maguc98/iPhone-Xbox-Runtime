@@ -349,7 +349,9 @@ mod tests {
             )
             .unwrap();
         assert_eq!(decoded, b"data");
-        assert!(budget.used_bytes() >= 80);
+        let retained_index_estimate =
+            std::mem::size_of::<(ixr_resource::ResourceId, ixr_resource::ResourceEntry)>() + 16;
+        assert!(budget.used_bytes() >= retained_index_estimate + 8);
         drop(workspace);
 
         runtime.stop().unwrap();
