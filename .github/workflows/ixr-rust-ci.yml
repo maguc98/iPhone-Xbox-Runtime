@@ -43,6 +43,9 @@ jobs:
       - name: iOS simulator test code compile check
         run: cargo check --workspace --tests --target aarch64-apple-ios-sim
 
+      - name: Build SwiftUI Metal probe for iOS Simulator
+        run: xcodebuild -project ios/MetalProbe/IXRMetalProbe.xcodeproj -scheme IXRMetalProbe -sdk iphonesimulator -destination 'generic/platform=iOS Simulator' CODE_SIGNING_ALLOWED=NO build
+
       - name: Upload test/build summary
         if: always()
         run: |
