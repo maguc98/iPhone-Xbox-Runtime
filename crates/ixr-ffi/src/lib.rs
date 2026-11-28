@@ -194,7 +194,7 @@ pub extern "C" fn ixr_runtime_start(handle: *mut IXRRuntimeHandle, message_out: 
         if let Err(error) = controller.runtime.start() {
             write_message(message_out, message_capacity, &format!("Runtime start failed: {error}")); return 2;
         }
-        write_message(message_out, message_capacity, &format!("Runtime RUNNING | Metal device={} | game execution not implemented", controller.graphics.as_ref().map(|g| g.name()).unwrap_or("unknown")));
+        write_message(message_out, message_capacity, &format!("Runtime RUNNING | Metal device={} | game execution not implemented", controller.graphics.as_ref().map(|g| g.name()).unwrap_or_else(|| "unknown".to_string())));
         0
     }
     #[cfg(not(target_os = "ios"))]
