@@ -1,16 +1,17 @@
 # IXR Roadmap
 
 ## Phase 0 — Architecture & Compatibility Audit
-- [ ] Verify VIctory repository state and license.
-- [ ] Inventory workspace crates and dependency graph.
-- [ ] Identify Windows-only code, APIs, and graphics dependencies.
-- [ ] Classify reusable, replaceable, and non-portable components.
-- [ ] Document iOS ARM64 toolchain and signing constraints.
-- [ ] Produce a reuse/replace decision matrix.
+- [x] Verify VIctory repository state and license.
+- [x] Read upstream architecture/workspace/toolchain metadata.
+- [x] Identify major Windows-only assumptions and D3D12 dependency.
+- [x] Preliminary reuse/adapt/replace/blocked matrix.
+- [ ] Detailed crate/source/dependency audit.
+- [ ] Audit unsafe, build scripts, architecture-specific code, and OS API assumptions.
+- [ ] Verify iOS ARM64 compilation feasibility with a reproducible portable-crate experiment.
 
 ## Phase 1 — Native Foundation
-- [ ] Establish Rust workspace and module boundaries.
-- [ ] Add portable unit tests.
+- [x] Establish Rust workspace and module boundaries (scaffold only).
+- [ ] Add portable unit tests and CI.
 - [ ] Design Swift-to-Rust bridge.
 - [ ] Add iOS app shell and runtime diagnostics.
 
