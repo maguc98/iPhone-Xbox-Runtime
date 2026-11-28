@@ -75,7 +75,8 @@
 - [x] Runtime creates per-load fixed workspaces from validated table maxima; workspace, table, package index, and cached payload reservations share one budget.
 - [ ] Add further codecs only when required by a documented container specification.
 - [x] Attach the Runtime-owned Metal GraphicsDevice to the shared MemoryBudget and reserve the diagnostic render target during GPU execution.
-- [ ] Extend accounting to all persistent/transient GPU resources and measure backend-private allocation overhead.
+- [x] Add a device-callable persistent Metal resource probe: retain a 256×256 RGBA8 texture and 64 KiB storage buffer through budgeted RAII wrappers, then explicitly release both through the SwiftUI/C ABI controls.
+- [ ] Extend accounting to every production GPU allocation and transient staging/readback buffer; measure backend-private allocation overhead (the current probe reports estimated payload only).
 - [ ] Add iOS memory-pressure callbacks and runtime telemetry.
 - [x] Reserve raw guest program bytes and default interpreter guest-memory bytes during Runtime CPU execution.
 - [ ] Measure a device-specific ceiling and safety reserve on iPhone 12 mini (not yet measured).
