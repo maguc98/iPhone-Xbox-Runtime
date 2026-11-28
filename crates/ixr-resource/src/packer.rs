@@ -161,13 +161,14 @@ pub fn pack_resource<R: Read, W: Write>(
         })?;
     compressed_buffer.resize(compression_capacity, 0);
 
+    let descriptor_allocation_bytes = chunk_count
+        .checked_mul(std::mem::size_of::<ChunkDescriptor>())
+        .ok_or(PackError::SizeOverflow)?;
     let mut descriptors = Vec::new();
     descriptors
         .try_reserve_exact(chunk_count)
         .map_err(|_| PackError::AllocationFailed {
-            requested_bytes: chunk_count
-                .checked_mul(std::mem::size_of::<ChunkDescriptor>())
-                .ok_or(PackError::SizeOverflow)?,
+            requested_bytes: descriptor_allocation_bytes,
         })?;
 
     let mut decoded_offset = 0u64;
