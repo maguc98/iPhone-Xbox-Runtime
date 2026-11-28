@@ -4,7 +4,7 @@
 //! compatibility layer. It implements a small instruction subset entirely in
 //! safe Rust so guest semantics can be tested before selecting a larger engine.
 //!
-//! Implemented: partial-width GPR moves, arithmetic, logic, unary/shift operations and XCHG, bounded memory,
+//! Implemented: partial-width GPR moves, arithmetic, logic, unary/shift operations, IMUL and XCHG, bounded memory,
 //! basic SSE2 XMM operations (MOVDQU/PXOR/PADDQ), NOP, branches, CALL/RET,
 //! PUSH/POP and LEAVE. Calls and stack operations use RSP in bounded guest
 //! memory. Full ISA coverage, AVX/AVX2, Windows ABI, exceptions, and generated
@@ -696,7 +696,7 @@ fn condition(state: &CpuState, mnemonic: Mnemonic) -> Option<bool> {
 /// Supported subset:
 /// - 8/16/32/64-bit GPR MOV/ADD/SUB/CMP/AND/OR/XOR/TEST/INC/DEC/NEG/NOT/SHL/SHR/SAR/XCHG
 /// - 8/16/32/64-bit guest-memory GPR MOV/arithmetic/logic/unary/shift/XCHG with bounds checks
-/// - MOVZX/MOVSX/MOVSXD, plus 64-bit LEA
+/// - MOVZX/MOVSX/MOVSXD and two/three-operand signed IMUL, plus 64-bit LEA
 /// - SSE2 XMM MOVDQU, PXOR and PADDQ (128-bit values, unaligned MOVDQU)
 /// - NOP, direct JMP/Jcc, JRCXZ, LOOP/LOOPE/LOOPNE
 /// - CALL/RET, register PUSH/POP and LEAVE using the bounded guest stack
