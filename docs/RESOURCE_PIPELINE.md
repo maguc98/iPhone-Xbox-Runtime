@@ -48,6 +48,17 @@ Each cache has a local capacity and can also share a global `MemoryBudget` with 
 
 IXCT is currently a serializable sidecar metadata record. It is not yet embedded in an IXRP package, and it does not parse GTA VI's native archive format. The next package-format step is to define how IXCT records are located by a versioned package index and consumed by PackageReader.
 
+## IXRP v2 multi-resource packages
+
+- Uses a 24-byte v2 header with a 64-bit index offset and fixed 40-byte index entries.
+- Writes each resource's encoded chunk payload followed by its serialized IXCT v1 table; writes the multi-resource index at the end of the file.
+- The v2 reader validates the sequential data layout and bounded index before retaining resource metadata.
+- Chunk tables are loaded lazily and charged to the shared MemoryBudget while their serialized bytes are parsed.
+- Decoded range reads seek only the encoded chunks intersecting the requested range and decode them into the caller's reusable DecompressionWorkspace.
+- The host-side packer processes one bounded chunk at a time, chooses Zlib only when it passes the configured savings threshold, and stores the original chunk otherwise.
+
+IXRP v2 and its codecs are still our own generic runtime package format. They do not establish or parse GTA VI's native archive structure.
+
 ## Not implemented
 
 - Concrete codec implementations and format-specific decompression
