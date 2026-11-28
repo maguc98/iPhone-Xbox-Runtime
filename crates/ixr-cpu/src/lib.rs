@@ -302,7 +302,7 @@ pub fn execute_x86_64(
                 if instruction.op0_kind() == OpKind::Register
                     && instruction.op1_kind() == OpKind::Memory =>
             {
-                if instruction.memory_size().size() != 8 {
+                if !matches!(instruction.memory_size(), iced_x86::MemorySize::UInt64 | iced_x86::MemorySize::Int64) {
                     return Err(CpuError::UnsupportedInstruction { ip, mnemonic });
                 }
                 let Some(dst) = register_index(instruction.op0_register()) else {
@@ -316,7 +316,7 @@ pub fn execute_x86_64(
                 if instruction.op0_kind() == OpKind::Memory
                     && instruction.op1_kind() == OpKind::Register =>
             {
-                if instruction.memory_size().size() != 8 {
+                if !matches!(instruction.memory_size(), iced_x86::MemorySize::UInt64 | iced_x86::MemorySize::Int64) {
                     return Err(CpuError::UnsupportedInstruction { ip, mnemonic });
                 }
                 let Some(src) = register_index(instruction.op1_register()) else {
