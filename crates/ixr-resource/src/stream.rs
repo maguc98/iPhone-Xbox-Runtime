@@ -191,6 +191,9 @@ impl<R: Read + Seek> PackageReader<R> {
 
     /// Bytes charged for this reader's retained/peak index representation.
     /// Returns zero when opened without a shared MemoryBudget.
+    pub fn index_reserved_bytes(&self) -> usize {
+        self.index_reservation.as_ref().map_or(0, MemoryReservation::bytes)
+    }
 
     pub fn entry(&self, id: ResourceId) -> Result<ResourceEntry, StreamError> {
         self.entries.get(&id).copied().ok_or(StreamError::ResourceNotFound(id))
