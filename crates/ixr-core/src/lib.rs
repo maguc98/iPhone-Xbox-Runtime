@@ -1011,8 +1011,10 @@ mod tests {
         runtime.bootstrap().unwrap();
         runtime.mark_graphics_ready().unwrap();
         runtime.start().unwrap();
+        let budget = runtime.memory_budget().unwrap().clone();
         runtime.stop().unwrap();
         assert_eq!(runtime.status().state, RuntimeState::Stopped);
+        assert_eq!(budget.used_bytes(), 0, "Runtime shutdown must release every owned reservation");
         assert!(runtime.memory_budget().is_none());
         assert!(runtime.resource_cache().is_none());
         assert_eq!(runtime.package_count(), 0);
