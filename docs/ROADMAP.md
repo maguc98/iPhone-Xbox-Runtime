@@ -16,7 +16,7 @@
 - [x] Add 64-bit GPR arithmetic/logical operations, CF/ZF/SF/OF/PF flags, conditional branches and bounded scalar guest memory.
 - [x] Add LEA, RBP stack frames, LOOP/LOOPE/LOOPNE/JRCXZ, RSP-backed CALL/RET/PUSH/POP/LEAVE.
 - [x] Add SSE2 subset: 16 XMM registers, MOVDQU, PXOR and PADDQ; test unaligned guest memory and 64-bit vector lanes.
-- [x] Validate partial-width GPR aliases, operation-width flags, scalar memory MOV (register/immediate), MOVZX/MOVSX/MOVSXD, memory arithmetic/unary operations, XCHG, SHL/SHR/SAR, two/three-operand IMUL, immediate PUSH, LEA aliases and DIV/IDIV: 50 CPU tests plus iOS ARM64 and Simulator compile checks passed (run 46133268863).
+- [x] Validate partial-width GPR aliases, operation-width flags, scalar memory MOV (register/immediate), MOVZX/MOVSX/MOVSXD, memory arithmetic/unary operations, XCHG, SHL/SHR/SAR, two/three-operand IMUL, immediate PUSH, LEA aliases, DIV/IDIV and ADC/SBB: 52 CPU tests plus iOS ARM64 and Simulator compile checks passed (run 46133430345).
 - [ ] Audit larger x86-64 interpreter/translator candidates for ISA coverage, OS assumptions and licenses.
 - [ ] Define the minimum guest ISA, Windows x64 ABI, exception, TLS and unwind requirements.
 - [x] Add self-authored fixtures for 8/16/32/64-bit GPR alias reads/writes, EAX zero-extension, high-byte registers and width-specific arithmetic/logic flags.
@@ -27,6 +27,7 @@
 - [x] Add two/three-operand signed IMUL fixtures for register, memory and immediate sources, signed overflow and undefined-flag preservation.
 - [x] Add fixtures for immediate stores, sign-extended immediate pushes/stack restoration, and 16/32-bit LEA destination semantics.
 - [x] Add 8/16/32/64-bit DIV/IDIV fixtures for register/memory divisors, result pairs, divide-by-zero and quotient overflow.
+- [x] Add ADC/SBB fixtures for register and memory destinations, carry-in/borrow-in, wraparound and signed overflow.
 - [ ] Expand self-authored fixtures for wider SIMD, additional memory corner cases and Windows x64 calling conventions.
 - [ ] Verify executable-memory/JIT feasibility under supported iOS signing and entitlement rules.
 - [ ] Measure correctness, speed, memory and thermal behavior on an actual A14 device.
