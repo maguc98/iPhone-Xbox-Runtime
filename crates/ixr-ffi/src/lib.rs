@@ -848,6 +848,175 @@ pub extern "C" fn ixr_runtime_stream_resource_to_metal(
     }
 }
 
+
+/// Decodes a BGRA8 range from an IXRP v2 resource, uploads it to a budgeted
+/// Metal texture, then reads it back and verifies byte-for-byte equality.
+/// This diagnostic deliberately uses bounded CPU staging; it is not zero-copy.
+#[unsafe(no_mangle)]
+pub extern "C" fn ixr_runtime_stream_decoded_range_v2_to_metal(
+    handle: *mut IXRRuntimeHandle,
+    package_index: u32,
+    resource_id: u64,
+    decoded_offset: u64,
+    width: u32,
+    height: u32,
+    message_out: *mut c_char,
+    message_capacity: usize,
+) -> i32 {
+    if handle.is_null() {
+        write_message(message_out, message_capacity, "Runtime handle is null");
+        return 2;
+    }
+    if width == 0 || height == 0 || width > 512 || height > 512 {
+        write_message(message_out, message_capacity, "V2 Metal dimensions must be 1..512");
+        return 2;
+    }
+    let byte_count = match (width as usize)
+        .checked_mul(height as usize)
+        .and_then(|pixels| pixels.checked_mul(4))
+    {
+        Some(bytes) if bytes <= 1024 * 1024 => bytes,
+        _ => {
+            write_message(message_out, message_capacity, "V2 Metal payload exceeds 1 MiB");
+            return 2;
+        }
+    };
+    let staging_bytes = match byte_count.checked_mul(2) {
+        Some(bytes) => bytes,
+        None => {
+            write_message(message_out, message_capacity, "V2 CPU staging byte count overflowed");
+            return 2;
+        }
+    };
+
+    let controller = unsafe { &mut *handle };
+    #[cfg(target_os = "ios")]
+    {
+        let Some(graphics) = controller.graphics.as_ref() else {
+            write_message(message_out, message_capacity, "Metal backend is not attached; start Runtime first");
+            return 1;
+        };
+        let Some(shared_budget) = controller.runtime.memory_budget().cloned() else {
+            write_message(message_out, message_capacity, "Runtime shared memory budget is unavailable");
+            return 2;
+        };
+        let budget_before_staging = shared_budget.used_bytes();
+        let staging_reservation = match shared_budget.try_reserve(staging_bytes) {
+            Ok(reservation) => reservation,
+            Err(error) => {
+                write_message(
+                    message_out,
+                    message_capacity,
+                    &format!("V2 CPU staging buffers exceed Runtime memory budget: {error}"),
+                );
+                return 2;
+            }
+        };
+
+        // Reserve both upload and readback buffers against the shared budget
+        // before allocating either one.
+        let mut pixels = Vec::new();
+        if pixels.try_reserve_exact(byte_count).is_err() {
+            write_message(message_out, message_capacity, "Could not allocate V2 CPU upload buffer");
+            return 2;
+        }
+        pixels.resize(byte_count, 0);
+        let mut readback_pixels = Vec::new();
+        if readback_pixels.try_reserve_exact(byte_count).is_err() {
+            write_message(message_out, message_capacity, "Could not allocate V2 CPU readback buffer");
+            return 2;
+        }
+        readback_pixels.resize(byte_count, 0);
+
+        let decoded = match controller.runtime.read_decoded_resource_range_v2(
+            package_index as usize,
+            ixr_resource::ResourceId(resource_id),
+            decoded_offset,
+            &mut pixels,
+        ) {
+            Ok(decoded) => decoded,
+            Err(error) => {
+                write_message(message_out, message_capacity, &format!("IXRP v2 decoded range read failed: {error}"));
+                return 2;
+            }
+        };
+        if decoded.bytes_written != byte_count {
+            write_message(
+                message_out,
+                message_capacity,
+                &format!(
+                    "IXRP v2 decoded byte count mismatch | expected={} | actual={}",
+                    byte_count, decoded.bytes_written
+                ),
+            );
+            return 2;
+        }
+
+        let texture = match graphics.create_texture(TextureDescriptor {
+            width,
+            height,
+            mip_levels: 1,
+            array_length: 1,
+            format: TextureFormat::Bgra8Unorm,
+            usage: TextureUsage::Sampled,
+        }) {
+            Ok(texture) => texture,
+            Err(error) => {
+                write_message(message_out, message_capacity, &format!("Budgeted Metal texture allocation failed: {error}"));
+                return 2;
+            }
+        };
+        if let Err(error) = texture.resource().upload_bgra8_pixels(&pixels) {
+            write_message(message_out, message_capacity, &format!("V2 Metal upload failed: {error}"));
+            return 2;
+        }
+        if let Err(error) = texture.resource().read_bgra8_pixels_into(&mut readback_pixels) {
+            write_message(message_out, message_capacity, &format!("V2 Metal texture readback failed: {error}"));
+            return 2;
+        }
+
+        let exact_match = readback_pixels == pixels;
+        let texture_bytes = texture.size_bytes();
+        let shared_budget_during = shared_budget.used_bytes();
+        drop(texture);
+        drop(readback_pixels);
+        drop(pixels);
+        drop(staging_reservation);
+        let shared_budget_after_drop = shared_budget.used_bytes();
+
+        if !exact_match {
+            write_message(message_out, message_capacity, "IXRP V2→METAL FAIL | uploaded/readback bytes differ");
+            return 2;
+        }
+        write_message(
+            message_out,
+            message_capacity,
+            &format!(
+                "IXRP V2→METAL PASS | package={} | resource={} | decoded_offset={} | decoded_bytes={} | chunks_decoded={} | bytes_match=true | texture={}x{} | texture_bytes={} | cpu_staging_reserved={} | shared_budget_before={} | shared_budget_during={} | shared_budget_after_drop={}",
+                package_index,
+                resource_id,
+                decoded_offset,
+                decoded.bytes_written,
+                decoded.chunks_decoded,
+                width,
+                height,
+                texture_bytes,
+                staging_bytes,
+                budget_before_staging,
+                shared_budget_during,
+                shared_budget_after_drop
+            ),
+        );
+        0
+    }
+    #[cfg(not(target_os = "ios"))]
+    {
+        let _ = controller;
+        write_message(message_out, message_capacity, "IXRP v2 streaming to Metal is iOS-only");
+        3
+    }
+}
+
 /// Releases the retained Metal probe resources and returns their reservations
 /// to the Runtime-wide memory budget. Call from a background thread.
 #[unsafe(no_mangle)]
