@@ -3,8 +3,8 @@
 ## Scope
 
 The first graphics milestone defines a portable allocation boundary for future
-backends. It is intentionally independent of Metal, so the resource model can
-be tested on the host and compiled for iOS without requiring a native renderer.
+backends. It is intentionally independent of Metal, so resource accounting can
+be tested on the host and the backend can be compiled for iOS.
 
 The public API currently lives in `ixr-graphics::resources`:
 
@@ -37,24 +37,49 @@ multisampling, compression, depth/stencil formats, or other backend-private
 allocations. A native backend must account for any additional known allocation
 costs before the memory ceiling is treated as a reliable device limit.
 
-## Explicitly not implemented yet
+## iOS Metal backend
 
-The iOS-only `metal_backend` module now creates a system `MTLDevice` and
-allocates native `MTLBuffer` and 2D `MTLTexture` objects. It supports the
-uncompressed formats represented by `TextureFormat` and maps the portable usage
-flags to Metal usage flags. Buffers use shared storage mode to make later CPU
-upload work possible on iOS.
+The iOS-only `metal_backend` module creates a system `MTLDevice`, an
+`MTLCommandQueue`, native `MTLBuffer` objects, and 2D/2D-array `MTLTexture`
+objects. It supports the uncompressed formats represented by `TextureFormat`
+and maps the portable usage flags to Metal usage flags. Buffers use shared
+storage mode.
 
-The backend now owns an `MTLCommandQueue` and exposes a synchronous empty
-command-buffer submission smoke test. This verifies the minimal queue/submit/wait
-path when run on-device, but it does not render anything. The backend currently
-does **not** perform texture uploads, render a drawable, compile shaders,
-translate DXIL, or provide a test scene. The portable `GraphicsDevice` can wrap the native
-backend so its logical allocation estimates remain reserved for the resource
-lifetime. Metal's actual allocation sizes and driver overhead are still not
-measured.
+The backend exposes two synchronous diagnostics:
 
-The next milestone is a self-authored clear/triangle test scene, followed by
-texture upload and shader pipeline experiments. The adapter must be validated by
-compiling both iOS device and simulator targets, and ultimately by running on
-real A14 hardware.
+- `submit_empty_command_buffer` commits an empty command buffer and waits for
+  completion. This validates command submission only.
+- `render_test_triangle(width, height)` creates an offscreen BGRA8 render
+  target, compiles the self-authored MSL source in
+  `shaders/test_triangle.metal`, clears the target to a dark color, draws a
+  three-vertex interpolated-color triangle, submits the command buffer, and
+  waits for completion. It returns a `MetalTexture` exposing the native
+  texture handle.
+
+The triangle uses `vertex_id` and does not require a vertex buffer. This is a
+pipeline/encoder smoke test, not a production renderer. Shader compilation is
+performed each time the diagnostic method is called; a production path should
+cache shader libraries and render pipeline states.
+
+## Validation boundary and remaining work
+
+The GitHub Actions iOS ARM64 and iOS Simulator jobs compile the Metal backend,
+but their success does **not** execute Metal commands or verify the rendered
+pixels. The triangle path still requires execution on an actual Apple GPU,
+preferably the target A14 device, before it can be considered runtime-validated.
+
+Not implemented yet:
+
+- UIKit/CAMetalLayer drawable acquisition and on-screen presentation.
+- Texture upload/readback and pixel-level assertions.
+- Persistent shader-library and pipeline caches.
+- DXIL-to-MSL or any game shader translation.
+- Production render graph, synchronization policy, and GPU resource lifetime
+  integration with the shared memory budget. In particular, the diagnostic
+  offscreen texture is currently allocated directly by the backend.
+- A14 feature mapping, frame-time, memory, and sustained thermal measurements.
+
+The next graphics milestone is to add texture upload/readback validation and a
+stable drawable presentation path, then prototype a shader IR-to-MSL path using
+only self-authored shaders. The native path must ultimately run on real A14
+hardware; a target compile check is not a substitute for that test.
