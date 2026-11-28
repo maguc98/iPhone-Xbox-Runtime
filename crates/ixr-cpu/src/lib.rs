@@ -1292,6 +1292,60 @@ mod tests {
     }
 
     #[test]
+    fn scalar_guest_memory_mov_supports_all_gpr_widths_at_unaligned_addresses() {
+        let mut state = CpuState::new();
+        assert!(state.set_register(Register::RBX, 0x1001));
+        assert!(state.set_register(Register::RAX, 0x1122_3344_5566_7788));
+        assert!(state.set_register(Register::RCX, 0xAAAA_BBBB_CCCC_BEEF));
+        assert!(state.set_register(Register::RDX, 0xA1B2_C3D4));
+        assert!(state.set_register(Register::R9, 0x9999_8888_7777_6666));
+        assert!(state.set_register(Register::RDI, u64::MAX));
+        assert!(state.write_memory(0x1001, &[0; 24]));
+
+        // Store AL/CX/EDX/RAX at increasing byte offsets, then load the same
+        // widths into R8B/R9W/EDI/R10 using deliberately unaligned addresses.
+        let code = [
+            0x88, 0x03,
+            0x66, 0x89, 0x4B, 0x02,
+            0x89, 0x53, 0x04,
+            0x48, 0x89, 0x43, 0x08,
+            0x44, 0x8A, 0x03,
+            0x66, 0x44, 0x8B, 0x4B, 0x02,
+            0x8B, 0x7B, 0x04,
+            0x4C, 0x8B, 0x53, 0x08,
+            0xC3,
+        ];
+        let result = execute_x86_64(&code, state, 20).unwrap();
+
+        assert_eq!(result.memory()[0x1001], 0x88);
+        assert_eq!(&result.memory()[0x1003..0x1005], &[0xEF, 0xBE]);
+        assert_eq!(&result.memory()[0x1005..0x1009], &[0xD4, 0xC3, 0xB2, 0xA1]);
+        assert_eq!(
+            &result.memory()[0x1009..0x1011],
+            &[0x88, 0x77, 0x66, 0x55, 0x44, 0x33, 0x22, 0x11]
+        );
+
+        assert_eq!(result.register(Register::R8), Some(0x88));
+        assert_eq!(result.register(Register::R9), Some(0x9999_8888_7777_BEEF));
+        assert_eq!(result.register(Register::RDI), Some(0xA1B2_C3D4));
+        assert_eq!(result.register(Register::R10), Some(0x1122_3344_5566_7788));
+    }
+
+    #[test]
+    fn partial_width_guest_memory_access_checks_the_complete_range() {
+        let mut state = CpuState::new();
+        assert!(state.set_register(Register::RBX, (DEFAULT_MEMORY_SIZE - 3) as u64));
+        assert!(state.set_register(Register::EAX, 0x1234_5678));
+        // mov dword ptr [rbx],eax ; ret — only three bytes remain.
+        let code = [0x89, 0x03, 0xC3];
+        assert!(matches!(
+            execute_x86_64(&code, state, 4),
+            Err(CpuError::MemoryOutOfBounds { address, size: 4, .. })
+                if address == (DEFAULT_MEMORY_SIZE - 3) as u64
+        ));
+    }
+
+    #[test]
     fn mov_eax_and_r8d_zero_extend_to_their_full_registers() {
         // mov rax,-1 ; mov eax,0x12345678 ; mov r8d,0xAABBCCDD ; ret
         let code = [
