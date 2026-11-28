@@ -69,7 +69,8 @@
 - [x] Implement caller-buffer range reads.
 - [x] Add basic LRU chunk cache.
 - [ ] Validate upstream format semantics against public specifications and synthetic fixtures.
-- [ ] Add file-backed streaming, chunk tables and decompression.
+- [x] Add bounded file-backed IXRP streaming via Read + Seek; payload bytes are read into caller-owned buffers, and the metadata index is capped at 16 MiB.
+- [ ] Add chunk tables and decompression.
 - [ ] Add corrupted-input and memory-pressure coverage.
 - Note: the current IXRP prototype is not an adapter for the upstream game's actual archive formats.
 
