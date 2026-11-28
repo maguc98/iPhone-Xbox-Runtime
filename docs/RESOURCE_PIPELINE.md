@@ -62,12 +62,14 @@ IXRP v2 and its codecs are still our own generic runtime package format. They do
 ## Runtime and iOS bridge
 
 - Runtime can own multiple file-backed IXRP v2 packages and charges the retained package index to its shared `MemoryBudget`.
-- `read_decoded_resource_range_v2` lazily loads the resource's IXCT table, allocates a fixed workspace sized to the table's maximum chunk sizes, and reads only the requested decoded range.
-- The temporary table and workspace reservations are released after the operation; the package index remains owned until Runtime stop.
+- Runtime retains a bounded 32-entry LRU of parsed v2 IXCT tables. Table descriptors remain charged to the shared budget and are released on LRU eviction or Runtime stop.
+- `read_decoded_resource_range_v2` allocates a fixed workspace sized to the requested resource's maximum chunk sizes and reads only the requested decoded range.
+- The temporary decode workspace is released after each operation; cached table descriptors and decoded chunks remain budget-reserved until LRU eviction or Runtime stop.
+- v2 decoded ranges share the same budget-accounted LRU chunk cache as v1. Cache keys include package namespace, resource ID, and encoded chunk offset. Cache pressure is non-fatal: missed chunks are read and decoded normally.
 - The C ABI exposes v2 package open and decoded-range read functions. The SwiftUI probe builds a tiny two-chunk package and requests a range across the chunk boundary.
 - An iOS-only diagnostic can take a decoded BGRA8 range from IXRP v2, upload it to a shared-storage, budgeted Metal texture, read the texture back, and compare every byte. The probe is capped at 512×512 and 1 MiB of pixel data; it uses two explicitly budgeted CPU staging buffers, so this is a verified CPU→Metal upload path, not zero-copy GPU streaming. The SwiftUI V2 Asset Stream probe repeats the upload/readback five times and verifies the reported shared-budget-after-drop value remains stable across passes.
-- Unlike the older IXRP v1 path, the first v2 Runtime bridge currently does not use the LRU decoded-chunk cache. Persistent table caching and v2 cache integration are follow-up optimizations.
-- CI compilation and synthetic tests verify the bridge wiring; physical iPhone execution is still required to validate I/O performance, memory use and thermal behavior.
+- The v2 Runtime bridge now reuses both parsed IXCT tables (bounded 32-entry LRU) and decoded chunks in the shared LRU. The cache reports actual decode misses, cache hits, and insertions separately.
+- CI host tests cover multi-resource v2 reads, repeated decoded-chunk cache hits, cache-capacity eviction, and Runtime stop releasing cached tables and payloads. Physical iPhone execution is still required to validate throughput, frame pacing, memory use and thermal behavior.
 
 ## Not implemented
 
