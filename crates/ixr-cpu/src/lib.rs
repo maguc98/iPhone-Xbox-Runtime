@@ -2370,6 +2370,42 @@ mod tests {
     }
 
     #[test]
+    fn movdqa_supports_register_and_aligned_memory_transfers() {
+        let expected: [u8; 16] = core::array::from_fn(|index| (0xA0 + index) as u8);
+        let mut state = CpuState::new();
+        assert!(state.set_register(Register::RBX, 0x4000));
+        assert!(state.set_xmm_register(Register::XMM1, expected));
+        // movdqa [rbx],xmm1 ; movdqa xmm0,[rbx] ; movdqa xmm2,xmm0 ; ret
+        let code = [
+            0x66, 0x0F, 0x7F, 0x0B,
+            0x66, 0x0F, 0x6F, 0x03,
+            0x66, 0x0F, 0x6F, 0xD0,
+            0xC3,
+        ];
+        let result = execute_x86_64(&code, state, 8).unwrap();
+        assert_eq!(result.xmm_register(Register::XMM0), Some(expected));
+        assert_eq!(result.xmm_register(Register::XMM2), Some(expected));
+        assert_eq!(&result.memory()[0x4000..0x4010], &expected);
+    }
+
+    #[test]
+    fn movdqa_rejects_unaligned_memory_while_movdqu_accepts_it() {
+        let mut state = CpuState::new();
+        assert!(state.set_register(Register::RBX, 0x4101));
+        assert!(state.write_memory(0x4101, &[0x5A; 16]));
+        assert!(matches!(
+            execute_x86_64(&[0x66, 0x0F, 0x6F, 0x03, 0xC3], state.clone(), 4),
+            Err(CpuError::MemoryMisaligned {
+                address: 0x4101,
+                alignment: 16,
+                ..
+            })
+        ));
+        let unaligned = execute_x86_64(&[0xF3, 0x0F, 0x6F, 0x03, 0xC3], state, 4).unwrap();
+        assert_eq!(unaligned.xmm_register(Register::XMM0), Some([0x5A; 16]));
+    }
+
+    #[test]
     fn movdqu_and_pxor_support_unaligned_guest_memory() {
         let mut state = CpuState::new();
         assert!(state.set_register(Register::RBX, 0x1001));
