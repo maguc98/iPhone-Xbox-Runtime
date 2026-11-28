@@ -213,6 +213,20 @@ pub fn read_decoded_range_cached<R: Read + Seek>(
     workspace: &mut DecompressionWorkspace,
     output: &mut [u8],
 ) -> Result<DecodedRangeRead, CachedDecodeError> {
+    read_decoded_range_cached_scoped(reader, cache, 0, table, decoded_offset, workspace, output)
+}
+
+/// Package-scoped variant of decoded range loading. A namespace should remain
+/// stable for a package during one Runtime lifetime (the Runtime uses its package index).
+pub fn read_decoded_range_cached_scoped<R: Read + Seek>(
+    reader: &mut PackageReader<R>,
+    cache: &mut ChunkCache,
+    namespace: u64,
+    table: &ChunkTable,
+    decoded_offset: u64,
+    workspace: &mut DecompressionWorkspace,
+    output: &mut [u8],
+) -> Result<DecodedRangeRead, CachedDecodeError> {
     let end = decoded_offset
         .checked_add(output.len() as u64)
         .ok_or(CachedDecodeError::DecodedRangeOutOfBounds {
@@ -247,7 +261,7 @@ pub fn read_decoded_range_cached<R: Read + Seek>(
         let chunk_output_len = chunk.decoded_size as usize;
         let cache_key = chunk.compressed_offset;
 
-        let cached_hit = if let Some(cached) = cache.get(table.resource_id(), cache_key) {
+        let cached_hit = if let Some(cached) = cache.get_scoped(namespace, table.resource_id(), cache_key) {
             if cached.len() == chunk_output_len {
                 let cached_end = within_chunk + segment_len;
                 output[output_at..output_at + segment_len]
@@ -299,7 +313,7 @@ pub fn read_decoded_range_cached<R: Read + Seek>(
             let decoded_end = within_chunk + segment_len;
             output[output_at..output_at + segment_len]
                 .copy_from_slice(&decoded[within_chunk..decoded_end]);
-            if cache.insert_copy(table.resource_id(), cache_key, decoded) {
+            if cache.insert_copy_scoped(namespace, table.resource_id(), cache_key, decoded) {
                 cache_insertions += 1;
             }
         }
@@ -312,8 +326,7 @@ pub fn read_decoded_range_cached<R: Read + Seek>(
         bytes_read: output_at,
         cache_hits,
         cache_insertions,
-    })
-}
+    })}
 
 /// Reads a bounded range into caller-owned memory, using the shared ChunkCache.
 ///
@@ -330,7 +343,28 @@ pub fn read_cached_range<R: Read + Seek>(
     relative_offset: u64,
     output: &mut [u8],
 ) -> Result<CachedRead, StreamError> {
-    if let Some(cached) = cache.get(id, relative_offset) {
+    read_cached_range_scoped(reader, cache, 0, id, relative_offset, output)
+}
+
+/// Reads a bounded range in a package-specific cache namespace.
+/// Range validation occurs before cache lookup, so cached bytes cannot make
+/// an invalid package range appear valid.
+pub fn read_cached_range_scoped<R: Read + Seek>(
+    reader: &mut PackageReader<R>,
+    cache: &mut ChunkCache,
+    namespace: u64,
+    id: ResourceId,
+    relative_offset: u64,
+    output: &mut [u8],
+) -> Result<CachedRead, StreamError> {
+    let entry = reader.entry(id)?;
+    let relative_end = relative_offset
+        .checked_add(output.len() as u64)
+        .ok_or(StreamError::ArithmeticOverflow)?;
+    if relative_end > entry.size {
+        return Err(StreamError::RangeOutOfBounds);
+    }
+    if let Some(cached) = cache.get_scoped(namespace, id, relative_offset) {
         if cached.len() == output.len() {
             output.copy_from_slice(cached);
             return Ok(CachedRead {
@@ -342,13 +376,12 @@ pub fn read_cached_range<R: Read + Seek>(
     }
 
     let bytes_read = reader.read_range(id, relative_offset, output)?;
-    let cache_inserted = cache.insert_copy(id, relative_offset, output);
+    let cache_inserted = cache.insert_copy_scoped(namespace, id, relative_offset, output);
     Ok(CachedRead {
         bytes_read,
         cache_hit: false,
         cache_inserted,
-    })
-}
+    })}
 
 #[cfg(test)]
 mod tests {
@@ -396,6 +429,43 @@ mod tests {
         let second = read_cached_range(&mut reader, &mut cache, ResourceId(42), 0, &mut output).unwrap();
         assert_eq!(output, *b"0123");
         assert_eq!(second, CachedRead { bytes_read: 4, cache_hit: true, cache_inserted: false });
+    }
+
+    #[test]
+    fn scoped_range_cache_keeps_same_ids_from_different_packages_separate() {
+        let mut reader_a = PackageReader::from_reader(Cursor::new(fixture())).unwrap();
+        let mut bytes_b = fixture();
+        let payload_at = HEADER_SIZE + INDEX_ENTRY_SIZE;
+        bytes_b[payload_at..payload_at + 16].copy_from_slice(b"abcdefghijklmnop");
+        let mut reader_b = PackageReader::from_reader(Cursor::new(bytes_b)).unwrap();
+        let mut cache = ChunkCache::new(32);
+        let mut output_a = [0u8; 4];
+        let mut output_b = [0u8; 4];
+
+        let first = read_cached_range_scoped(&mut reader_a, &mut cache, 100, ResourceId(42), 0, &mut output_a).unwrap();
+        let second = read_cached_range_scoped(&mut reader_b, &mut cache, 200, ResourceId(42), 0, &mut output_b).unwrap();
+        assert_eq!(&output_a, b"0123");
+        assert_eq!(&output_b, b"abcd");
+        assert!(!first.cache_hit);
+        assert!(!second.cache_hit);
+        assert_eq!(cache.entry_count(), 2);
+
+        output_b.fill(0);
+        let repeat = read_cached_range_scoped(&mut reader_b, &mut cache, 200, ResourceId(42), 0, &mut output_b).unwrap();
+        assert_eq!(&output_b, b"abcd");
+        assert!(repeat.cache_hit);
+    }
+
+    #[test]
+    fn scoped_range_read_validates_bounds_before_cache_lookup() {
+        let mut reader = PackageReader::from_reader(Cursor::new(fixture())).unwrap();
+        let mut cache = ChunkCache::new(32);
+        assert!(cache.insert_copy_scoped(55, ResourceId(42), 32, b"fake"));
+        let mut output = [0u8; 4];
+        assert!(matches!(
+            read_cached_range_scoped(&mut reader, &mut cache, 55, ResourceId(42), 32, &mut output),
+            Err(StreamError::RangeOutOfBounds)
+        ));
     }
 
     #[test]
