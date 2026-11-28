@@ -1,10 +1,13 @@
-//! A deliberately small x86-64 interpreter feasibility experiment.
+//! Bounded x86-64 interpreter feasibility experiment.
 //!
-//! This is not a complete emulator, JIT compiler, Windows runtime, or GTA
-//! compatibility layer. It executes only a tiny, self-authored arithmetic
-//! probe (MOV RAX, imm64; ADD RAX, imm8; RET) through an instruction decoder.
-//! The point is to test the guest-instruction boundary on portable Rust before
-//! selecting a real translation/runtime architecture.
+//! This is not a complete emulator, JIT compiler, Windows runtime, or game
+//! compatibility layer. It implements a small instruction subset entirely in
+//! safe Rust so guest semantics can be tested before selecting a larger engine.
+//!
+//! Implemented: 64-bit GPR MOV, ADD, SUB, CMP, NOP, direct JMP/Jcc, direct
+//! CALL and RET. CALL/RET use a virtual return-address stack. There is no
+//! guest address space, general memory operands, SIMD, Windows ABI, exception
+//! support, or generated ARM64 code yet.
 
 #![forbid(unsafe_code)]
 
@@ -16,6 +19,7 @@ pub enum CpuError {
     UnsupportedInstruction { ip: u64, mnemonic: Mnemonic },
     StepLimit,
     MissingReturn,
+    InvalidBranchTarget { ip: u64, target: u64 },
 }
 
 impl std::fmt::Display for CpuError {
@@ -27,67 +31,251 @@ impl std::fmt::Display for CpuError {
             }
             Self::StepLimit => f.write_str("x86 probe instruction limit reached"),
             Self::MissingReturn => f.write_str("x86 probe ended without RET"),
+            Self::InvalidBranchTarget { ip, target } => {
+                write!(f, "invalid x86 branch target {target:#x} from {ip:#x}")
+            }
         }
     }
 }
 
 impl std::error::Error for CpuError {}
 
-/// Interpret a bounded subset of x86-64 instructions used by the probe.
-///
-/// Supported forms:
-/// - MOV RAX, imm64
-/// - ADD RAX, sign-extended imm8
-/// - RET
-///
-/// The decoder and interpreter are ordinary Rust code and do not emit or
-/// execute machine code. This verifies only basic x86 instruction decoding
-/// and semantics; it says nothing about full-game instruction coverage or
-/// useful game performance.
-pub fn interpret_arithmetic_probe(code: &[u8], max_steps: usize) -> Result<u64, CpuError> {
-    let mut decoder = Decoder::new(64, code, DecoderOptions::NONE);
-    let mut rax = 0_u64;
+const GPR_COUNT: usize = 16;
 
+#[derive(Debug, Clone, PartialEq, Eq, Default)]
+pub struct CpuState {
+    gpr: [u64; GPR_COUNT],
+    rip: u64,
+    zero: bool,
+    carry: bool,
+    sign: bool,
+    overflow: bool,
+    return_stack: Vec<u64>,
+}
+
+impl CpuState {
+    pub fn new() -> Self {
+        Self::default()
+    }
+
+    pub fn instruction_pointer(&self) -> u64 {
+        self.rip
+    }
+
+    pub fn register(&self, register: Register) -> Option<u64> {
+        register_index(register).map(|index| self.gpr[index])
+    }
+
+    pub fn set_register(&mut self, register: Register, value: u64) -> bool {
+        let Some(index) = register_index(register) else {
+            return false;
+        };
+        self.gpr[index] = value;
+        true
+    }
+
+    pub fn rax(&self) -> u64 {
+        self.gpr[0]
+    }
+}
+
+fn register_index(register: Register) -> Option<usize> {
+    Some(match register {
+        Register::RAX => 0,
+        Register::RCX => 1,
+        Register::RDX => 2,
+        Register::RBX => 3,
+        Register::RSP => 4,
+        Register::RBP => 5,
+        Register::RSI => 6,
+        Register::RDI => 7,
+        Register::R8 => 8,
+        Register::R9 => 9,
+        Register::R10 => 10,
+        Register::R11 => 11,
+        Register::R12 => 12,
+        Register::R13 => 13,
+        Register::R14 => 14,
+        Register::R15 => 15,
+        _ => return None,
+    })
+}
+
+fn read_64bit_operand(
+    state: &CpuState,
+    instruction: &iced_x86::Instruction,
+    operand: u32,
+) -> Option<u64> {
+    match instruction.op_kind(operand) {
+        OpKind::Register => {
+            let index = register_index(instruction.op_register(operand))?;
+            Some(state.gpr[index])
+        }
+        OpKind::Immediate8to64 => Some(instruction.immediate8to64() as u64),
+        OpKind::Immediate32to64 => Some(instruction.immediate32to64() as u64),
+        OpKind::Immediate64 => Some(instruction.immediate64()),
+        OpKind::Immediate32 => Some(instruction.immediate32() as u64),
+        OpKind::Immediate16 => Some(instruction.immediate16() as u64),
+        OpKind::Immediate8 => Some(instruction.immediate8() as u64),
+        _ => None,
+    }
+}
+
+fn set_sub_flags(state: &mut CpuState, lhs: u64, rhs: u64, result: u64) {
+    state.zero = result == 0;
+    state.sign = (result >> 63) != 0;
+    state.carry = lhs < rhs;
+    state.overflow = ((lhs ^ rhs) & (lhs ^ result) & (1_u64 << 63)) != 0;
+}
+
+fn set_add_flags(state: &mut CpuState, lhs: u64, rhs: u64, result: u64) {
+    state.zero = result == 0;
+    state.sign = (result >> 63) != 0;
+    state.carry = result < lhs;
+    state.overflow = (!(lhs ^ rhs) & (lhs ^ result) & (1_u64 << 63)) != 0;
+}
+
+fn condition(state: &CpuState, mnemonic: Mnemonic) -> Option<bool> {
+    Some(match mnemonic {
+        Mnemonic::Je => state.zero,
+        Mnemonic::Jne => !state.zero,
+        Mnemonic::Jb => state.carry,
+        Mnemonic::Jae => !state.carry,
+        Mnemonic::Jbe => state.carry || state.zero,
+        Mnemonic::Ja => !state.carry && !state.zero,
+        Mnemonic::Jl => state.sign != state.overflow,
+        Mnemonic::Jge => state.sign == state.overflow,
+        Mnemonic::Jle => state.zero || state.sign != state.overflow,
+        Mnemonic::Jg => !state.zero && state.sign == state.overflow,
+        _ => return None,
+    })
+}
+
+/// Execute a bounded x86-64 subset in a virtual CPU state.
+///
+/// Supported operations are 64-bit GPR MOV/ADD/SUB/CMP, NOP, direct JMP and
+/// common integer Jcc forms, plus direct CALL/RET. Direct branches must remain
+/// inside code. A RET with an empty virtual return stack ends the probe.
+/// No host machine code is generated or executed.
+pub fn execute_x86_64(
+    code: &[u8],
+    mut state: CpuState,
+    max_steps: usize,
+) -> Result<CpuState, CpuError> {
     for _ in 0..max_steps {
-        if !decoder.can_decode() {
+        let ip = state.rip;
+        let offset = usize::try_from(ip).map_err(|_| CpuError::MissingReturn)?;
+        let bytes = code.get(offset..).ok_or(CpuError::MissingReturn)?;
+        if bytes.is_empty() {
             return Err(CpuError::MissingReturn);
         }
 
+        let mut decoder = Decoder::with_ip(64, bytes, ip, DecoderOptions::NONE);
         let instruction = decoder.decode();
-        let ip = instruction.ip();
-
         if instruction.is_invalid() {
             return Err(CpuError::InvalidInstruction { ip });
         }
+        let next_ip = instruction.next_ip();
+        let mnemonic = instruction.mnemonic();
 
-        match instruction.mnemonic() {
-            Mnemonic::Mov
-                if instruction.op0_register() == Register::RAX
-                    && instruction.op1_kind() == OpKind::Immediate64 =>
+        match mnemonic {
+            Mnemonic::Mov if instruction.op0_kind() == OpKind::Register => {
+                let Some(dst) = register_index(instruction.op0_register()) else {
+                    return Err(CpuError::UnsupportedInstruction { ip, mnemonic });
+                };
+                let Some(value) = read_64bit_operand(&state, &instruction, 1) else {
+                    return Err(CpuError::UnsupportedInstruction { ip, mnemonic });
+                };
+                state.gpr[dst] = value;
+                state.rip = next_ip;
+            }
+            Mnemonic::Add | Mnemonic::Sub | Mnemonic::Cmp
+                if instruction.op0_kind() == OpKind::Register =>
             {
-                rax = instruction.immediate64();
+                let Some(dst) = register_index(instruction.op0_register()) else {
+                    return Err(CpuError::UnsupportedInstruction { ip, mnemonic });
+                };
+                let Some(rhs) = read_64bit_operand(&state, &instruction, 1) else {
+                    return Err(CpuError::UnsupportedInstruction { ip, mnemonic });
+                };
+                let lhs = state.gpr[dst];
+                if mnemonic == Mnemonic::Add {
+                    let result = lhs.wrapping_add(rhs);
+                    set_add_flags(&mut state, lhs, rhs, result);
+                    state.gpr[dst] = result;
+                } else {
+                    let result = lhs.wrapping_sub(rhs);
+                    set_sub_flags(&mut state, lhs, rhs, result);
+                    if mnemonic == Mnemonic::Sub {
+                        state.gpr[dst] = result;
+                    }
+                }
+                state.rip = next_ip;
             }
-            Mnemonic::Add
-                if instruction.op0_register() == Register::RAX
-                    && instruction.op1_kind() == OpKind::Immediate8to64 =>
-            {
-                rax = rax.wrapping_add(instruction.immediate8to64() as u64);
+            Mnemonic::Nop => state.rip = next_ip,
+            Mnemonic::Jmp => {
+                if instruction.op0_kind() != OpKind::NearBranch64 {
+                    return Err(CpuError::UnsupportedInstruction { ip, mnemonic });
+                }
+                state.rip = checked_branch_target(ip, instruction.near_branch_target(), code.len())?;
             }
-            Mnemonic::Ret => return Ok(rax),
-            mnemonic => {
-                return Err(CpuError::UnsupportedInstruction { ip, mnemonic });
+            Mnemonic::Je
+            | Mnemonic::Jne
+            | Mnemonic::Jb
+            | Mnemonic::Jae
+            | Mnemonic::Jbe
+            | Mnemonic::Ja
+            | Mnemonic::Jl
+            | Mnemonic::Jge
+            | Mnemonic::Jle
+            | Mnemonic::Jg => {
+                let take = condition(&state, mnemonic).unwrap_or(false);
+                if take {
+                    state.rip =
+                        checked_branch_target(ip, instruction.near_branch_target(), code.len())?;
+                } else {
+                    state.rip = next_ip;
+                }
             }
+            Mnemonic::Call => {
+                if instruction.op0_kind() != OpKind::NearBranch64 {
+                    return Err(CpuError::UnsupportedInstruction { ip, mnemonic });
+                }
+                let target =
+                    checked_branch_target(ip, instruction.near_branch_target(), code.len())?;
+                state.return_stack.push(next_ip);
+                state.rip = target;
+            }
+            Mnemonic::Ret => match state.return_stack.pop() {
+                Some(return_ip) => state.rip = return_ip,
+                None => {
+                    state.rip = next_ip;
+                    return Ok(state);
+                }
+            },
+            _ => return Err(CpuError::UnsupportedInstruction { ip, mnemonic }),
         }
     }
 
     Err(CpuError::StepLimit)
 }
 
+fn checked_branch_target(ip: u64, target: u64, code_len: usize) -> Result<u64, CpuError> {
+    if target >= code_len as u64 {
+        return Err(CpuError::InvalidBranchTarget { ip, target });
+    }
+    Ok(target)
+}
+
+/// Backwards-compatible arithmetic smoke-test entry point.
+pub fn interpret_arithmetic_probe(code: &[u8], max_steps: usize) -> Result<u64, CpuError> {
+    execute_x86_64(code, CpuState::new(), max_steps).map(|state| state.rax())
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
 
-    // mov rax, 42 ; add rax, 2 ; ret
     const ADD_TWO: &[u8] = &[
         0x48, 0xB8, 0x2A, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00,
         0x48, 0x83, 0xC0, 0x02,
@@ -95,13 +283,17 @@ mod tests {
     ];
 
     #[test]
-    fn interprets_a_self_authored_x86_64_arithmetic_probe() {
-        assert_eq!(interpret_arithmetic_probe(ADD_TWO, 8), Ok(44));
+    fn interprets_register_to_register_arithmetic() {
+        let code = [
+            0x48, 0xB8, 0x2A, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00,
+            0x48, 0xB9, 0x02, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00,
+            0x48, 0x01, 0xC8, 0xC3,
+        ];
+        assert_eq!(interpret_arithmetic_probe(&code, 8), Ok(44));
     }
 
     #[test]
     fn sign_extends_negative_immediates() {
-        // mov rax, 1 ; add rax, -1 ; ret
         let code = [
             0x48, 0xB8, 0x01, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00,
             0x48, 0x83, 0xC0, 0xFF,
@@ -111,28 +303,62 @@ mod tests {
     }
 
     #[test]
-    fn rejects_instructions_outside_the_probe_subset() {
-        // nop ; ret
-        let code = [0x90, 0xC3];
-        assert!(matches!(
-            interpret_arithmetic_probe(&code, 8),
-            Err(CpuError::UnsupportedInstruction {
-                mnemonic: Mnemonic::Nop,
-                ..
-            })
-        ));
+    fn conditional_branch_uses_zero_flag() {
+        let code = [
+            0x48, 0xB8, 0x05, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00,
+            0x48, 0x83, 0xF8, 0x05,
+            0x75, 0x0A,
+            0x48, 0xB8, 0x2A, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00,
+            0xC3,
+        ];
+        assert_eq!(interpret_arithmetic_probe(&code, 16), Ok(42));
     }
 
     #[test]
-    fn enforces_a_step_limit() {
+    fn direct_call_and_ret_use_virtual_return_stack() {
+        let code = [
+            0xE8, 0x01, 0x00, 0x00, 0x00,
+            0xC3,
+            0x48, 0x83, 0xC0, 0x02,
+            0xC3,
+        ];
+        let mut state = CpuState::new();
+        assert!(state.set_register(Register::RAX, 40));
+        let result = execute_x86_64(&code, state, 16).unwrap();
+        assert_eq!(result.rax(), 42);
+        assert_eq!(result.instruction_pointer(), 6);
+    }
+
+    #[test]
+    fn supports_nop_and_rejects_other_unimplemented_instructions() {
+        assert_eq!(interpret_arithmetic_probe(&[0x90, 0xC3], 8), Ok(0));
+        assert_eq!(
+            interpret_arithmetic_probe(&[0xF4], 8),
+            Err(CpuError::UnsupportedInstruction { ip: 0, mnemonic: Mnemonic::Hlt })
+        );
+    }
+
+    #[test]
+    fn enforces_a_step_limit_and_requires_a_return() {
         assert_eq!(interpret_arithmetic_probe(ADD_TWO, 1), Err(CpuError::StepLimit));
-    }
-
-    #[test]
-    fn requires_a_return_instruction() {
         assert_eq!(
             interpret_arithmetic_probe(&ADD_TWO[..14], 8),
             Err(CpuError::MissingReturn)
         );
+    }
+
+    #[test]
+    fn rejects_out_of_range_branches() {
+        assert!(matches!(
+            interpret_arithmetic_probe(&[0xEB, 0x7F, 0xC3], 8),
+            Err(CpuError::InvalidBranchTarget { .. })
+        ));
+    }
+
+    #[test]
+    fn rejects_non_64bit_register_access_through_state_api() {
+        assert_eq!(CpuState::new().register(Register::EAX), None);
+        let mut state = CpuState::new();
+        assert!(!state.set_register(Register::EAX, 1));
     }
 }
