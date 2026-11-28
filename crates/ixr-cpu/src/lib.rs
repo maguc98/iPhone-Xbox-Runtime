@@ -55,6 +55,7 @@ pub struct CpuState {
     carry: bool,
     sign: bool,
     overflow: bool,
+    parity: bool,
     call_depth: usize,
     memory: Vec<u8>,
 }
@@ -68,6 +69,7 @@ impl Default for CpuState {
             carry: false,
             sign: false,
             overflow: false,
+            parity: false,
             call_depth: 0,
             memory: vec![0; DEFAULT_MEMORY_SIZE],
         };
@@ -269,6 +271,7 @@ fn pop_u64(state: &mut CpuState, ip: u64) -> Result<u64, CpuError> {
 fn set_sub_flags(state: &mut CpuState, lhs: u64, rhs: u64, result: u64) {
     state.zero = result == 0;
     state.sign = (result >> 63) != 0;
+    state.parity = (result as u8).count_ones().is_multiple_of(2);
     state.carry = lhs < rhs;
     state.overflow = ((lhs ^ rhs) & (lhs ^ result) & (1_u64 << 63)) != 0;
 }
@@ -276,8 +279,17 @@ fn set_sub_flags(state: &mut CpuState, lhs: u64, rhs: u64, result: u64) {
 fn set_add_flags(state: &mut CpuState, lhs: u64, rhs: u64, result: u64) {
     state.zero = result == 0;
     state.sign = (result >> 63) != 0;
+    state.parity = (result as u8).count_ones().is_multiple_of(2);
     state.carry = result < lhs;
     state.overflow = (!(lhs ^ rhs) & (lhs ^ result) & (1_u64 << 63)) != 0;
+}
+
+fn set_logic_flags(state: &mut CpuState, result: u64) {
+    state.zero = result == 0;
+    state.sign = (result >> 63) != 0;
+    state.parity = (result as u8).count_ones().is_multiple_of(2);
+    state.carry = false;
+    state.overflow = false;
 }
 
 fn condition(state: &CpuState, mnemonic: Mnemonic) -> Option<bool> {
@@ -292,6 +304,12 @@ fn condition(state: &CpuState, mnemonic: Mnemonic) -> Option<bool> {
         Mnemonic::Jge => state.sign == state.overflow,
         Mnemonic::Jle => state.zero || state.sign != state.overflow,
         Mnemonic::Jg => !state.zero && state.sign == state.overflow,
+        Mnemonic::Js => state.sign,
+        Mnemonic::Jns => !state.sign,
+        Mnemonic::Jo => state.overflow,
+        Mnemonic::Jno => !state.overflow,
+        Mnemonic::Jp => state.parity,
+        Mnemonic::Jnp => !state.parity,
         _ => return None,
     })
 }
@@ -374,6 +392,28 @@ pub fn execute_x86_64(
                 state.gpr[dst] = value;
                 state.rip = next_ip;
             }
+            Mnemonic::And | Mnemonic::Or | Mnemonic::Xor | Mnemonic::Test
+                if instruction.op0_kind() == OpKind::Register =>
+            {
+                let Some(dst) = register_index(instruction.op0_register()) else {
+                    return Err(CpuError::UnsupportedInstruction { ip, mnemonic });
+                };
+                let Some(rhs) = read_64bit_operand(&state, &instruction, 1) else {
+                    return Err(CpuError::UnsupportedInstruction { ip, mnemonic });
+                };
+                let lhs = state.gpr[dst];
+                let result = match mnemonic {
+                    Mnemonic::And | Mnemonic::Test => lhs & rhs,
+                    Mnemonic::Or => lhs | rhs,
+                    Mnemonic::Xor => lhs ^ rhs,
+                    _ => unreachable!(),
+                };
+                set_logic_flags(&mut state, result);
+                if mnemonic != Mnemonic::Test {
+                    state.gpr[dst] = result;
+                }
+                state.rip = next_ip;
+            }
             Mnemonic::Add | Mnemonic::Sub | Mnemonic::Cmp
                 if instruction.op0_kind() == OpKind::Register =>
             {
@@ -442,7 +482,13 @@ pub fn execute_x86_64(
             | Mnemonic::Jl
             | Mnemonic::Jge
             | Mnemonic::Jle
-            | Mnemonic::Jg => {
+            | Mnemonic::Jg
+            | Mnemonic::Js
+            | Mnemonic::Jns
+            | Mnemonic::Jo
+            | Mnemonic::Jno
+            | Mnemonic::Jp
+            | Mnemonic::Jnp => {
                 let take = condition(&state, mnemonic).unwrap_or(false);
                 if take {
                     state.rip =
@@ -476,6 +522,13 @@ pub fn execute_x86_64(
                 push_u64(&mut state, ip, next_ip)?;
                 state.call_depth = state.call_depth.checked_add(1).ok_or(CpuError::StepLimit)?;
                 state.rip = target;
+            }
+            Mnemonic::Leave => {
+                let frame_pointer = state.gpr[5];
+                state.gpr[4] = frame_pointer;
+                let old_frame_pointer = pop_u64(&mut state, ip)?;
+                state.gpr[5] = old_frame_pointer;
+                state.rip = next_ip;
             }
             Mnemonic::Ret => {
                 if state.call_depth == 0 {
@@ -686,8 +739,7 @@ mod tests {
             0x48, 0xB8, 0x2A, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00,
             0x48, 0x89, 0x45, 0xF8,
             0x48, 0x8B, 0x45, 0xF8,
-            0x48, 0x89, 0xEC,
-            0x5D,
+            0xC9,
             0xC3,
         ];
         let original_rsp = CpuState::new().register(Register::RSP).unwrap();
@@ -763,6 +815,48 @@ mod tests {
             execute_x86_64(&code, CpuState::new(), 16),
             Err(CpuError::MemoryOutOfBounds { address: 0xFFFF, size: 8, .. })
         ));
+    }
+
+    #[test]
+    fn xor_sets_zero_and_even_parity_flags_for_jp() {
+        // mov rax,1 ; xor rax,1 ; jp target ; mov rax,1 ; ret ; target: mov rax,42 ; ret
+        let code = [
+            0x48, 0xB8, 0x01, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00,
+            0x48, 0x83, 0xF0, 0x01,
+            0x7A, 0x0B,
+            0x48, 0xB8, 0x01, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00,
+            0xC3,
+            0x48, 0xB8, 0x2A, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00,
+            0xC3,
+        ];
+        assert_eq!(interpret_arithmetic_probe(&code, 16), Ok(42));
+    }
+
+    #[test]
+    fn test_instruction_sets_flags_without_changing_destination() {
+        // mov rax,42 ; mov rbx,0 ; test rax,rbx ; ret
+        let code = [
+            0x48, 0xB8, 0x2A, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00,
+            0x48, 0xBB, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00,
+            0x48, 0x85, 0xD8,
+            0xC3,
+        ];
+        assert_eq!(interpret_arithmetic_probe(&code, 12), Ok(42));
+    }
+
+    #[test]
+    fn jns_and_js_use_sign_flag() {
+        // mov rax,1 ; sub rax,2 ; js target ; mov rax,1 ; ret ; target: mov rax,42 ; ret
+        let code = [
+            0x48, 0xB8, 0x01, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00,
+            0x48, 0x83, 0xE8, 0x02,
+            0x78, 0x0A,
+            0x48, 0xB8, 0x01, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00,
+            0xC3,
+            0x48, 0xB8, 0x2A, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00,
+            0xC3,
+        ];
+        assert_eq!(interpret_arithmetic_probe(&code, 16), Ok(42));
     }
 
     #[test]
