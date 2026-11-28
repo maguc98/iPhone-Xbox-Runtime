@@ -51,7 +51,8 @@ impl TextureFormat {
             Self::R8Unorm => 1,
             Self::Rg8Unorm | Self::R16Float => 2,
             Self::Rgba8Unorm | Self::Bgra8Unorm | Self::R32Float => 4,
-            Self::Rg16Float | Self::Rg32Float => 4,
+            Self::Rg16Float => 4,
+            Self::Rg32Float => 8,
             Self::Rgba16Float => 8,
             Self::Rgba32Float => 16,
         }
