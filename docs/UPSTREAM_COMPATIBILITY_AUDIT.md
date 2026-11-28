@@ -87,7 +87,8 @@ Do not port the upstream repository wholesale, and do not let the custom `IXRP` 
 - [x] Extend the interpreter with GPR arithmetic, CF/ZF/SF/OF flags, conditional control flow, RSP-backed CALL/RET and PUSH/POP, and bounded 64-bit guest memory (run 46130423470 passed host tests and both iOS compile targets).
 - [x] Test scaled-index addressing, signed/unsigned branch conditions and stack register preservation using self-authored byte fixtures.
 - [x] Add a first SSE2 subset (XMM MOVDQU/PXOR/PADDQ) and validate aligned/unaligned guest-memory paths (26 CPU tests and both iOS compile targets passed in run 46131184999).
-- [ ] Expand the tested ISA carefully: 32-bit and partial-width GPR semantics, additional integer instructions, stack-frame edge cases and wider SIMD coverage.
+- [x] Add and test 8/16/32/64-bit GPR alias semantics, including 32-bit zero extension, partial-width preservation and width-specific arithmetic/logic flags.
+- [ ] Expand additional integer instructions, stack-frame edge cases and wider SIMD coverage.
 - [ ] Determine whether a full x86-64 ISA/ABI execution engine can meet iOS security and A14 performance constraints.
 - [ ] Decide whether a larger interpreter/translator can cover the required x86-64 ISA, including SSE/AVX2, flags, memory and control flow.
 - [ ] Determine whether generated ARM64 code can be executed under the intended iOS signing path, without bypassing platform security.
