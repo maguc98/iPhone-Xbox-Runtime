@@ -1050,6 +1050,48 @@ pub fn execute_x86_64(
                 }
                 state.rip = next_ip;
             }
+            Mnemonic::Imul
+                if instruction.op0_kind() == OpKind::Register
+                    && matches!(instruction.op_count(), 2 | 3) =>
+            {
+                let Some(dst) = gpr_slice(instruction.op0_register()) else {
+                    return Err(CpuError::UnsupportedInstruction { ip, mnemonic });
+                };
+                let lhs = if instruction.op_count() == 2 {
+                    read_gpr_register(&state, instruction.op0_register())
+                        .ok_or(CpuError::UnsupportedInstruction { ip, mnemonic })?
+                } else {
+                    let (value, source_width) =
+                        read_gpr_source(&state, &instruction, 1, ip)?;
+                    if source_width != dst.width {
+                        return Err(CpuError::UnsupportedInstruction { ip, mnemonic });
+                    }
+                    value
+                };
+                let rhs = if instruction.op_count() == 2 {
+                    let (value, source_width) =
+                        read_gpr_source(&state, &instruction, 1, ip)?;
+                    if source_width != dst.width {
+                        return Err(CpuError::UnsupportedInstruction { ip, mnemonic });
+                    }
+                    value
+                } else {
+                    read_gpr_operand(&state, &instruction, 2, dst.width)
+                        .ok_or(CpuError::UnsupportedInstruction { ip, mnemonic })?
+                };
+                let lhs_signed = sign_extend(lhs, dst.width) as i64 as i128;
+                let rhs_signed = sign_extend(rhs, dst.width) as i64 as i128;
+                let product = lhs_signed * rhs_signed;
+                let result = (product as u128 as u64) & dst.mask();
+                let truncated_signed = sign_extend(result, dst.width) as i64 as i128;
+                let overflow = product != truncated_signed;
+                state.carry = overflow;
+                state.overflow = overflow;
+                // SF/ZF/PF are undefined for IMUL and intentionally left
+                // unchanged instead of manufacturing architectural values.
+                write_gpr_register(&mut state, instruction.op0_register(), result);
+                state.rip = next_ip;
+            }
             Mnemonic::Add | Mnemonic::Sub | Mnemonic::Cmp
                 if instruction.op0_kind() == OpKind::Register =>
             {
