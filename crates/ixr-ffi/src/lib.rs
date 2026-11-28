@@ -208,7 +208,7 @@ pub extern "C" fn ixr_runtime_start(handle: *mut IXRRuntimeHandle, message_out: 
 pub extern "C" fn ixr_runtime_stop(handle: *mut IXRRuntimeHandle, message_out: *mut c_char, message_capacity: usize) -> i32 {
     if handle.is_null() { write_message(message_out, message_capacity, "Runtime handle is null"); return 2; }
     let controller = unsafe { &mut *handle };
-    if controller.runtime.status().state == ixr_core::RuntimeState::Running {
+    if matches!(controller.runtime.status().state, ixr_core::RuntimeState::Running | ixr_core::RuntimeState::Ready) {
         if let Err(error) = controller.runtime.stop() {
             write_message(message_out, message_capacity, &format!("Runtime stop failed: {error}")); return 2;
         }
