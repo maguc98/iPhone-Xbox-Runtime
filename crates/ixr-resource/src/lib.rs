@@ -350,14 +350,14 @@ mod tests {
         assert!(cache.insert(ResourceId(1), 0, b"old!".to_vec()));
         let external = budget.try_reserve(3).unwrap();
 
-        assert!(!cache.insert(ResourceId(1), 0, b"new-value".to_vec()));
+        assert!(!cache.insert(ResourceId(1), 0, b"newval!!".to_vec()));
         assert_eq!(cache.get(ResourceId(1), 0), Some(&b"old!"[..]));
         assert_eq!(budget.used_bytes(), 7);
 
         drop(external);
-        assert!(cache.insert(ResourceId(1), 0, b"new-value".to_vec()));
-        assert_eq!(cache.get(ResourceId(1), 0), Some(&b"new-value"[..]));
-        assert_eq!(budget.used_bytes(), 9.min(8));
+        assert!(cache.insert(ResourceId(1), 0, b"newval!!".to_vec()));
+        assert_eq!(cache.get(ResourceId(1), 0), Some(&b"newval!!"[..]));
+        assert_eq!(budget.used_bytes(), 8);
     }
 
     #[test]
