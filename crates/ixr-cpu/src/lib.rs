@@ -1752,6 +1752,50 @@ mod tests {
     }
 
     #[test]
+    fn imul_two_and_three_operand_forms_compute_signed_products_and_overflow() {
+        // imul eax,ebx: (-2) * 3 = -6, with no signed overflow.
+        let mut two_state = CpuState::new();
+        assert!(two_state.set_register(Register::EAX, 0xFFFF_FFFE));
+        assert!(two_state.set_register(Register::EBX, 3));
+        two_state.zero = true;
+        two_state.sign = true;
+        two_state.parity = true;
+        let two = execute_x86_64(&[0x0F, 0xAF, 0xC3, 0xC3], two_state, 4).unwrap();
+        assert_eq!(two.register(Register::RAX), Some(0xFFFF_FFFA));
+        assert!(!two.carry && !two.overflow);
+        // SF/ZF/PF are undefined by x86 for IMUL; this interpreter leaves
+        // those tracked values unchanged rather than fabricating them.
+        assert!(two.zero && two.sign && two.parity);
+
+        // imul eax,eax,2: 0x40000000 * 2 truncates to 0x80000000,
+        // which cannot be represented as a signed 32-bit product.
+        let mut immediate_state = CpuState::new();
+        assert!(immediate_state.set_register(Register::EAX, 0x4000_0000));
+        let immediate =
+            execute_x86_64(&[0x6B, 0xC0, 0x02, 0xC3], immediate_state, 4).unwrap();
+        assert_eq!(immediate.register(Register::RAX), Some(0x8000_0000));
+        assert!(immediate.carry && immediate.overflow);
+    }
+
+    #[test]
+    fn imul_supports_memory_sources_and_rejects_one_operand_form() {
+        let mut state = CpuState::new();
+        assert!(state.set_register(Register::RAX, u64::MAX - 1));
+        assert!(state.set_register(Register::RBX, 0x2801));
+        assert!(state.write_memory(0x2801, &3_u64.to_le_bytes()));
+        // imul rax,qword ptr [rbx] ; ret
+        let result = execute_x86_64(&[0x48, 0x0F, 0xAF, 0x03, 0xC3], state, 4).unwrap();
+        assert_eq!(result.rax(), u64::MAX - 5);
+        assert!(!result.carry && !result.overflow);
+
+        // The implicit RDX:RAX one-operand form is deliberately not implemented.
+        assert!(matches!(
+            execute_x86_64(&[0xF7, 0xEB, 0xC3], CpuState::new(), 4),
+            Err(CpuError::UnsupportedInstruction { mnemonic: Mnemonic::Imul, .. })
+        ));
+    }
+
+    #[test]
     fn register_shifts_support_immediate_cl_counts_and_zero_count() {
         // shl eax,1: the sign bit is shifted out and the result becomes 2.
         let mut shl_state = CpuState::new();
