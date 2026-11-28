@@ -5,9 +5,9 @@
 //! safe Rust so guest semantics can be tested before selecting a larger engine.
 //!
 //! Implemented: 64-bit GPR MOV/ADD/SUB/CMP, 64-bit memory MOV, NOP, direct
-//! JMP/Jcc, direct CALL and RET. The virtual memory is a bounded byte vector;
-//! CALL/RET use a virtual return-address stack. SIMD, full ISA coverage,
-//! Windows ABI, exceptions, and generated ARM64 code are not implemented.
+//! JMP/Jcc, CALL/RET and GPR PUSH/POP. Calls and stack operations use RSP
+//! in bounded guest memory. SIMD, full ISA coverage, Windows ABI, exceptions,
+//! and generated ARM64 code are not implemented.
 
 #![forbid(unsafe_code)]
 
@@ -55,22 +55,24 @@ pub struct CpuState {
     carry: bool,
     sign: bool,
     overflow: bool,
-    return_stack: Vec<u64>,
+    call_depth: usize,
     memory: Vec<u8>,
 }
 
 impl Default for CpuState {
     fn default() -> Self {
-        Self {
+        let mut state = Self {
             gpr: [0; GPR_COUNT],
             rip: 0,
             zero: false,
             carry: false,
             sign: false,
             overflow: false,
-            return_stack: Vec::new(),
+            call_depth: 0,
             memory: vec![0; DEFAULT_MEMORY_SIZE],
-        }
+        };
+        state.gpr[4] = DEFAULT_MEMORY_SIZE as u64;
+        state
     }
 }
 
@@ -240,6 +242,30 @@ fn store_u64(
     Ok(())
 }
 
+fn push_u64(state: &mut CpuState, ip: u64, value: u64) -> Result<(), CpuError> {
+    let rsp = state.gpr[4];
+    let new_rsp = rsp.checked_sub(8).ok_or(CpuError::MemoryOutOfBounds {
+        ip,
+        address: rsp,
+        size: 8,
+    })?;
+    store_u64(state, ip, new_rsp, value)?;
+    state.gpr[4] = new_rsp;
+    Ok(())
+}
+
+fn pop_u64(state: &mut CpuState, ip: u64) -> Result<u64, CpuError> {
+    let rsp = state.gpr[4];
+    let value = load_u64(state, ip, rsp)?;
+    let new_rsp = rsp.checked_add(8).ok_or(CpuError::MemoryOutOfBounds {
+        ip,
+        address: rsp,
+        size: 8,
+    })?;
+    state.gpr[4] = new_rsp;
+    Ok(value)
+}
+
 fn set_sub_flags(state: &mut CpuState, lhs: u64, rhs: u64, result: u64) {
     state.zero = result == 0;
     state.sign = (result >> 63) != 0;
@@ -385,22 +411,41 @@ pub fn execute_x86_64(
                     state.rip = next_ip;
                 }
             }
+            Mnemonic::Push if instruction.op0_kind() == OpKind::Register => {
+                let Some(src) = register_index(instruction.op0_register()) else {
+                    return Err(CpuError::UnsupportedInstruction { ip, mnemonic });
+                };
+                let value = state.gpr[src];
+                push_u64(&mut state, ip, value)?;
+                state.rip = next_ip;
+            }
+            Mnemonic::Pop if instruction.op0_kind() == OpKind::Register => {
+                let Some(dst) = register_index(instruction.op0_register()) else {
+                    return Err(CpuError::UnsupportedInstruction { ip, mnemonic });
+                };
+                let value = pop_u64(&mut state, ip)?;
+                state.gpr[dst] = value;
+                state.rip = next_ip;
+            }
             Mnemonic::Call => {
                 if instruction.op0_kind() != OpKind::NearBranch64 {
                     return Err(CpuError::UnsupportedInstruction { ip, mnemonic });
                 }
                 let target =
                     checked_branch_target(ip, instruction.near_branch_target(), code.len())?;
-                state.return_stack.push(next_ip);
+                push_u64(&mut state, ip, next_ip)?;
+                state.call_depth = state.call_depth.checked_add(1).ok_or(CpuError::StepLimit)?;
                 state.rip = target;
             }
-            Mnemonic::Ret => match state.return_stack.pop() {
-                Some(return_ip) => state.rip = return_ip,
-                None => {
+            Mnemonic::Ret => {
+                if state.call_depth == 0 {
                     state.rip = next_ip;
                     return Ok(state);
                 }
-            },
+                let return_ip = pop_u64(&mut state, ip)?;
+                state.call_depth -= 1;
+                state.rip = checked_branch_target(ip, return_ip, code.len())?;
+            }
             _ => return Err(CpuError::UnsupportedInstruction { ip, mnemonic }),
         }
     }
@@ -475,6 +520,33 @@ mod tests {
         let result = execute_x86_64(&code, state, 16).unwrap();
         assert_eq!(result.rax(), 42);
         assert_eq!(result.instruction_pointer(), 6);
+    }
+
+    #[test]
+    fn push_pop_and_call_share_the_virtual_guest_stack() {
+        // call function ; ret ; function: push rcx ; add rax,2 ; pop rcx ; ret
+        let code = [
+            0xE8, 0x01, 0x00, 0x00, 0x00,
+            0xC3,
+            0x51,
+            0x48, 0x83, 0xC0, 0x02,
+            0x59,
+            0xC3,
+        ];
+        let mut state = CpuState::new();
+        assert!(state.set_register(Register::RAX, 40));
+        assert!(state.set_register(Register::RCX, 0x1234));
+        let original_rsp = state.register(Register::RSP).unwrap();
+
+        let result = execute_x86_64(&code, state, 20).unwrap();
+        assert_eq!(result.rax(), 42);
+        assert_eq!(result.register(Register::RCX), Some(0x1234));
+        assert_eq!(result.register(Register::RSP), Some(original_rsp));
+        assert_eq!(result.call_depth, 0);
+        assert_eq!(
+            u64::from_le_bytes(result.memory()[DEFAULT_MEMORY_SIZE - 8..].try_into().unwrap()),
+            5
+        );
     }
 
     #[test]
