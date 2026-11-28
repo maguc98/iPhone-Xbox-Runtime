@@ -13,11 +13,13 @@
 
 ## Phase 1 — CPU / Runtime Feasibility (highest priority)
 - [x] Add a bounded x86-64 interpreter probe using the MIT-licensed iced-x86 decoder.
-- [x] Add 64-bit GPR arithmetic, flags, conditional branches, RSP-backed CALL/RET and PUSH/POP, plus bounded 64-bit guest memory operations.
-- [x] Validate host tests plus iOS ARM64 and Simulator compile checks, including carry/overflow, scaled-index addressing and stack preservation tests (run 46130423470 passed).
+- [x] Add 64-bit GPR arithmetic/logical operations, CF/ZF/SF/OF/PF flags, conditional branches and bounded scalar guest memory.
+- [x] Add LEA, RBP stack frames, LOOP/LOOPE/LOOPNE/JRCXZ, RSP-backed CALL/RET/PUSH/POP/LEAVE.
+- [x] Add SSE2 subset: 16 XMM registers, MOVDQU, PXOR and PADDQ; test unaligned guest memory and 64-bit vector lanes.
+- [x] Validate 26 CPU tests plus iOS ARM64 and Simulator compile checks (run 46131184999 passed).
 - [ ] Audit larger x86-64 interpreter/translator candidates for ISA coverage, OS assumptions and licenses.
 - [ ] Define the minimum guest ISA, Windows x64 ABI, exception, TLS and unwind requirements.
-- [ ] Expand self-authored toy fixtures for loops, stack-frame addressing, flags corner cases, SIMD and Windows x64 calling conventions.
+- [ ] Expand self-authored fixtures for 32-bit/partial-width GPR semantics, wider SIMD, memory corner cases and Windows x64 calling conventions.
 - [ ] Verify executable-memory/JIT feasibility under supported iOS signing and entitlement rules.
 - [ ] Measure correctness, speed, memory and thermal behavior on an actual A14 device.
 - [ ] Make a documented go/no-go decision before implementing the full loader.
