@@ -515,8 +515,11 @@ mod tests {
         let budget = MemoryBudget::new(1024);
         let reader = PackageReader::from_reader_with_budget(Cursor::new(bytes), &budget).unwrap();
 
-        assert!(reader.index_reserved_bytes() >= 24);
-        assert_eq!(budget.used_bytes(), reader.index_reserved_bytes());
+        let bucket_bytes = std::mem::size_of::<(ResourceId, ResourceEntry)>() + 1;
+        let retained_estimate = 4 * bucket_bytes + std::mem::size_of::<[usize; 2]>();
+        assert_eq!(reader.index_reserved_bytes(), retained_estimate);
+        assert_eq!(budget.used_bytes(), retained_estimate);
+        assert_eq!(budget.peak_bytes(), retained_estimate + 24);
         drop(reader);
         assert_eq!(budget.used_bytes(), 0);
     }
