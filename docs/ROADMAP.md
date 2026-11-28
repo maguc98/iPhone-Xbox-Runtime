@@ -15,8 +15,8 @@
 - [x] Add a bounded x86-64 interpreter probe using the MIT-licensed iced-x86 decoder.
 - [x] Add 64-bit GPR arithmetic/logical operations, CF/ZF/SF/OF/PF flags, conditional branches and bounded scalar guest memory.
 - [x] Add LEA, RBP stack frames, LOOP/LOOPE/LOOPNE/JRCXZ, RSP-backed CALL/RET/PUSH/POP/LEAVE.
-- [x] Add SSE2 subset: 16 XMM registers, aligned MOVDQA and unaligned MOVDQU, MOVD/MOVQ scalar GPR/memory-to-XMM and XMM-to-GPR/memory transfers, PXOR/PAND/PANDN/POR, packed PADD/PSUB byte/word/dword/qword lanes, PCMPEQB/W/D, PMOVMSKB, PUNPCKL/H, PSHUFD, PSRL/PSLL/PSRA lane shifts and PSRLDQ/PSLLDQ; test alignment faults, scalar XMM upper-byte clearing, lane wraparound, compare masks, bit extraction, interleave, shuffles and shift boundaries.
-- [x] Validate partial-width GPR aliases, operation-width flags, scalar memory MOV, MOVZX/MOVSXD, memory arithmetic/unary operations, XCHG/XADD/CMPXCHG, SHL/SHR/SAR, one/two/three-operand MUL/IMUL, immediate/memory PUSH/POP, LEA aliases, DIV/IDIV, ADC/SBB, CMOVcc/SETcc, BSWAP/BSF/BSR and expanded packed SSE2 including PUNPCK/PSHUFD/PSLL/PSRL/PSRA/MOVDQA/MOVD/MOVQ: 80 CPU tests plus iOS ARM64 and Simulator compile checks passed (run 46136467246).
+- [x] Add SSE2 subset: 16 XMM registers, aligned MOVDQA and unaligned MOVDQU, MOVD/MOVQ scalar GPR/memory-to-XMM and XMM-to-GPR/memory transfers, PXOR/PAND/PANDN/POR, packed PADD/PSUB byte/word/dword/qword lanes, PCMPEQB/W/D, PMOVMSKB, PUNPCKL/H, PSHUFLW/PSHUFHW/PSHUFD, PSRL/PSLL/PSRA lane shifts and PSRLDQ/PSLLDQ; test alignment faults, scalar XMM upper-byte clearing, lane wraparound, compare masks, bit extraction, interleave, word/dword shuffles and shift boundaries.
+- [x] Validate partial-width GPR aliases, operation-width flags, scalar memory MOV, MOVZX/MOVSXD, memory arithmetic/unary operations, XCHG/XADD/CMPXCHG, SHL/SHR/SAR, one/two/three-operand MUL/IMUL, immediate/memory PUSH/POP, LEA aliases, DIV/IDIV, ADC/SBB, CMOVcc/SETcc, BSWAP/BSF/BSR and expanded packed SSE2 including PUNPCK/PSHUFLW/PSHUFHW/PSHUFD/PSLL/PSRL/PSRA/MOVDQA/MOVD/MOVQ: 82 CPU tests plus iOS ARM64 and Simulator compile checks passed (run 46136798800).
 - [ ] Audit larger x86-64 interpreter/translator candidates for ISA coverage, OS assumptions and licenses.
 - [ ] Define the minimum guest ISA, Windows x64 ABI, exception, TLS and unwind requirements.
 - [x] Add self-authored fixtures for 8/16/32/64-bit GPR alias reads/writes, EAX zero-extension, high-byte registers and width-specific arithmetic/logic flags.
@@ -41,6 +41,7 @@
 - [x] Add PSRL/PSLL/PSRA lane-shift and PSRLDQ/PSLLDQ byte-shift fixtures for sign fill, lane overflow and full-register clearing.
 - [x] Add MOVDQA aligned transfer and misalignment-rejection fixtures, contrasted with MOVDQU unaligned access.
 - [x] Add MOVD/MOVQ low 32/64-bit GPR, memory and XMM transfer fixtures, including XMM upper-byte clearing.
+- [x] Add PSHUFLW/PSHUFHW fixtures for low/high word permutations, preserved opposite halves and bounded memory sources.
 - [ ] Expand self-authored fixtures for wider SIMD, additional memory corner cases and Windows x64 calling conventions.
 - [ ] Verify executable-memory/JIT feasibility under supported iOS signing and entitlement rules.
 - [ ] Measure correctness, speed, memory and thermal behavior on an actual A14 device.
