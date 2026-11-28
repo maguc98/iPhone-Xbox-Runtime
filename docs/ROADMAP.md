@@ -49,7 +49,10 @@
 - [x] Add basic LRU chunk cache.
 - [x] Add bounded file-backed IXRP streaming via Read + Seek; payload reads are caller-buffer bounded and metadata index capped at 16 MiB.\n- [x] Integrate streaming range reads with LRU cache through the loader crate, with cache-hit reporting and cache-pressure fallback.\n- [x] Add budget-first cache copy insertion so streaming cache copies reserve shared memory before allocation.\n- [x] Add bounded stream-to-decode helper using fixed workspace buffers and caller-supplied decoder callback.\n- [x] Reserve package-index memory against shared MemoryBudget before index allocations, and release it with reader lifetime.
 - [ ] Validate upstream format semantics against public specifications and synthetic fixtures.
-- [x] Add a codec-neutral bounded stream-to-decode API that reads one chunk into a budgeted workspace and invokes a caller-supplied decoder.\n- [ ] Add a validated production codec and chunk table semantics.
+- [x] Add a codec-neutral bounded stream-to-decode API that reads one chunk into a budgeted workspace and invokes a caller-supplied decoder.\n- [x] Add a bounded zlib-wrapped DEFLATE codec using flate2's pure-Rust backend; validate invalid, truncated, trailing-input, and undersized-output cases.
+- [x] Add memory-budgeted chunk descriptors with contiguous compressed/decoded range validation and stored/zlib codec tags.
+- [x] Add loader dispatch for stored and zlib chunks, decoded LRU caching, and multi-chunk decoded-range scheduling.
+- [ ] Define and implement a serialized chunk-table package version; current ChunkTable is validated in-memory metadata only.
 - [ ] Add corrupted-input and memory-pressure coverage.
 - Note: IXRP is a research fixture format, not an adapter for actual game archives. The decode pipeline is codec-neutral; the RLE sequence in tests is only a self-authored fixture, not a production codec.
 
@@ -58,7 +61,9 @@
 - [x] Connect ChunkCache to shared budget accounting and eviction.
 - [x] Add bounded decompression workspace with reservations, fixed buffers and checks.
 - [x] Add backend-neutral GPU allocation budget contract.
-- [x] Connect PackageReader chunk reads to the fixed decompression workspace through a bounded decoder callback.\n- [x] Charge package index bytes plus a conservative HashMap-storage estimate to the shared MemoryBudget.\n- [ ] Integrate a concrete codec and stream chunks from PackageReader into workspace.
+- [x] Connect PackageReader chunk reads to the fixed decompression workspace through a bounded decoder callback.\n- [x] Charge package index bytes plus a conservative HashMap-storage estimate to the shared MemoryBudget.\n- [x] Integrate zlib and stored chunk decoding from PackageReader into fixed DecompressionWorkspace buffers.
+- [x] Cache decoded chunks through the shared LRU cache, with cache-pressure fallback.
+- [ ] Add further codecs only when required by a documented container specification.
 - [ ] Connect actual runtime and native Metal allocations to shared budget.
 - [ ] Add iOS memory-pressure callbacks and runtime telemetry.
 - [ ] Measure a device-specific ceiling and safety reserve on iPhone 12 mini (not yet measured).
