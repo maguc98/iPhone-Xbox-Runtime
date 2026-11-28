@@ -41,7 +41,7 @@ pub fn read_cached_range<R: Read + Seek>(
     }
 
     let bytes_read = reader.read_range(id, relative_offset, output)?;
-    let cache_inserted = cache.insert(id, relative_offset, output.to_vec());
+    let cache_inserted = cache.insert_copy(id, relative_offset, output);
     Ok(CachedRead {
         bytes_read,
         cache_hit: false,
