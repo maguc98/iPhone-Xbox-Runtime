@@ -25,6 +25,8 @@ pub enum CpuError {
     MissingReturn,
     InvalidBranchTarget { ip: u64, target: u64 },
     MemoryOutOfBounds { ip: u64, address: u64, size: usize },
+    DivideByZero { ip: u64 },
+    DivideOverflow { ip: u64 },
 }
 
 impl std::fmt::Display for CpuError {
@@ -42,6 +44,8 @@ impl std::fmt::Display for CpuError {
             Self::MemoryOutOfBounds { ip, address, size } => {
                 write!(f, "x86 memory access {address:#x}+{size} out of bounds at {ip:#x}")
             }
+            Self::DivideByZero { ip } => write!(f, "x86 division by zero at {ip:#x}"),
+            Self::DivideOverflow { ip } => write!(f, "x86 division quotient overflow at {ip:#x}"),
         }
     }
 }
@@ -280,6 +284,77 @@ fn sign_extend(value: u64, source_width: u8) -> u64 {
     let value = value & mask;
     let sign_bit = 1_u64 << (source_width - 1);
     if value & sign_bit != 0 { value | !mask } else { value }
+}
+
+fn division_register_pair(width: u8) -> Option<(Register, Register)> {
+    Some(match width {
+        8 => (Register::AL, Register::AH),
+        16 => (Register::AX, Register::DX),
+        32 => (Register::EAX, Register::EDX),
+        64 => (Register::RAX, Register::RDX),
+        _ => return None,
+    })
+}
+
+fn divide_gpr_pair(
+    state: &mut CpuState,
+    divisor: u64,
+    width: u8,
+    signed: bool,
+    ip: u64,
+) -> Result<(), CpuError> {
+    let mask = width_mask(width);
+    let divisor = divisor & mask;
+    if divisor == 0 {
+        return Err(CpuError::DivideByZero { ip });
+    }
+    let (low_register, high_register) =
+        division_register_pair(width).ok_or(CpuError::UnsupportedInstruction {
+            ip,
+            mnemonic: if signed { Mnemonic::Idiv } else { Mnemonic::Div },
+        })?;
+    let low = read_gpr_register(state, low_register)
+        .ok_or(CpuError::UnsupportedInstruction {
+            ip,
+            mnemonic: if signed { Mnemonic::Idiv } else { Mnemonic::Div },
+        })?;
+    let high = read_gpr_register(state, high_register)
+        .ok_or(CpuError::UnsupportedInstruction {
+            ip,
+            mnemonic: if signed { Mnemonic::Idiv } else { Mnemonic::Div },
+        })?;
+
+    let (quotient, remainder) = if signed {
+        let high_signed = sign_extend(high, width) as i64 as i128;
+        let dividend = high_signed * (1_i128 << width) + i128::from(low & mask);
+        let signed_divisor = sign_extend(divisor, width) as i64 as i128;
+        let quotient = dividend
+            .checked_div(signed_divisor)
+            .ok_or(CpuError::DivideOverflow { ip })?;
+        let remainder = dividend
+            .checked_rem(signed_divisor)
+            .ok_or(CpuError::DivideOverflow { ip })?;
+        let min = -(1_i128 << (width - 1));
+        let max = (1_i128 << (width - 1)) - 1;
+        if quotient < min || quotient > max {
+            return Err(CpuError::DivideOverflow { ip });
+        }
+        (quotient as u64 & mask, remainder as u64 & mask)
+    } else {
+        let dividend = (u128::from(high & mask) << width) | u128::from(low & mask);
+        let unsigned_divisor = u128::from(divisor);
+        let quotient = dividend / unsigned_divisor;
+        let remainder = dividend % unsigned_divisor;
+        if quotient > u128::from(mask) {
+            return Err(CpuError::DivideOverflow { ip });
+        }
+        (quotient as u64, remainder as u64)
+    };
+
+    write_gpr_register(state, low_register, quotient);
+    write_gpr_register(state, high_register, remainder);
+    // Arithmetic flags are undefined after DIV/IDIV and are left unchanged.
+    Ok(())
 }
 
 fn read_gpr_operand(
@@ -1063,6 +1138,16 @@ pub fn execute_x86_64(
                 if mnemonic != Mnemonic::Test {
                     write_gpr_register(&mut state, instruction.op0_register(), result);
                 }
+                state.rip = next_ip;
+            }
+            Mnemonic::Div | Mnemonic::Idiv
+                if matches!(instruction.op0_kind(), OpKind::Register | OpKind::Memory) =>
+            {
+                let (divisor, width) = read_gpr_source(&state, &instruction, 0, ip)?;
+                if !matches!(width, 8 | 16 | 32 | 64) {
+                    return Err(CpuError::UnsupportedInstruction { ip, mnemonic });
+                }
+                divide_gpr_pair(&mut state, divisor, width, mnemonic == Mnemonic::Idiv, ip)?;
                 state.rip = next_ip;
             }
             Mnemonic::Imul
