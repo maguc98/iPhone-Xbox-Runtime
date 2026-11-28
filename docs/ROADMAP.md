@@ -58,6 +58,7 @@
 - [x] Add a bounded zlib-wrapped DEFLATE codec using flate2's pure-Rust backend; validate invalid, truncated, trailing-input, and undersized-output cases.
 - [x] Add memory-budgeted chunk descriptors with contiguous compressed/decoded range validation and stored/zlib codec tags.
 - [x] Add loader dispatch for stored and zlib chunks, decoded LRU caching, and multi-chunk decoded-range scheduling.
+- [x] Let Runtime register memory-budgeted chunk tables and load arbitrary decoded ranges through its owned PackageReader, workspace, and LRU cache.
 - [ ] Define and implement a serialized chunk-table package version; current ChunkTable is validated in-memory metadata only.
 - [ ] Add corrupted-input and memory-pressure coverage.
 - Note: IXRP is a research fixture format, not an adapter for actual game archives. Zlib-wrapped DEFLATE and stored chunks are generic codecs, not GTA-specific archive codecs. ChunkTable is currently in-memory metadata; a serialized chunk-table package version remains open.
@@ -71,6 +72,7 @@
 - [x] Charge package index bytes plus a conservative HashMap-storage estimate to the shared MemoryBudget.
 - [x] Integrate zlib and stored chunk decoding from PackageReader into fixed DecompressionWorkspace buffers.
 - [x] Cache decoded chunks through the shared LRU cache, with cache-pressure fallback.
+- [x] Runtime creates per-load fixed workspaces from validated table maxima; workspace, table, package index, and cached payload reservations share one budget.
 - [ ] Add further codecs only when required by a documented container specification.
 - [ ] Connect actual runtime and native Metal allocations to shared budget.
 - [ ] Add iOS memory-pressure callbacks and runtime telemetry.
@@ -85,6 +87,7 @@
 - [x] Gate runtime start on graphics-ready notification from the platform bridge.
 - [x] Add invalid-config, illegal-transition, start-gate and shutdown-release tests.
 - [x] Connect file-backed PackageReader ownership to Runtime; package indexes share the runtime budget and are released on stop.
+- [x] Make Runtime own registered chunk tables and expose decoded-range reads; stop releases chunk tables, readers, and the LRU cache.
 - [ ] Connect the bootstrap coordinator to the Swift/iOS FFI entrypoint.
 - [x] Execute a bounded raw x86-64 validation program loaded from a Runtime-owned resource; interpreter guest memory is fallibly allocated and budget-reserved during execution.
 - [ ] Implement a persistent guest address space, decoded/chunked executable resource mapping, and Windows x64 ABI/process semantics.
