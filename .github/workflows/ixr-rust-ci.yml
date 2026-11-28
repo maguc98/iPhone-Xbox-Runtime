@@ -41,4 +41,4 @@ jobs:
         if: always()
         run: |
           echo "Host tests and iOS target compile checks are run on macOS."
-          echo "A successful cargo check is compile verification only, not an IPA or device test.
+          echo "A successful cargo check is compile verification only, not an IPA or device test."
