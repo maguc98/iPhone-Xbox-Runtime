@@ -136,11 +136,27 @@ impl<R: Read + Seek> PackageReader<R> {
         // retained HashMap are live. The per-entry allowance includes the
         // key/value pair plus bucket/control overhead; it is an accounting
         // estimate, not allocator telemetry.
-        let map_entry_estimate = std::mem::size_of::<(ResourceId, ResourceEntry)>()
-            .checked_add(16)
+        // HashMap uses spare buckets to preserve its load-factor invariant.
+        // Estimate the bucket table rather than multiplying by entry count,
+        // which underestimates small maps (their first allocation has a minimum
+        // bucket count). One control byte per bucket plus table metadata is
+        // included. This is a conservative accounting estimate, not telemetry.
+        let bucket_count = if count == 0 {
+            0
+        } else {
+            count
+                .checked_add(1)
+                .ok_or(StreamError::ArithmeticOverflow)?
+                .max(4)
+                .checked_next_power_of_two()
+                .ok_or(StreamError::ArithmeticOverflow)?
+        };
+        let bucket_bytes = std::mem::size_of::<(ResourceId, ResourceEntry)>()
+            .checked_add(1)
             .ok_or(StreamError::ArithmeticOverflow)?;
-        let map_estimate = count
-            .checked_mul(map_entry_estimate)
+        let map_estimate = bucket_count
+            .checked_mul(bucket_bytes)
+            .and_then(|bytes| bytes.checked_add(std::mem::size_of::<[usize; 2]>()))
             .ok_or(StreamError::ArithmeticOverflow)?;
         let reservation_bytes = index_bytes
             .checked_add(map_estimate)
