@@ -10,3 +10,4 @@ crate-type = ["staticlib", "rlib"]
 [dependencies]
 ixr-core = { path = "../ixr-core" }
 ixr-graphics = { path = "../ixr-graphics" }
+ixr-resource = { path = "../ixr-resource" }
