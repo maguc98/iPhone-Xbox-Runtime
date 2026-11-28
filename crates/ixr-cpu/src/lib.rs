@@ -4,7 +4,7 @@
 //! compatibility layer. It implements a small instruction subset entirely in
 //! safe Rust so guest semantics can be tested before selecting a larger engine.
 //!
-//! Implemented: partial-width GPR moves, arithmetic/ADC/SBB, logic, unary/shift operations, IMUL, DIV/IDIV, XCHG, immediate stores and stack pushes, bounded memory,
+//! Implemented: partial-width GPR moves, arithmetic/ADC/SBB, logic, unary/shift operations, IMUL, DIV/IDIV, CMOVcc/SETcc, XCHG, immediate stores and stack pushes, bounded memory,
 //! basic SSE2 XMM operations (MOVDQU/PXOR/PADDQ), NOP, branches, CALL/RET,
 //! PUSH/POP and LEAVE. Calls and stack operations use RSP in bounded guest
 //! memory. Full ISA coverage, AVX/AVX2, Windows ABI, exceptions, and generated
@@ -832,7 +832,8 @@ fn condition(state: &CpuState, mnemonic: Mnemonic) -> Option<bool> {
 /// - Bounded guest-memory GPR MOV from registers/immediates, arithmetic/logic/unary/shift/XCHG
 /// - MOVZX/MOVSX/MOVSXD, two/three-operand signed IMUL, bounded DIV/IDIV, partial-width LEA and immediate PUSH
 /// - SSE2 XMM MOVDQU, PXOR and PADDQ (128-bit values, unaligned MOVDQU)
-/// - NOP, direct JMP/Jcc, JRCXZ, LOOP/LOOPE/LOOPNE
+/// - CMOVcc (16/32/64-bit GPR destinations), SETcc (8-bit GPR/memory), NOP, JMP/Jcc,
+///   JRCXZ, LOOP/LOOPE/LOOPNE
 /// - CALL/RET, register PUSH/POP and LEAVE using the bounded guest stack
 ///
 /// Direct branches must remain inside code. Guest memory addresses are offsets
