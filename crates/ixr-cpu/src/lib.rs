@@ -1214,6 +1214,56 @@ pub fn execute_x86_64(
                 }
                 state.rip = next_ip;
             }
+            Mnemonic::Bswap if instruction.op0_kind() == OpKind::Register => {
+                let register = instruction.op0_register();
+                let Some(dst) = gpr_slice(register) else {
+                    return Err(CpuError::UnsupportedInstruction { ip, mnemonic });
+                };
+                if !matches!(dst.width, 32 | 64) {
+                    return Err(CpuError::UnsupportedInstruction { ip, mnemonic });
+                }
+                let value = read_gpr_register(&state, register)
+                    .ok_or(CpuError::UnsupportedInstruction { ip, mnemonic })?;
+                let result = if dst.width == 32 {
+                    u64::from((value as u32).swap_bytes())
+                } else {
+                    value.swap_bytes()
+                };
+                write_gpr_register(&mut state, register, result);
+                state.rip = next_ip;
+            }
+            Mnemonic::Bsf | Mnemonic::Bsr
+                if instruction.op0_kind() == OpKind::Register =>
+            {
+                let register = instruction.op0_register();
+                let Some(dst) = gpr_slice(register) else {
+                    return Err(CpuError::UnsupportedInstruction { ip, mnemonic });
+                };
+                if !matches!(dst.width, 16 | 32 | 64) {
+                    return Err(CpuError::UnsupportedInstruction { ip, mnemonic });
+                }
+                let (source, source_width) = read_gpr_source(&state, &instruction, 1, ip)?;
+                if source_width != dst.width {
+                    return Err(CpuError::UnsupportedInstruction { ip, mnemonic });
+                }
+                let source = source & width_mask(dst.width);
+                if source == 0 {
+                    state.zero = true;
+                    // The destination is undefined for a zero source; keep
+                    // it unchanged instead of inventing an index.
+                } else {
+                    let index = if mnemonic == Mnemonic::Bsf {
+                        source.trailing_zeros()
+                    } else {
+                        63 - source.leading_zeros()
+                    };
+                    write_gpr_register(&mut state, register, u64::from(index));
+                    state.zero = false;
+                }
+                // CF/PF/AF/SF/OF are undefined for BSF/BSR, so retain their
+                // tracked values in this deliberately bounded interpreter.
+                state.rip = next_ip;
+            }
             Mnemonic::Cmova
             | Mnemonic::Cmovae
             | Mnemonic::Cmovb
