@@ -9,7 +9,7 @@ struct ProbeView: View {
     @State private var report = "Runtime 尚未创建。"
     @State private var running = false
     @State private var runtimeStarted = false
-    @State private var runtimeHandle: UnsafeMutablePointer<IXRRuntimeHandle>?
+    @State private var runtimeHandle: OpaquePointer?
 
     var body: some View {
         VStack(spacing: 16) {
