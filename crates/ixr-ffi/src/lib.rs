@@ -207,7 +207,8 @@ mod tests {
 
     #[test]
     fn rpf9_header_ffi_reports_truncated_and_invalid_magic() {
-        let valid = [ixr_loader::rpf9::RPF9_MAGIC, [0u8; 60]].concat();
+        let mut valid = ixr_loader::rpf9::RPF9_MAGIC.to_vec();
+        valid.extend_from_slice(&[0u8; 60]);
         let mut raw = [0u8; 64];
         let mut message = [0_i8; 256];
         let truncated = ixr_rpf9_inspect_header(
