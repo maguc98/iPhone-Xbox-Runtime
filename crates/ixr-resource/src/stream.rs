@@ -61,6 +61,7 @@ fn io_error(error: io::Error) -> StreamError {
 ///
 /// The reader owns the underlying seekable source. The index is bounded to
 /// MAX_INDEX_BYTES; resource data is read only into the caller's output slice.
+#[derive(Debug)]
 pub struct PackageReader<R> {
     reader: R,
     entries: HashMap<ResourceId, ResourceEntry>,
@@ -254,6 +255,20 @@ mod tests {
         let index = HEADER_SIZE;
         bytes[index + 8..index + 16].copy_from_slice(&u64::MAX.to_le_bytes());
         assert_eq!(PackageReader::from_reader(Cursor::new(bytes)).unwrap_err(), StreamError::ArithmeticOverflow);
+    }
+
+    #[test]
+    fn rejects_an_index_above_the_memory_cap_before_allocating_it() {
+        let mut bytes = vec![0u8; HEADER_SIZE];
+        bytes[0..4].copy_from_slice(&PACKAGE_MAGIC);
+        bytes[4..6].copy_from_slice(&PACKAGE_VERSION.to_le_bytes());
+        let count = (MAX_INDEX_BYTES / INDEX_ENTRY_SIZE + 1) as u32;
+        bytes[8..12].copy_from_slice(&count.to_le_bytes());
+        bytes[12..16].copy_from_slice(&(HEADER_SIZE as u32).to_le_bytes());
+        assert!(matches!(
+            PackageReader::from_reader(Cursor::new(bytes)),
+            Err(StreamError::IndexTooLarge { .. })
+        ));
     }
 
     #[test]
