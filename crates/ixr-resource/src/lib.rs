@@ -66,7 +66,7 @@ pub struct ChunkCache {
     capacity_bytes: usize,
     used_bytes: usize,
     clock: u64,
-    entries: HashMap<(ResourceId, u64), CacheEntry>,
+    entries: HashMap<(u64, ResourceId, u64), CacheEntry>,
     budget: ixr_memory::MemoryBudget,
 }
 
@@ -109,11 +109,19 @@ impl ChunkCache {
         self.entries.len()
     }
 
+    /// Looks up a chunk in the default namespace (0).
     pub fn get(&mut self, id: ResourceId, offset: u64) -> Option<&[u8]> {
+        self.get_scoped(0, id, offset)
+    }
+
+    /// Looks up a chunk using a caller-supplied package/cache namespace.
+    /// Namespaces prevent different packages with the same resource ID and
+    /// offset from accidentally sharing decoded bytes.
+    pub fn get_scoped(&mut self, namespace: u64, id: ResourceId, offset: u64) -> Option<&[u8]> {
         self.clock = self.clock.wrapping_add(1);
         let now = self.clock;
         self.entries
-            .get_mut(&(id, offset))
+            .get_mut(&(namespace, id, offset))
             .map(|entry| {
                 entry.touched = now;
                 entry.bytes.as_slice()
@@ -126,6 +134,11 @@ impl ChunkCache {
     /// another subsystem owns the remaining budget and no local entry can be
     /// evicted, insertion fails without exceeding the shared limit.
     pub fn insert(&mut self, id: ResourceId, offset: u64, bytes: Vec<u8>) -> bool {
+        self.insert_scoped(0, id, offset, bytes)
+    }
+
+    /// Inserts a chunk in the supplied namespace while respecting local and shared budgets.
+    pub fn insert_scoped(&mut self, namespace: u64, id: ResourceId, offset: u64, bytes: Vec<u8>) -> bool {
         let new_size = bytes.len();
         if new_size > self.capacity_bytes {
             return false;
@@ -133,7 +146,7 @@ impl ChunkCache {
 
         self.clock = self.clock.wrapping_add(1);
         let now = self.clock;
-        let key = (id, offset);
+        let key = (namespace, id, offset);
 
         if let Some(mut existing) = self.entries.remove(&key) {
             let old_size = existing.bytes.len();
@@ -220,12 +233,17 @@ impl ChunkCache {
     /// cache accounting begins. A failed insertion may evict the prior entry
     /// with the same key, but never exceeds local or shared cache limits.
     pub fn insert_copy(&mut self, id: ResourceId, offset: u64, source: &[u8]) -> bool {
+        self.insert_copy_scoped(0, id, offset, source)
+    }
+
+    /// Inserts a copied chunk in a package/cache namespace, reserving budget before allocation.
+    pub fn insert_copy_scoped(&mut self, namespace: u64, id: ResourceId, offset: u64, source: &[u8]) -> bool {
         let size = source.len();
         if size > self.capacity_bytes {
             return false;
         }
 
-        let key = (id, offset);
+        let key = (namespace, id, offset);
         if let Some(old) = self.entries.remove(&key) {
             self.used_bytes = self.used_bytes.saturating_sub(old.bytes.len());
             drop(old);
@@ -354,6 +372,17 @@ mod tests {
         assert_eq!(cache.used_bytes(), 6);
         assert_eq!(budget.used_bytes(), 6);
         assert!(!cache.insert(ResourceId(4), 0, b"1234567".to_vec()));
+    }
+
+    #[test]
+    fn scoped_cache_entries_do_not_cross_contaminate_packages() {
+        let mut cache = ChunkCache::new(32);
+        assert!(cache.insert_copy_scoped(10, ResourceId(7), 0, b"package-A"));
+        assert!(cache.insert_copy_scoped(20, ResourceId(7), 0, b"package-B"));
+        assert_eq!(cache.get_scoped(10, ResourceId(7), 0), Some(&b"package-A"[..]));
+        assert_eq!(cache.get_scoped(20, ResourceId(7), 0), Some(&b"package-B"[..]));
+        assert_eq!(cache.get_scoped(30, ResourceId(7), 0), None);
+        assert_eq!(cache.entry_count(), 2);
     }
 
     #[test]
