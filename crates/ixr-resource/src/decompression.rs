@@ -126,6 +126,8 @@ impl DecompressionWorkspace {
             });
         };
 
+        // Clear prior output so a shorter decode cannot expose stale bytes.
+        self.output.fill(0);
         let written = decoder(input, &mut self.output).map_err(DecodeError::Codec)?;
         if written > self.output.len() {
             return Err(DecodeError::OutputTooLarge {
@@ -249,6 +251,62 @@ mod tests {
             let result = workspace.decode(0, |_, _| Err::<usize, _>("bad stream"));
             assert_eq!(result, Err(DecodeError::Codec("bad stream")));
             assert_eq!(budget.used_bytes(), 16);
+        }
+        assert_eq!(budget.used_bytes(), 0);
+    }
+
+    #[test]
+    fn package_stream_can_feed_a_budgeted_decode_workspace() {
+        use crate::stream::PackageReader;
+        use crate::{INDEX_ENTRY_SIZE, PACKAGE_MAGIC, PACKAGE_VERSION, ResourceId};
+        use std::io::Cursor;
+
+        // One self-authored IXRP entry containing a tiny run-length stream:
+        // three 'A' bytes followed by two 'B' bytes.
+        let payload = [3u8, b'A', 2, b'B'];
+        let index_offset = crate::HEADER_SIZE;
+        let payload_offset = index_offset + INDEX_ENTRY_SIZE;
+        let mut package = vec![0u8; payload_offset + payload.len()];
+        package[0..4].copy_from_slice(&PACKAGE_MAGIC);
+        package[4..6].copy_from_slice(&PACKAGE_VERSION.to_le_bytes());
+        package[8..12].copy_from_slice(&1u32.to_le_bytes());
+        package[12..16].copy_from_slice(&(index_offset as u32).to_le_bytes());
+        package[index_offset..index_offset + 8].copy_from_slice(&91u64.to_le_bytes());
+        package[index_offset + 8..index_offset + 16]
+            .copy_from_slice(&(payload_offset as u64).to_le_bytes());
+        package[index_offset + 16..index_offset + 24]
+            .copy_from_slice(&(payload.len() as u64).to_le_bytes());
+        package[payload_offset..].copy_from_slice(&payload);
+
+        let mut reader = PackageReader::from_reader(Cursor::new(package)).unwrap();
+        let budget = MemoryBudget::new(32);
+        {
+            let mut workspace = DecompressionWorkspace::try_new(&budget, 4, 8).unwrap();
+            let input_len = reader
+                .read_range(ResourceId(91), 0, workspace.input_buffer_mut())
+                .unwrap();
+
+            let output = workspace
+                .decode(input_len, |input, output| {
+                    if !input.len().is_multiple_of(2) {
+                        return Err("invalid RLE pair count");
+                    }
+                    let mut written = 0;
+                    for pair in input.chunks_exact(2) {
+                        for _ in 0..pair[0] {
+                            let Some(slot) = output.get_mut(written) else {
+                                return Err("decoded output exceeds supplied capacity");
+                            };
+                            *slot = pair[1];
+                            written += 1;
+                        }
+                    }
+                    Ok(written)
+                })
+                .unwrap();
+
+            assert_eq!(output, b"AAABB");
+            assert_eq!(budget.used_bytes(), 12);
         }
         assert_eq!(budget.used_bytes(), 0);
     }
