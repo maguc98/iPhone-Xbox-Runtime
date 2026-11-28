@@ -1,8 +1,9 @@
 //! Defensive parser for AMD64 PE32+ images.
 //!
-//! Parsing is read-only: it validates offsets and section ranges without
-//! allocating guest memory, applying relocations, resolving imports, or
-//! executing image code. Mapping is intentionally a separate later stage.
+//! Parsing validates offsets and section ranges without allocating guest
+//! memory, applying relocations, resolving imports, or executing image code.
+//! Mapping is explicit and separate: callers must invoke `map_into` only after
+//! validation and after allocating a bounded guest memory region.
 
 use ixr_memory::{GuestMemory, GuestMemoryError};
 
@@ -466,7 +467,8 @@ mod tests {
 
     #[test]
     fn parses_valid_amd64_pe32_plus_and_section_table() {
-        let image = parse_pe32_plus(&valid_fixture()).unwrap();
+        let file = valid_fixture();
+        let image = parse_pe32_plus(&file).unwrap();
         assert_eq!(image.machine, IMAGE_FILE_MACHINE_AMD64);
         assert_eq!(image.entry_point_rva, 0x1000);
         assert_eq!(image.image_base, 0x1_4000_0000);
