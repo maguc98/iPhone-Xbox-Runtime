@@ -1,0 +1,265 @@
+//! File-backed, bounded access to an IXRP v1 package.
+//!
+//! Unlike ResourceIndex::parse, this reader does not require the package
+//! payload to be resident in memory. It reads the small index once, then
+//! seeks to caller-requested ranges and fills caller-owned buffers.
+
+use std::collections::HashMap;
+use std::fs::File;
+use std::io::{self, Read, Seek, SeekFrom};
+use std::path::Path;
+
+use super::{HEADER_SIZE, INDEX_ENTRY_SIZE, PACKAGE_MAGIC, PACKAGE_VERSION, ResourceEntry, ResourceId};
+
+/// Maximum index allocation accepted by this first streaming implementation.
+pub const MAX_INDEX_BYTES: usize = 16 * 1024 * 1024;
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum StreamError {
+    Io(io::ErrorKind),
+    InvalidHeader,
+    UnsupportedVersion(u16),
+    IndexOutOfBounds,
+    IndexTooLarge { bytes: usize, maximum: usize },
+    ArithmeticOverflow,
+    PayloadOutOfBounds(ResourceId),
+    PayloadOverlapsIndex(ResourceId),
+    DuplicateId(ResourceId),
+    ResourceNotFound(ResourceId),
+    RangeOutOfBounds,
+}
+
+impl std::fmt::Display for StreamError {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        match self {
+            Self::Io(kind) => write!(f, "package I/O failed: {kind:?}"),
+            Self::InvalidHeader => f.write_str("invalid IXRP header"),
+            Self::UnsupportedVersion(version) => write!(f, "unsupported IXRP version {version}"),
+            Self::IndexOutOfBounds => f.write_str("IXRP index is outside the package"),
+            Self::IndexTooLarge { bytes, maximum } => {
+                write!(f, "IXRP index is {bytes} bytes; maximum is {maximum}")
+            }
+            Self::ArithmeticOverflow => f.write_str("IXRP offset arithmetic overflow"),
+            Self::PayloadOutOfBounds(id) => write!(f, "resource {} is outside the package", id.0),
+            Self::PayloadOverlapsIndex(id) => {
+                write!(f, "resource {} overlaps the IXRP index", id.0)
+            }
+            Self::DuplicateId(id) => write!(f, "duplicate IXRP resource id {}", id.0),
+            Self::ResourceNotFound(id) => write!(f, "IXRP resource {} was not found", id.0),
+            Self::RangeOutOfBounds => f.write_str("requested range is outside the resource"),
+        }
+    }
+}
+
+impl std::error::Error for StreamError {}
+
+fn io_error(error: io::Error) -> StreamError {
+    StreamError::Io(error.kind())
+}
+
+/// Reads an IXRP package without loading its payload into memory.
+///
+/// The reader owns the underlying seekable source. The index is bounded to
+/// MAX_INDEX_BYTES; resource data is read only into the caller's output slice.
+pub struct PackageReader<R> {
+    reader: R,
+    entries: HashMap<ResourceId, ResourceEntry>,
+    file_len: u64,
+}
+
+impl<R: Read + Seek> PackageReader<R> {
+    pub fn from_reader(mut reader: R) -> Result<Self, StreamError> {
+        let file_len = reader.seek(SeekFrom::End(0)).map_err(io_error)?;
+        if file_len < HEADER_SIZE as u64 {
+            return Err(StreamError::InvalidHeader);
+        }
+
+        reader.seek(SeekFrom::Start(0)).map_err(io_error)?;
+        let mut header = [0u8; HEADER_SIZE];
+        reader.read_exact(&mut header).map_err(io_error)?;
+        if header[0..4] != PACKAGE_MAGIC {
+            return Err(StreamError::InvalidHeader);
+        }
+
+        let version = u16::from_le_bytes([header[4], header[5]]);
+        if version != PACKAGE_VERSION {
+            return Err(StreamError::UnsupportedVersion(version));
+        }
+
+        let count = u32::from_le_bytes(header[8..12].try_into().map_err(|_| StreamError::InvalidHeader)?) as usize;
+        let index_offset = u32::from_le_bytes(header[12..16].try_into().map_err(|_| StreamError::InvalidHeader)?) as u64;
+        let index_bytes = count.checked_mul(INDEX_ENTRY_SIZE).ok_or(StreamError::ArithmeticOverflow)?;
+        if index_bytes > MAX_INDEX_BYTES {
+            return Err(StreamError::IndexTooLarge { bytes: index_bytes, maximum: MAX_INDEX_BYTES });
+        }
+
+        let index_end = index_offset
+            .checked_add(index_bytes as u64)
+            .ok_or(StreamError::ArithmeticOverflow)?;
+        if index_offset < HEADER_SIZE as u64 || index_end > file_len {
+            return Err(StreamError::IndexOutOfBounds);
+        }
+
+        let mut raw_index = vec![0u8; index_bytes];
+        reader.seek(SeekFrom::Start(index_offset)).map_err(io_error)?;
+        reader.read_exact(&mut raw_index).map_err(io_error)?;
+
+        let mut entries = HashMap::with_capacity(count);
+        for raw in raw_index.chunks_exact(INDEX_ENTRY_SIZE) {
+            let id = ResourceId(u64::from_le_bytes(raw[0..8].try_into().map_err(|_| StreamError::InvalidHeader)?));
+            let offset = u64::from_le_bytes(raw[8..16].try_into().map_err(|_| StreamError::InvalidHeader)?);
+            let size = u64::from_le_bytes(raw[16..24].try_into().map_err(|_| StreamError::InvalidHeader)?);
+            let end = offset.checked_add(size).ok_or(StreamError::ArithmeticOverflow)?;
+
+            if offset < HEADER_SIZE as u64 || end > file_len {
+                return Err(StreamError::PayloadOutOfBounds(id));
+            }
+            if size != 0 && offset < index_end && index_offset < end {
+                return Err(StreamError::PayloadOverlapsIndex(id));
+            }
+            if entries.insert(id, ResourceEntry { id, offset, size }).is_some() {
+                return Err(StreamError::DuplicateId(id));
+            }
+        }
+
+        Ok(Self { reader, entries, file_len })
+    }
+
+    pub fn file_len(&self) -> u64 {
+        self.file_len
+    }
+
+    pub fn resource_count(&self) -> usize {
+        self.entries.len()
+    }
+
+    pub fn entry(&self, id: ResourceId) -> Result<ResourceEntry, StreamError> {
+        self.entries.get(&id).copied().ok_or(StreamError::ResourceNotFound(id))
+    }
+
+    /// Reads exactly output.len() bytes from a resource-relative range.
+    ///
+    /// The caller controls peak payload memory by choosing the output slice
+    /// size. An empty slice is a valid zero-byte read at any in-range offset.
+    pub fn read_range(
+        &mut self,
+        id: ResourceId,
+        relative_offset: u64,
+        output: &mut [u8],
+    ) -> Result<usize, StreamError> {
+        let entry = self.entry(id)?;
+        let relative_end = relative_offset
+            .checked_add(output.len() as u64)
+            .ok_or(StreamError::ArithmeticOverflow)?;
+        if relative_end > entry.size {
+            return Err(StreamError::RangeOutOfBounds);
+        }
+
+        let absolute_start = entry.offset
+            .checked_add(relative_offset)
+            .ok_or(StreamError::ArithmeticOverflow)?;
+        let absolute_end = absolute_start
+            .checked_add(output.len() as u64)
+            .ok_or(StreamError::ArithmeticOverflow)?;
+        if absolute_end > self.file_len {
+            return Err(StreamError::PayloadOutOfBounds(id));
+        }
+
+        self.reader.seek(SeekFrom::Start(absolute_start)).map_err(io_error)?;
+        self.reader.read_exact(output).map_err(io_error)?;
+        Ok(output.len())
+    }
+}
+
+impl PackageReader<File> {
+    /// Opens a package file. Only its bounded index is allocated at open time.
+    pub fn open(path: impl AsRef<Path>) -> Result<Self, StreamError> {
+        let file = File::open(path).map_err(io_error)?;
+        Self::from_reader(file)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::io::Cursor;
+
+    fn package(resources: &[(u64, &[u8])]) -> Vec<u8> {
+        let index_offset = HEADER_SIZE;
+        let payload_offset = index_offset + resources.len() * INDEX_ENTRY_SIZE;
+        let payload_len: usize = resources.iter().map(|(_, bytes)| bytes.len()).sum();
+        let mut out = vec![0u8; payload_offset + payload_len];
+        out[0..4].copy_from_slice(&PACKAGE_MAGIC);
+        out[4..6].copy_from_slice(&PACKAGE_VERSION.to_le_bytes());
+        out[8..12].copy_from_slice(&(resources.len() as u32).to_le_bytes());
+        out[12..16].copy_from_slice(&(index_offset as u32).to_le_bytes());
+
+        let mut payload_at = payload_offset;
+        for (index, (id, bytes)) in resources.iter().enumerate() {
+            let at = index_offset + index * INDEX_ENTRY_SIZE;
+            out[at..at + 8].copy_from_slice(&id.to_le_bytes());
+            out[at + 8..at + 16].copy_from_slice(&(payload_at as u64).to_le_bytes());
+            out[at + 16..at + 24].copy_from_slice(&(bytes.len() as u64).to_le_bytes());
+            out[payload_at..payload_at + bytes.len()].copy_from_slice(bytes);
+            payload_at += bytes.len();
+        }
+        out
+    }
+
+    #[test]
+    fn reads_small_ranges_without_a_whole_resource_buffer() {
+        let bytes = package(&[(7, b"abcdefgh")]);
+        let mut reader = PackageReader::from_reader(Cursor::new(bytes)).unwrap();
+        let mut output = [0u8; 3];
+        assert_eq!(reader.read_range(ResourceId(7), 2, &mut output).unwrap(), 3);
+        assert_eq!(&output, b"cde");
+        assert_eq!(reader.resource_count(), 1);
+    }
+
+    #[test]
+    fn rejects_ranges_outside_the_resource() {
+        let bytes = package(&[(7, b"abcdefgh")]);
+        let mut reader = PackageReader::from_reader(Cursor::new(bytes)).unwrap();
+        let mut output = [0u8; 2];
+        assert_eq!(reader.read_range(ResourceId(7), 7, &mut output), Err(StreamError::RangeOutOfBounds));
+    }
+
+    #[test]
+    fn rejects_duplicate_resource_ids() {
+        let bytes = package(&[(7, b"a"), (7, b"b")]);
+        assert_eq!(PackageReader::from_reader(Cursor::new(bytes)).unwrap_err(), StreamError::DuplicateId(ResourceId(7)));
+    }
+
+    #[test]
+    fn rejects_payload_that_overlaps_the_index() {
+        let mut bytes = package(&[(7, b"abc")]);
+        let index = HEADER_SIZE;
+        bytes[index + 8..index + 16].copy_from_slice(&(HEADER_SIZE as u64).to_le_bytes());
+        assert_eq!(PackageReader::from_reader(Cursor::new(bytes)).unwrap_err(), StreamError::PayloadOverlapsIndex(ResourceId(7)));
+    }
+
+    #[test]
+    fn rejects_truncated_index() {
+        let mut bytes = vec![0u8; HEADER_SIZE];
+        bytes[0..4].copy_from_slice(&PACKAGE_MAGIC);
+        bytes[4..6].copy_from_slice(&PACKAGE_VERSION.to_le_bytes());
+        bytes[8..12].copy_from_slice(&1u32.to_le_bytes());
+        bytes[12..16].copy_from_slice(&(HEADER_SIZE as u32).to_le_bytes());
+        assert_eq!(PackageReader::from_reader(Cursor::new(bytes)).unwrap_err(), StreamError::IndexOutOfBounds);
+    }
+
+    #[test]
+    fn rejects_payload_outside_the_file() {
+        let mut bytes = package(&[(7, b"a")]);
+        let index = HEADER_SIZE;
+        bytes[index + 8..index + 16].copy_from_slice(&u64::MAX.to_le_bytes());
+        assert_eq!(PackageReader::from_reader(Cursor::new(bytes)).unwrap_err(), StreamError::ArithmeticOverflow);
+    }
+
+    #[test]
+    fn rejects_unknown_resource() {
+        let bytes = package(&[(7, b"a")]);
+        let reader = PackageReader::from_reader(Cursor::new(bytes)).unwrap();
+        assert_eq!(reader.entry(ResourceId(8)), Err(StreamError::ResourceNotFound(ResourceId(8))));
+    }
+}
