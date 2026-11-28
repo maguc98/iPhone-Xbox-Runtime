@@ -150,7 +150,7 @@ struct ProbeView: View {
                 if status == 0 {
                     gpuResourcesAllocated = allocate
                 }
-                report = "GPU resource status: \\(status)\\n\\(text)"
+                report = "GPU resource status: \(status)\n\(text)"
                 running = false
             }
         }
