@@ -50,11 +50,12 @@ The first pass distinguishes an instruction decoder from a complete runtime. Non
 
 ### IXR CPU proof added
 
-- Added `crates/ixr-cpu` using `iced-x86 1.22.0` with only the `std` and `decoder` features. The iced-x86 source manifest declares MIT.
-- Expanded the interpreter to 64-bit GPR MOV/ADD/SUB/CMP, arithmetic flags, NOP, direct JMP/Jcc, direct CALL/RET and 64-bit MOV loads/stores through base/index/displacement addressing.
-- Added a bounded 64 KiB guest byte array; guest memory accesses validate the entire range before reading or writing. No guest address is treated as a host pointer.
-- Tests cover register arithmetic, negative immediates, SUB, zero-flag branches, unsigned carry branches, signed overflow branches, virtual call/return, base+displacement and scaled-index memory round-trips, out-of-bounds guest memory, unsupported instructions, step limit and invalid branch target.
-- The final code commit (`2e92379ad593d580b08823c704ecb31015b9250e`) passed GitHub Actions run [46130308503](https://github.com/maguc98/iPhone-Xbox-Runtime/actions/runs/46130308503): all 14 host unit tests, iOS ARM64 compile, and iOS Simulator compile succeeded. This remains a tiny interpreter validation slice: it does not emit ARM64 code, implement a full guest address space, SSE/AVX, Windows ABI, exceptions, TLS, or game compatibility. This is not a device execution test.
+- Added `crates/ixr-cpu` using `iced-x86 1.22.0` (MIT). It enables `std`, `decoder`, and `instr_info`; the last feature exposes the instruction memory-size metadata used to validate 128-bit SIMD memory operands.
+- The interpreter currently handles a deliberately limited set: 64-bit GPR MOV/ADD/SUB/CMP/AND/OR/XOR/TEST; CF/ZF/SF/OF/PF updates and corresponding integer branches; LEA; base/index/scale/displacement memory addressing; NOP; JMP/Jcc/JRCXZ/LOOP/LOOPE/LOOPNE; CALL/RET; register PUSH/POP; and LEAVE.
+- Added bounded SSE2 coverage: 16 XMM registers, 128-bit MOVDQU register/memory transfers (including unaligned guest addresses), PXOR, and PADDQ (two independent wrapping 64-bit lanes). This is **not AVX or AVX2 support**.
+- Added a bounded 64 KiB guest byte array. All scalar and 128-bit guest memory accesses validate their entire range before reading or writing. No guest address is treated as a host pointer. RSP-backed CALL/RET/PUSH/POP/LEAVE all use the same bounded guest memory.
+- CI uses self-authored instruction byte fixtures. The tests cover register arithmetic, flags and conditional branches, loops, stack frames, unaligned SIMD memory transfers, PXOR memory source, PADDQ lane arithmetic, out-of-bounds scalar memory, unsupported instructions, step limits and invalid branch targets.
+- The final CPU/SSE2 validation commit (`841327c2b899c3cf1f8826548d6db9b27552c145`) passed GitHub Actions run [46131184999](https://github.com/maguc98/iPhone-Xbox-Runtime/actions/runs/46131184999): 26 CPU unit tests passed, and both iOS ARM64 and iOS Simulator compile checks passed. This is still only a small interpreter validation slice. It does not emit ARM64 code, implement a complete guest address space, support AVX/AVX2, x87, all x86-64 instructions, Windows ABI, exceptions, TLS, or game compatibility. It is not a device execution test.
 
 ## iOS-specific blockers
 
@@ -85,7 +86,9 @@ Do not port the upstream repository wholesale, and do not let the custom `IXRP` 
 - [x] Add a portable x86-64 instruction decoder and bounded arithmetic interpreter probe.
 - [x] Extend the interpreter with GPR arithmetic, CF/ZF/SF/OF flags, conditional control flow, RSP-backed CALL/RET and PUSH/POP, and bounded 64-bit guest memory (run 46130423470 passed host tests and both iOS compile targets).
 - [x] Test scaled-index addressing, signed/unsigned branch conditions and stack register preservation using self-authored byte fixtures.
-- [ ] Continue expanding only with isolated, self-authored instruction fixtures; SIMD and broader memory semantics remain unsupported.
+- [x] Add a first SSE2 subset (XMM MOVDQU/PXOR/PADDQ) and validate aligned/unaligned guest-memory paths (26 CPU tests and both iOS compile targets passed in run 46131184999).
+- [ ] Expand the tested ISA carefully: 32-bit and partial-width GPR semantics, additional integer instructions, stack-frame edge cases and wider SIMD coverage.
+- [ ] Determine whether a full x86-64 ISA/ABI execution engine can meet iOS security and A14 performance constraints.
 - [ ] Decide whether a larger interpreter/translator can cover the required x86-64 ISA, including SSE/AVX2, flags, memory and control flow.
 - [ ] Determine whether generated ARM64 code can be executed under the intended iOS signing path, without bypassing platform security.
 - [ ] Measure instruction coverage, correctness, execution overhead, memory use and thermal behavior on an actual A14 device.
