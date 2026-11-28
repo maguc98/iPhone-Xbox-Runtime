@@ -992,7 +992,7 @@ mod tests {
 
         file[0x2c0..0x2c0 + 13].copy_from_slice(b"KERNEL32.dll\0");
         put_u16(&mut file, 0x300, 0x42);
-        file[0x302..0x307].copy_from_slice(b"Sleep\0");
+        file[0x302..0x308].copy_from_slice(b"Sleep\0");
         file
     }
 
