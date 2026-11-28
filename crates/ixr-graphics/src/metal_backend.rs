@@ -393,21 +393,29 @@ impl MetalTexture {
     ///
     /// Any GPU work that writes this texture must have completed before calling
     /// this method. The triangle readback helper waits for its command buffer.
-    pub fn read_bgra8_pixels(&self) -> Result<Vec<u8>, BackendError> {
+    /// Reads BGRA8 pixels into caller-owned storage without an implicit Vec allocation.
+    pub fn read_bgra8_pixels_into(&self, pixels: &mut [u8]) -> Result<(), BackendError> {
         let (width, bytes_per_row, byte_count) = self.bgra8_layout()?;
-        let mut pixels = vec![0u8; byte_count];
-        let region = metal::MTLRegion::new_2d(
-            0,
-            0,
-            width as u64,
-            self.descriptor.height as u64,
-        );
-        self.texture.get_bytes(
-            pixels.as_mut_ptr() as *mut _,
-            bytes_per_row as u64,
-            region,
-            0,
-        );
+        if pixels.len() != byte_count {
+            return Err(BackendError::new(format!(
+                "BGRA8 readback expected {byte_count} bytes, received {}",
+                pixels.len()
+            )));
+        }
+        let region = metal::MTLRegion::new_2d(0, 0, width as u64, self.descriptor.height as u64);
+        self.texture.get_bytes(pixels.as_mut_ptr() as *mut _, bytes_per_row as u64, region, 0);
+        Ok(())
+    }
+
+    /// Convenience wrapper; budget-sensitive callers should use read_bgra8_pixels_into.
+    pub fn read_bgra8_pixels(&self) -> Result<Vec<u8>, BackendError> {
+        let (_, _, byte_count) = self.bgra8_layout()?;
+        let mut pixels = Vec::new();
+        pixels.try_reserve_exact(byte_count).map_err(|_| {
+            BackendError::new(format!("could not allocate {byte_count} bytes for BGRA8 readback"))
+        })?;
+        pixels.resize(byte_count, 0);
+        self.read_bgra8_pixels_into(&mut pixels)?;
         Ok(pixels)
     }
 }
