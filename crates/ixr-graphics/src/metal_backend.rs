@@ -50,7 +50,7 @@ impl std::fmt::Debug for MetalBuffer {
 
 impl MetalBuffer {
     pub fn length(&self) -> usize {
-        self.buffer.length()
+        usize::try_from(self.buffer.length()).unwrap_or(usize::MAX)
     }
 
     pub fn usage(&self) -> BufferUsage {
