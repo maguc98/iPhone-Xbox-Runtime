@@ -533,7 +533,7 @@ mod tests {
 
     #[test]
     fn indexed_guest_memory_addressing_uses_scale_and_displacement() {
-        // Address = RBX + RCX*2 + 8 = 0x101E.
+        // Address = RBX + RCX*2 + 8 = 0x100E.
         let code = [
             0x48, 0xBB, 0x00, 0x10, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00,
             0x48, 0xB9, 0x03, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00,
@@ -545,7 +545,7 @@ mod tests {
         let result = execute_x86_64(&code, CpuState::new(), 20).unwrap();
         assert_eq!(result.rax(), 42);
         assert_eq!(
-            u64::from_le_bytes(result.memory()[0x101E..0x1026].try_into().unwrap()),
+            u64::from_le_bytes(result.memory()[0x100E..0x1016].try_into().unwrap()),
             42
         );
     }
