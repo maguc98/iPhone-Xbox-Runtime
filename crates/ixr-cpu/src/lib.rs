@@ -5,7 +5,7 @@
 //! safe Rust so guest semantics can be tested before selecting a larger engine.
 //!
 //! Implemented: partial-width GPR moves, arithmetic/ADC/SBB, logic, unary/shift operations, MUL/IMUL, DIV/IDIV, CMPXCHG, CMOVcc/SETcc, XCHG/XADD, immediate and memory stack operations, bounded memory,
-//! SSE2 XMM operations (MOVDQU/PXOR/PAND/PANDN/POR/PADD/PSUB/PCMPEQ/PMOVMSKB/PUNPCK/PSHUFD/PSLL/PSRL/PSRA), NOP, branches, CALL/RET,
+//! SSE2 XMM operations (MOVDQA/MOVDQU/PXOR/PAND/PANDN/POR/PADD/PSUB/PCMPEQ/PMOVMSKB/PUNPCK/PSHUFD/PSLL/PSRL/PSRA), NOP, branches, CALL/RET,
 //! PUSH/POP and LEAVE. Calls and stack operations use RSP in bounded guest
 //! memory. Full ISA coverage, AVX/AVX2, Windows ABI, exceptions, and generated
 //! ARM64 code are not implemented.
@@ -858,7 +858,7 @@ fn condition(state: &CpuState, mnemonic: Mnemonic) -> Option<bool> {
 /// - 8/16/32/64-bit GPR MOV/ADD/ADC/SUB/SBB/CMP/AND/OR/XOR/TEST/INC/DEC/NEG/NOT/SHL/SHR/SAR/XCHG/XADD/CMPXCHG/BSWAP/BSF/BSR
 /// - Bounded guest-memory GPR MOV from registers/immediates, arithmetic/logic/unary/shift/XCHG
 /// - MOVZX/MOVSX/MOVSXD, one/two/three-operand MUL/IMUL, bounded DIV/IDIV, partial-width LEA and immediate PUSH
-/// - SSE2 XMM MOVDQU, packed logic/arithmetic/compare, PMOVMSKB, PUNPCKL/H, PSHUFD and packed/byte shifts
+/// - SSE2 XMM MOVDQA (16-byte aligned) / MOVDQU (unaligned), packed logic/arithmetic/compare, PMOVMSKB, PUNPCKL/H, PSHUFD and packed/byte shifts
 /// - CMOVcc (16/32/64-bit GPR destinations), SETcc (8-bit GPR/memory), NOP, JMP/Jcc,
 ///   JRCXZ, LOOP/LOOPE/LOOPNE
 /// - CALL/RET, register/immediate/memory PUSH and register/memory POP, LEAVE using the bounded guest stack
