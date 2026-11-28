@@ -47,9 +47,14 @@
 - [x] Build bounded resource index parser.
 - [x] Implement caller-buffer range reads.
 - [x] Add basic LRU chunk cache.
-- [x] Add bounded file-backed IXRP streaming via Read + Seek; payload reads are caller-buffer bounded and metadata index capped at 16 MiB.\n- [x] Integrate streaming range reads with LRU cache through the loader crate, with cache-hit reporting and cache-pressure fallback.\n- [x] Add budget-first cache copy insertion so streaming cache copies reserve shared memory before allocation.\n- [x] Add bounded stream-to-decode helper using fixed workspace buffers and caller-supplied decoder callback.\n- [x] Reserve package-index memory against shared MemoryBudget before index allocations, and release it with reader lifetime.
+- [x] Add bounded file-backed IXRP streaming via Read + Seek; payload reads are caller-buffer bounded and metadata index capped at 16 MiB.
+- [x] Integrate streaming range reads with LRU cache through the loader crate, with cache-hit reporting and cache-pressure fallback.
+- [x] Add budget-first cache copy insertion so streaming cache copies reserve shared memory before allocation.
+- [x] Add bounded stream-to-decode helper using fixed workspace buffers and caller-supplied decoder callback.
+- [x] Reserve package-index memory against shared MemoryBudget before index allocations, and release it with reader lifetime.
 - [ ] Validate upstream format semantics against public specifications and synthetic fixtures.
-- [x] Add a codec-neutral bounded stream-to-decode API that reads one chunk into a budgeted workspace and invokes a caller-supplied decoder.\n- [x] Add a bounded zlib-wrapped DEFLATE codec using flate2's pure-Rust backend; validate invalid, truncated, trailing-input, and undersized-output cases.
+- [x] Add a codec-neutral bounded stream-to-decode API that reads one chunk into a budgeted workspace and invokes a caller-supplied decoder.
+- [x] Add a bounded zlib-wrapped DEFLATE codec using flate2's pure-Rust backend; validate invalid, truncated, trailing-input, and undersized-output cases.
 - [x] Add memory-budgeted chunk descriptors with contiguous compressed/decoded range validation and stored/zlib codec tags.
 - [x] Add loader dispatch for stored and zlib chunks, decoded LRU caching, and multi-chunk decoded-range scheduling.
 - [ ] Define and implement a serialized chunk-table package version; current ChunkTable is validated in-memory metadata only.
@@ -61,7 +66,9 @@
 - [x] Connect ChunkCache to shared budget accounting and eviction.
 - [x] Add bounded decompression workspace with reservations, fixed buffers and checks.
 - [x] Add backend-neutral GPU allocation budget contract.
-- [x] Connect PackageReader chunk reads to the fixed decompression workspace through a bounded decoder callback.\n- [x] Charge package index bytes plus a conservative HashMap-storage estimate to the shared MemoryBudget.\n- [x] Integrate zlib and stored chunk decoding from PackageReader into fixed DecompressionWorkspace buffers.
+- [x] Connect PackageReader chunk reads to the fixed decompression workspace through a bounded decoder callback.
+- [x] Charge package index bytes plus a conservative HashMap-storage estimate to the shared MemoryBudget.
+- [x] Integrate zlib and stored chunk decoding from PackageReader into fixed DecompressionWorkspace buffers.
 - [x] Cache decoded chunks through the shared LRU cache, with cache-pressure fallback.
 - [ ] Add further codecs only when required by a documented container specification.
 - [ ] Connect actual runtime and native Metal allocations to shared budget.
@@ -75,7 +82,8 @@
 - [x] Add subsystem readiness flags for memory, resource, CPU and graphics.
 - [x] Gate runtime start on graphics-ready notification from the platform bridge.
 - [x] Add invalid-config, illegal-transition, start-gate and shutdown-release tests.
-- [x] Connect file-backed PackageReader ownership to Runtime; package indexes share the runtime budget and are released on stop.\n- [ ] Connect the bootstrap coordinator to the Swift/iOS FFI entrypoint.
+- [x] Connect file-backed PackageReader ownership to Runtime; package indexes share the runtime budget and are released on stop.
+- [ ] Connect the bootstrap coordinator to the Swift/iOS FFI entrypoint.
 - [ ] Implement real CPU execution and guest-memory ownership inside Runtime.
 - [ ] Attach the actual Metal backend lifetime to Runtime and shared GPU budget.
 - [ ] Add recoverable initialization errors, structured logs and diagnostics.
