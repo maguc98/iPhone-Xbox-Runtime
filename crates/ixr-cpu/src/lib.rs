@@ -4,14 +4,17 @@
 //! compatibility layer. It implements a small instruction subset entirely in
 //! safe Rust so guest semantics can be tested before selecting a larger engine.
 //!
-//! Implemented: 64-bit GPR MOV, ADD, SUB, CMP, NOP, direct JMP/Jcc, direct
-//! CALL and RET. CALL/RET use a virtual return-address stack. There is no
-//! guest address space, general memory operands, SIMD, Windows ABI, exception
-//! support, or generated ARM64 code yet.
+//! Implemented: 64-bit GPR MOV/ADD/SUB/CMP, 64-bit memory MOV, NOP, direct
+//! JMP/Jcc, direct CALL and RET. The virtual memory is a bounded byte vector;
+//! CALL/RET use a virtual return-address stack. SIMD, full ISA coverage,
+//! Windows ABI, exceptions, and generated ARM64 code are not implemented.
 
 #![forbid(unsafe_code)]
 
 use iced_x86::{Decoder, DecoderOptions, Mnemonic, OpKind, Register};
+
+const GPR_COUNT: usize = 16;
+pub const DEFAULT_MEMORY_SIZE: usize = 64 * 1024;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum CpuError {
@@ -20,6 +23,7 @@ pub enum CpuError {
     StepLimit,
     MissingReturn,
     InvalidBranchTarget { ip: u64, target: u64 },
+    MemoryOutOfBounds { ip: u64, address: u64, size: usize },
 }
 
 impl std::fmt::Display for CpuError {
@@ -34,15 +38,16 @@ impl std::fmt::Display for CpuError {
             Self::InvalidBranchTarget { ip, target } => {
                 write!(f, "invalid x86 branch target {target:#x} from {ip:#x}")
             }
+            Self::MemoryOutOfBounds { ip, address, size } => {
+                write!(f, "x86 memory access {address:#x}+{size} out of bounds at {ip:#x}")
+            }
         }
     }
 }
 
 impl std::error::Error for CpuError {}
 
-const GPR_COUNT: usize = 16;
-
-#[derive(Debug, Clone, PartialEq, Eq, Default)]
+#[derive(Debug, Clone, PartialEq, Eq)]
 pub struct CpuState {
     gpr: [u64; GPR_COUNT],
     rip: u64,
@@ -51,6 +56,22 @@ pub struct CpuState {
     sign: bool,
     overflow: bool,
     return_stack: Vec<u64>,
+    memory: Vec<u8>,
+}
+
+impl Default for CpuState {
+    fn default() -> Self {
+        Self {
+            gpr: [0; GPR_COUNT],
+            rip: 0,
+            zero: false,
+            carry: false,
+            sign: false,
+            overflow: false,
+            return_stack: Vec::new(),
+            memory: vec![0; DEFAULT_MEMORY_SIZE],
+        }
+    }
 }
 
 impl CpuState {
@@ -76,6 +97,26 @@ impl CpuState {
 
     pub fn rax(&self) -> u64 {
         self.gpr[0]
+    }
+
+    pub fn memory(&self) -> &[u8] {
+        &self.memory
+    }
+
+    /// Writes bytes into virtual guest memory. The address is an offset in
+    /// this bounded guest-only buffer, never a host pointer.
+    pub fn write_memory(&mut self, address: u64, bytes: &[u8]) -> bool {
+        let Ok(start) = usize::try_from(address) else {
+            return false;
+        };
+        let Some(end) = start.checked_add(bytes.len()) else {
+            return false;
+        };
+        let Some(destination) = self.memory.get_mut(start..end) else {
+            return false;
+        };
+        destination.copy_from_slice(bytes);
+        true
     }
 }
 
@@ -121,6 +162,84 @@ fn read_64bit_operand(
     }
 }
 
+fn memory_address(
+    state: &CpuState,
+    instruction: &iced_x86::Instruction,
+    ip: u64,
+) -> Result<u64, CpuError> {
+    let base = instruction.memory_base();
+    let index = instruction.memory_index();
+    let mut address = instruction.memory_displacement64();
+
+    if base == Register::RIP || base == Register::EIP {
+        // iced-x86 reports the resolved absolute target for IP-relative
+        // memory operands through memory_displacement64().
+    } else if base != Register::None {
+        let Some(base_index) = register_index(base) else {
+            return Err(CpuError::UnsupportedInstruction {
+                ip,
+                mnemonic: instruction.mnemonic(),
+            });
+        };
+        address = address.wrapping_add(state.gpr[base_index]);
+    }
+
+    if index != Register::None {
+        let Some(index_register) = register_index(index) else {
+            return Err(CpuError::UnsupportedInstruction {
+                ip,
+                mnemonic: instruction.mnemonic(),
+            });
+        };
+        address = address.wrapping_add(
+            state.gpr[index_register].wrapping_mul(u64::from(instruction.memory_index_scale())),
+        );
+    }
+
+    Ok(address)
+}
+
+fn memory_range(
+    state: &CpuState,
+    ip: u64,
+    address: u64,
+    size: usize,
+) -> Result<std::ops::Range<usize>, CpuError> {
+    let start = usize::try_from(address).map_err(|_| CpuError::MemoryOutOfBounds {
+        ip,
+        address,
+        size,
+    })?;
+    let end = start.checked_add(size).ok_or(CpuError::MemoryOutOfBounds {
+        ip,
+        address,
+        size,
+    })?;
+    if end > state.memory.len() {
+        return Err(CpuError::MemoryOutOfBounds { ip, address, size });
+    }
+    Ok(start..end)
+}
+
+fn load_u64(state: &CpuState, ip: u64, address: u64) -> Result<u64, CpuError> {
+    let range = memory_range(state, ip, address, 8)?;
+    let bytes: [u8; 8] = state.memory[range]
+        .try_into()
+        .expect("validated eight-byte guest memory range");
+    Ok(u64::from_le_bytes(bytes))
+}
+
+fn store_u64(
+    state: &mut CpuState,
+    ip: u64,
+    address: u64,
+    value: u64,
+) -> Result<(), CpuError> {
+    let range = memory_range(state, ip, address, 8)?;
+    state.memory[range].copy_from_slice(&value.to_le_bytes());
+    Ok(())
+}
+
 fn set_sub_flags(state: &mut CpuState, lhs: u64, rhs: u64, result: u64) {
     state.zero = result == 0;
     state.sign = (result >> 63) != 0;
@@ -153,10 +272,10 @@ fn condition(state: &CpuState, mnemonic: Mnemonic) -> Option<bool> {
 
 /// Execute a bounded x86-64 subset in a virtual CPU state.
 ///
-/// Supported operations are 64-bit GPR MOV/ADD/SUB/CMP, NOP, direct JMP and
-/// common integer Jcc forms, plus direct CALL/RET. Direct branches must remain
-/// inside code. A RET with an empty virtual return stack ends the probe.
-/// No host machine code is generated or executed.
+/// Supported: 64-bit GPR MOV/ADD/SUB/CMP; 64-bit MOV to/from guest memory
+/// using base/index/displacement addressing; NOP; direct JMP/Jcc; CALL/RET.
+/// Direct branches must remain inside code. Guest memory addresses are offsets
+/// into CpuState's fixed-size byte vector. No host pointers are dereferenced.
 pub fn execute_x86_64(
     code: &[u8],
     mut state: CpuState,
@@ -179,6 +298,34 @@ pub fn execute_x86_64(
         let mnemonic = instruction.mnemonic();
 
         match mnemonic {
+            Mnemonic::Mov
+                if instruction.op0_kind() == OpKind::Register
+                    && instruction.op1_kind() == OpKind::Memory =>
+            {
+                if instruction.memory_size().size() != 8 {
+                    return Err(CpuError::UnsupportedInstruction { ip, mnemonic });
+                }
+                let Some(dst) = register_index(instruction.op0_register()) else {
+                    return Err(CpuError::UnsupportedInstruction { ip, mnemonic });
+                };
+                let address = memory_address(&state, &instruction, ip)?;
+                state.gpr[dst] = load_u64(&state, ip, address)?;
+                state.rip = next_ip;
+            }
+            Mnemonic::Mov
+                if instruction.op0_kind() == OpKind::Memory
+                    && instruction.op1_kind() == OpKind::Register =>
+            {
+                if instruction.memory_size().size() != 8 {
+                    return Err(CpuError::UnsupportedInstruction { ip, mnemonic });
+                }
+                let Some(src) = register_index(instruction.op1_register()) else {
+                    return Err(CpuError::UnsupportedInstruction { ip, mnemonic });
+                };
+                let address = memory_address(&state, &instruction, ip)?;
+                store_u64(&mut state, ip, address, state.gpr[src])?;
+                state.rip = next_ip;
+            }
             Mnemonic::Mov if instruction.op0_kind() == OpKind::Register => {
                 let Some(dst) = register_index(instruction.op0_register()) else {
                     return Err(CpuError::UnsupportedInstruction { ip, mnemonic });
@@ -327,6 +474,37 @@ mod tests {
         let result = execute_x86_64(&code, state, 16).unwrap();
         assert_eq!(result.rax(), 42);
         assert_eq!(result.instruction_pointer(), 6);
+    }
+
+    #[test]
+    fn moves_between_registers_and_bounded_guest_memory() {
+        let code = [
+            0x48, 0xBB, 0x00, 0x10, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00,
+            0x48, 0xB8, 0x2A, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00,
+            0x48, 0x89, 0x43, 0x08,
+            0x48, 0x8B, 0x43, 0x08,
+            0xC3,
+        ];
+        let result = execute_x86_64(&code, CpuState::new(), 16).unwrap();
+        assert_eq!(result.rax(), 42);
+        assert_eq!(
+            u64::from_le_bytes(result.memory()[0x1008..0x1010].try_into().unwrap()),
+            42
+        );
+    }
+
+    #[test]
+    fn rejects_guest_memory_out_of_bounds() {
+        let code = [
+            0x48, 0xBB, 0xFF, 0xFF, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00,
+            0x48, 0xB8, 0x2A, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00,
+            0x48, 0x89, 0x03,
+            0xC3,
+        ];
+        assert!(matches!(
+            execute_x86_64(&code, CpuState::new(), 16),
+            Err(CpuError::MemoryOutOfBounds { address: 0xFFFF, size: 8, .. })
+        ));
     }
 
     #[test]
