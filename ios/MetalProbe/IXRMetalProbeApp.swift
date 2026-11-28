@@ -66,13 +66,22 @@ struct ProbeView: View {
         report = "Creating persistent Rust Runtime…"
         DispatchQueue.global(qos: .userInitiated).async {
             var buffer = [CChar](repeating: 0, count: 1024)
-            let handle = runtimeHandle ?? ixr_runtime_create()
+            guard let handle = ixr_runtime_create() else {
+                DispatchQueue.main.async {
+                    report = "Runtime creation failed: null handle."
+                    running = false
+                }
+                return
+            }
             let status = buffer.withUnsafeMutableBufferPointer { ptr in
                 ixr_runtime_start(handle, ptr.baseAddress!, ptr.count)
             }
             let text = String(cString: buffer)
+            if status != 0 {
+                ixr_runtime_destroy(handle)
+            }
             DispatchQueue.main.async {
-                runtimeHandle = handle
+                runtimeHandle = status == 0 ? handle : nil
                 runtimeStarted = status == 0
                 report = "Start status: \(status)\n\(text)"
                 running = false
@@ -90,9 +99,11 @@ struct ProbeView: View {
                 ixr_runtime_stop(handle, ptr.baseAddress!, ptr.count)
             }
             let text = String(cString: buffer)
+            ixr_runtime_destroy(handle)
             DispatchQueue.main.async {
+                runtimeHandle = nil
                 runtimeStarted = false
-                report = "Stop status: \(status)\n\(text)"
+                report = "Stop status: \(status)\n\(text)\nRuntime handle destroyed; next start will create a fresh Runtime."
                 running = false
             }
         }
