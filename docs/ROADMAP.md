@@ -59,7 +59,7 @@
 ## Phase 3 — Graphics Feasibility
 - [x] Define backend-neutral console GPU resource abstractions: buffer/texture descriptors, a backend allocation trait, and shared-budget ownership wrappers.
 - [x] Add an iOS-native Metal backend for MTLDevice, MTLBuffer, 2D/array MTLTexture, MTLCommandQueue and empty command-buffer submission smoke test.
-- [ ] Build a minimal Metal renderer and test scene.
+- [x] Add an offscreen Metal diagnostic scene that clears a BGRA8 target and draws a self-authored three-vertex triangle using a runtime-compiled MSL shader (compile validation only until run on an Apple GPU).
 - [ ] Prototype a shader IR-to-MSL/Metal path with self-authored shaders.
 - [ ] Map A14 GPU features and identify missing hardware capabilities.
 - [ ] Measure frame time, memory and sustained thermal behavior.
