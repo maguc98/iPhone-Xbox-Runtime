@@ -1073,6 +1073,32 @@ pub fn execute_x86_64(
                 store_gpr_memory(&mut state, ip, address, size, result)?;
                 state.rip = next_ip;
             }
+            Mnemonic::Xadd
+                if instruction.op0_kind() == OpKind::Memory
+                    && instruction.op1_kind() == OpKind::Register =>
+            {
+                let size = instruction.memory_size().size() as usize;
+                if !matches!(size, 1 | 2 | 4 | 8) {
+                    return Err(CpuError::UnsupportedInstruction { ip, mnemonic });
+                }
+                let width = (size * 8) as u8;
+                let source_register = instruction.op1_register();
+                let Some(source_slice) = gpr_slice(source_register) else {
+                    return Err(CpuError::UnsupportedInstruction { ip, mnemonic });
+                };
+                if source_slice.width != width {
+                    return Err(CpuError::UnsupportedInstruction { ip, mnemonic });
+                }
+                let address = memory_address(&state, &instruction, ip)?;
+                let destination_old = load_gpr_memory(&state, ip, address, size)?;
+                let source_old = read_gpr_register(&state, source_register)
+                    .ok_or(CpuError::UnsupportedInstruction { ip, mnemonic })?;
+                let result = destination_old.wrapping_add(source_old) & width_mask(width);
+                set_add_flags_width(&mut state, destination_old, source_old, result, width);
+                store_gpr_memory(&mut state, ip, address, size, result)?;
+                write_gpr_register(&mut state, source_register, destination_old);
+                state.rip = next_ip;
+            }
             Mnemonic::Add
             | Mnemonic::Adc
             | Mnemonic::Sub
@@ -1391,6 +1417,38 @@ pub fn execute_x86_64(
                 // SF/ZF/PF are undefined for IMUL and intentionally left
                 // unchanged instead of manufacturing architectural values.
                 write_gpr_register(&mut state, instruction.op0_register(), result);
+                state.rip = next_ip;
+            }
+            Mnemonic::Xadd
+                if instruction.op0_kind() == OpKind::Register
+                    && instruction.op1_kind() == OpKind::Register =>
+            {
+                let destination_register = instruction.op0_register();
+                let source_register = instruction.op1_register();
+                let Some(destination_slice) = gpr_slice(destination_register) else {
+                    return Err(CpuError::UnsupportedInstruction { ip, mnemonic });
+                };
+                let Some(source_slice) = gpr_slice(source_register) else {
+                    return Err(CpuError::UnsupportedInstruction { ip, mnemonic });
+                };
+                if destination_slice.width != source_slice.width {
+                    return Err(CpuError::UnsupportedInstruction { ip, mnemonic });
+                }
+                let destination_old = read_gpr_register(&state, destination_register)
+                    .ok_or(CpuError::UnsupportedInstruction { ip, mnemonic })?;
+                let source_old = read_gpr_register(&state, source_register)
+                    .ok_or(CpuError::UnsupportedInstruction { ip, mnemonic })?;
+                let result =
+                    destination_old.wrapping_add(source_old) & destination_slice.mask();
+                set_add_flags_width(
+                    &mut state,
+                    destination_old,
+                    source_old,
+                    result,
+                    destination_slice.width,
+                );
+                write_gpr_register(&mut state, source_register, destination_old);
+                write_gpr_register(&mut state, destination_register, result);
                 state.rip = next_ip;
             }
             Mnemonic::Add | Mnemonic::Adc | Mnemonic::Sub | Mnemonic::Sbb | Mnemonic::Cmp
