@@ -467,6 +467,9 @@ pub mod chunks;
 /// Host-side bounded chunk packer that keeps incompressible chunks stored.
 pub mod packer;
 
+/// Multi-resource IXRP v2 package writer and file-backed selective reader.
+pub mod package_v2;
+
 #[cfg(test)]
 mod budget_first_copy_tests {
     use super::*;
