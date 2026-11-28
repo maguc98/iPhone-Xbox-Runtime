@@ -83,8 +83,8 @@ Do not port the upstream repository wholesale, and do not let the custom `IXRP` 
 **M1: ARM64 guest-execution feasibility spike**
 - [x] Screen initial emulator/decoder candidates and record their OS-ABI and license boundaries.
 - [x] Add a portable x86-64 instruction decoder and bounded arithmetic interpreter probe.
-- [x] Extend the interpreter with GPR arithmetic, CF/ZF/SF/OF flags, conditional control flow, virtual calls/returns and bounded 64-bit guest memory (run 46130308503 passed host tests and both iOS compile targets).
-- [x] Test scaled-index addressing and signed/unsigned branch conditions using self-authored byte fixtures.
+- [x] Extend the interpreter with GPR arithmetic, CF/ZF/SF/OF flags, conditional control flow, RSP-backed CALL/RET and PUSH/POP, and bounded 64-bit guest memory (run 46130423470 passed host tests and both iOS compile targets).
+- [x] Test scaled-index addressing, signed/unsigned branch conditions and stack register preservation using self-authored byte fixtures.
 - [ ] Continue expanding only with isolated, self-authored instruction fixtures; SIMD and broader memory semantics remain unsupported.
 - [ ] Decide whether a larger interpreter/translator can cover the required x86-64 ISA, including SSE/AVX2, flags, memory and control flow.
 - [ ] Determine whether generated ARM64 code can be executed under the intended iOS signing path, without bypassing platform security.
