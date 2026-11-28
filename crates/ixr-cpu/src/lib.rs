@@ -555,6 +555,86 @@ fn set_logic_flags_width(state: &mut CpuState, result: u64, width: u8) {
     state.overflow = false;
 }
 
+fn read_shift_count(
+    state: &CpuState,
+    instruction: &iced_x86::Instruction,
+    ip: u64,
+) -> Result<u8, CpuError> {
+    match instruction.op_kind(1) {
+        OpKind::Immediate8 => Ok(instruction.immediate8()),
+        OpKind::Register if instruction.op_register(1) == Register::CL => {
+            read_gpr_register(state, Register::CL)
+                .map(|value| value as u8)
+                .ok_or(CpuError::UnsupportedInstruction {
+                    ip,
+                    mnemonic: instruction.mnemonic(),
+                })
+        }
+        _ => Err(CpuError::UnsupportedInstruction {
+            ip,
+            mnemonic: instruction.mnemonic(),
+        }),
+    }
+}
+
+fn shift_gpr_result(
+    state: &mut CpuState,
+    mnemonic: Mnemonic,
+    lhs: u64,
+    width: u8,
+    raw_count: u8,
+    ip: u64,
+) -> Result<u64, CpuError> {
+    let count_mask = if width == 64 { 0x3F } else { 0x1F };
+    let count = raw_count & count_mask;
+    let mask = width_mask(width);
+    let lhs = lhs & mask;
+
+    // A zero count leaves both the destination and all flags unchanged.
+    if count == 0 {
+        return Ok(lhs);
+    }
+    // CF is architecturally undefined for counts >= operand width on these
+    // narrow shifts. Reject that case rather than inventing flag semantics.
+    if count >= width {
+        return Err(CpuError::UnsupportedInstruction { ip, mnemonic });
+    }
+
+    let sign_bit = 1_u64 << (width - 1);
+    let (result, carry, overflow) = match mnemonic {
+        Mnemonic::Shl => {
+            let carry = ((lhs >> (width - count)) & 1) != 0;
+            let result = lhs.wrapping_shl(u32::from(count)) & mask;
+            let overflow = if count == 1 {
+                ((result & sign_bit) != 0) ^ carry
+            } else {
+                false
+            };
+            (result, carry, overflow)
+        }
+        Mnemonic::Shr => {
+            let carry = ((lhs >> (count - 1)) & 1) != 0;
+            let result = lhs >> count;
+            let overflow = if count == 1 { (lhs & sign_bit) != 0 } else { false };
+            (result, carry, overflow)
+        }
+        Mnemonic::Sar => {
+            let carry = ((lhs >> (count - 1)) & 1) != 0;
+            let signed_value = sign_extend(lhs, width) as i64;
+            let result = (signed_value >> count) as u64 & mask;
+            (result, carry, false)
+        }
+        _ => return Err(CpuError::UnsupportedInstruction { ip, mnemonic }),
+    };
+
+    state.zero = result == 0;
+    state.sign = (result & sign_bit) != 0;
+    state.parity = (result as u8).count_ones().is_multiple_of(2);
+    state.carry = carry;
+    state.overflow = overflow;
+    Ok(result)
+}
+
 fn unary_gpr_result(
     state: &mut CpuState,
     mnemonic: Mnemonic,
@@ -793,6 +873,21 @@ pub fn execute_x86_64(
                 write_gpr_register(&mut state, instruction.op0_register(), value);
                 state.rip = next_ip;
             }
+            Mnemonic::Shl | Mnemonic::Shr | Mnemonic::Sar
+                if instruction.op0_kind() == OpKind::Memory =>
+            {
+                let size = instruction.memory_size().size() as usize;
+                if !matches!(size, 1 | 2 | 4 | 8) {
+                    return Err(CpuError::UnsupportedInstruction { ip, mnemonic });
+                }
+                let width = (size * 8) as u8;
+                let count = read_shift_count(&state, &instruction, ip)?;
+                let address = memory_address(&state, &instruction, ip)?;
+                let lhs = load_gpr_memory(&state, ip, address, size)?;
+                let result = shift_gpr_result(&mut state, mnemonic, lhs, width, count, ip)?;
+                store_gpr_memory(&mut state, ip, address, size, result)?;
+                state.rip = next_ip;
+            }
             Mnemonic::Xchg
                 if instruction.op0_kind() == OpKind::Memory
                     && instruction.op1_kind() == OpKind::Register =>
@@ -878,6 +973,20 @@ pub fn execute_x86_64(
                 if !matches!(mnemonic, Mnemonic::Cmp | Mnemonic::Test) {
                     store_gpr_memory(&mut state, ip, address, size, result)?;
                 }
+                state.rip = next_ip;
+            }
+            Mnemonic::Shl | Mnemonic::Shr | Mnemonic::Sar
+                if instruction.op0_kind() == OpKind::Register =>
+            {
+                let Some(dst) = gpr_slice(instruction.op0_register()) else {
+                    return Err(CpuError::UnsupportedInstruction { ip, mnemonic });
+                };
+                let count = read_shift_count(&state, &instruction, ip)?;
+                let lhs = read_gpr_register(&state, instruction.op0_register())
+                    .ok_or(CpuError::UnsupportedInstruction { ip, mnemonic })?;
+                let result =
+                    shift_gpr_result(&mut state, mnemonic, lhs, dst.width, count, ip)?;
+                write_gpr_register(&mut state, instruction.op0_register(), result);
                 state.rip = next_ip;
             }
             Mnemonic::Xchg
