@@ -59,7 +59,11 @@
 - [x] Add memory-budgeted chunk descriptors with contiguous compressed/decoded range validation and stored/zlib codec tags.
 - [x] Add loader dispatch for stored and zlib chunks, decoded LRU caching, and multi-chunk decoded-range scheduling.
 - [x] Let Runtime register memory-budgeted chunk tables and load arbitrary decoded ranges through its owned PackageReader, workspace, and LRU cache.
-- [ ] Define and implement a serialized chunk-table package version; current ChunkTable is validated in-memory metadata only.
+- [x] Define a stable IXCT v1 per-resource chunk-table sidecar record with budget-first parsing and caller-buffer serialization.
+- [ ] Embed IXCT records in a versioned IXRP package index and teach PackageReader to stream decoded resource ranges directly from it.
+- [ ] Add a compact host-side asset packer that independently compresses chunks and stores already-compressed or incompressible chunks unchanged.
+- [ ] Add content-hash deduplication and an auditable asset manifest before creating distributable resource packs.
+- [ ] Validate actual game-source archive semantics only against a documented format specification or authorized sample files.
 - [ ] Add corrupted-input and memory-pressure coverage.
 - Note: IXRP is a research fixture format, not an adapter for actual game archives. Zlib-wrapped DEFLATE and stored chunks are generic codecs, not GTA-specific archive codecs. ChunkTable is currently in-memory metadata; a serialized chunk-table package version remains open.
 
