@@ -10,5 +10,6 @@ path = "src/lib.rs"
 [dependencies]
 ixr-memory = { path = "../ixr-memory" }
 ixr-resource = { path = "../ixr-resource" }
+ixr-loader = { path = "../ixr-loader" }
 ixr-cpu = { path = "../ixr-cpu" }
 ixr-graphics = { path = "../ixr-graphics" }
