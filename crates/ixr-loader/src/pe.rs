@@ -4,6 +4,8 @@
 //! allocating guest memory, applying relocations, resolving imports, or
 //! executing image code. Mapping is intentionally a separate later stage.
 
+use ixr_memory::{GuestMemory, GuestMemoryError};
+
 const DOS_HEADER_MIN_SIZE: usize = 64;
 const COFF_HEADER_SIZE: usize = 20;
 const SECTION_HEADER_SIZE: usize = 40;
@@ -40,6 +42,9 @@ pub enum PeError {
     OverlappingRawSections { first: usize, second: usize },
     InvalidDataDirectoryCount { count: u32, available: usize },
     InvalidEntryPoint { address: u32 },
+    GuestImageBaseMismatch { expected: u64, actual: u64 },
+    GuestMemoryTooSmall { required: usize, available: usize },
+    GuestMemory(GuestMemoryError),
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -78,7 +83,8 @@ impl PeSection {
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
-pub struct Pe32PlusImage {
+pub struct Pe32PlusImage<'a> {
+    file: &'a [u8],
     pub machine: u16,
     pub characteristics: u16,
     pub entry_point_rva: u32,
@@ -90,7 +96,59 @@ pub struct Pe32PlusImage {
     pub sections: Vec<PeSection>,
 }
 
-impl Pe32PlusImage {
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum PeMapError {
+    GuestBaseMismatch { expected: u64, actual: u64 },
+    GuestMemoryTooSmall { required: usize, available: usize },
+    GuestMemory(GuestMemoryError),
+}
+
+impl From<GuestMemoryError> for PeMapError {
+    fn from(value: GuestMemoryError) -> Self { Self::GuestMemory(value) }
+}
+
+impl<'a> Pe32PlusImage<'a> {
+    /// Maps a validated image into one zero-initialized guest memory region.
+    /// The guest allocation must start at the PE preferred ImageBase and cover
+    /// SizeOfImage. Raw section bytes are copied; virtual tails remain zero.
+    pub fn map_into(&self, memory: &mut GuestMemory) -> Result<(), PeMapError> {
+        if memory.base_address() != self.image_base {
+            return Err(PeMapError::GuestBaseMismatch {
+                expected: self.image_base,
+                actual: memory.base_address(),
+            });
+        }
+        let required = usize::try_from(self.size_of_image).map_err(|_| {
+            PeMapError::GuestMemoryTooSmall { required: usize::MAX, available: memory.size() }
+        })?;
+        if memory.size() < required {
+            return Err(PeMapError::GuestMemoryTooSmall {
+                required,
+                available: memory.size(),
+            });
+        }
+
+        memory.fill(self.image_base, required, 0)?;
+        let header_len = usize::try_from(self.size_of_headers).map_err(|_| {
+            PeMapError::GuestMemoryTooSmall { required: usize::MAX, available: memory.size() }
+        })?;
+        memory.write(self.image_base, &self.file[..header_len])?;
+
+        for section in &self.sections {
+            if section.raw_size == 0 { continue; }
+            let raw_start = usize::try_from(section.raw_offset).map_err(|_| {
+                PeMapError::GuestMemoryTooSmall { required: usize::MAX, available: memory.size() }
+            })?;
+            let raw_len = usize::try_from(section.raw_size).map_err(|_| {
+                PeMapError::GuestMemoryTooSmall { required: usize::MAX, available: memory.size() }
+            })?;
+            let raw_end = raw_start + raw_len;
+            let guest_address = self.image_base + u64::from(section.virtual_address);
+            memory.write(guest_address, &self.file[raw_start..raw_end])?;
+        }
+        Ok(())
+    }
+
     pub fn section_for_rva(&self, rva: u32) -> Option<(usize, &PeSection)> {
         self.sections.iter().enumerate().find(|(_, section)| {
             let start = u64::from(section.virtual_address);
@@ -112,7 +170,7 @@ impl Pe32PlusImage {
 /// The parser never trusts a file offset or RVA before checking arithmetic and
 /// bounds. It also rejects overlapping section ranges, misaligned mappings,
 /// truncated directory metadata, and entry points outside executable sections.
-pub fn parse_pe32_plus(bytes: &[u8]) -> Result<Pe32PlusImage, PeError> {
+pub fn parse_pe32_plus(bytes: &[u8]) -> Result<Pe32PlusImage<'_>, PeError> {
     if bytes.get(0..2) != Some(b"MZ") {
         return Err(PeError::InvalidDosSignature);
     }
@@ -162,10 +220,11 @@ pub fn parse_pe32_plus(bytes: &[u8]) -> Result<Pe32PlusImage, PeError> {
     let size_of_headers = u32_at(optional, 60)?;
     let directory_count = u32_at(optional, 108)?;
 
-    if !is_power_of_two(file_alignment) || file_alignment < 512 || file_alignment > 65_536 {
-        return Err(PeError::InvalidFileAlignment { alignment: file_alignment });
-    }
-    if !is_power_of_two(section_alignment) || section_alignment < file_alignment {
+    if !is_power_of_two(section_alignment) || !is_power_of_two(file_alignment)
+        || section_alignment < file_alignment
+        || (section_alignment < 0x1000 && section_alignment != file_alignment)
+        || (section_alignment >= 0x1000 && !(0x200..=0x1_0000).contains(&file_alignment))
+    {
         return Err(PeError::InvalidSectionAlignment { alignment: section_alignment });
     }
     if image_base % 65_536 != 0 {
@@ -174,12 +233,14 @@ pub fn parse_pe32_plus(bytes: &[u8]) -> Result<Pe32PlusImage, PeError> {
     if size_of_headers == 0
         || size_of_headers as usize > bytes.len()
         || size_of_headers % file_alignment != 0
+        || size_of_headers > size_of_image
     {
         return Err(PeError::InvalidSizeOfHeaders { size: size_of_headers });
     }
     if size_of_image == 0 || size_of_image % section_alignment != 0 {
         return Err(PeError::InvalidSizeOfImage { size: size_of_image });
     }
+    image_base.checked_add(u64::from(size_of_image)).ok_or(PeError::OffsetOverflow)?;
 
     let available_directories = optional_size
         .checked_sub(OPTIONAL_HEADER_FIXED_SIZE)
@@ -201,6 +262,8 @@ pub fn parse_pe32_plus(bytes: &[u8]) -> Result<Pe32PlusImage, PeError> {
         return Err(PeError::SectionTableOutOfBounds);
     }
 
+    let first_section_rva = align_up(size_of_headers, section_alignment)
+        .ok_or(PeError::OffsetOverflow)?;
     let mut sections = Vec::with_capacity(section_count);
     for index in 0..section_count {
         let offset = section_table_offset
@@ -230,14 +293,16 @@ pub fn parse_pe32_plus(bytes: &[u8]) -> Result<Pe32PlusImage, PeError> {
                 return Err(PeError::VirtualRangeOverflow { index });
             }
             if virtual_end > u64::from(size_of_image)
-                || section.virtual_address < align_up(size_of_headers, section_alignment)
+                || section.virtual_address < first_section_rva
             {
                 return Err(PeError::SectionOutsideImage { index });
             }
         }
 
         if section.raw_size != 0 {
-            if section.raw_offset % file_alignment != 0 {
+            if section.raw_offset % file_alignment != 0
+                || section.raw_size % file_alignment != 0
+            {
                 return Err(PeError::InvalidRawAlignment {
                     index,
                     offset: section.raw_offset,
@@ -293,6 +358,7 @@ pub fn parse_pe32_plus(bytes: &[u8]) -> Result<Pe32PlusImage, PeError> {
     }
 
     Ok(Pe32PlusImage {
+        file: bytes,
         machine,
         characteristics: u16_at(coff, 18)?,
         entry_point_rva,
@@ -339,8 +405,8 @@ fn is_power_of_two(value: u32) -> bool {
     value != 0 && value.is_power_of_two()
 }
 
-fn align_up(value: u32, alignment: u32) -> u32 {
-    value.saturating_add(alignment - 1) & !(alignment - 1)
+fn align_up(value: u32, alignment: u32) -> Option<u32> {
+    value.checked_add(alignment.checked_sub(1)?).map(|sum| sum & !(alignment - 1))
 }
 
 fn ranges_overlap(a_start: u64, a_end: u64, b_start: u64, b_end: u64) -> bool {
@@ -391,7 +457,7 @@ mod tests {
 
         let section = SECTION_TABLE_OFFSET;
         bytes[section..section + 8].copy_from_slice(b".text\0\0\0");
-        put_u32(&mut bytes, section + 8, 0x180);
+        put_u32(&mut bytes, section + 8, 0x300);
         put_u32(&mut bytes, section + 12, 0x1000);
         put_u32(&mut bytes, section + 16, RAW_SIZE as u32);
         put_u32(&mut bytes, section + 20, RAW_OFFSET as u32);
@@ -410,6 +476,30 @@ mod tests {
         assert!(image.sections[0].is_executable());
         assert_eq!(image.section_for_rva(0x1100).unwrap().0, 0);
         assert_eq!(image.entry_point_section().unwrap().0, 0);
+    }
+
+    #[test]
+    fn maps_headers_sections_and_zero_fills_virtual_tail() {
+        let file = valid_fixture();
+        let image = parse_pe32_plus(&file).unwrap();
+        let budget = MemoryBudget::new(0x2000);
+        let mut memory = GuestMemory::try_new(&budget, image.image_base, 0x2000).unwrap();
+        image.map_into(&mut memory).unwrap();
+
+        assert_eq!(&memory.as_slice()[RAW_OFFSET..RAW_OFFSET + RAW_SIZE],
+            &file[RAW_OFFSET..RAW_OFFSET + RAW_SIZE]);
+        assert!(memory.as_slice()[0x1200..0x1300].iter().all(|byte| *byte == 0));
+        assert_eq!(budget.used_bytes(), 0x2000);
+    }
+
+    #[test]
+    fn refuses_mapping_to_wrong_guest_base() {
+        let file = valid_fixture();
+        let image = parse_pe32_plus(&file).unwrap();
+        let budget = MemoryBudget::new(0x2000);
+        let mut memory = GuestMemory::try_new(&budget, image.image_base + 0x10000, 0x2000).unwrap();
+        assert!(matches!(image.map_into(&mut memory),
+            Err(PeMapError::GuestBaseMismatch { .. })));
     }
 
     #[test]
@@ -438,6 +528,14 @@ mod tests {
             parse_pe32_plus(&bytes),
             Err(PeError::UnsupportedOptionalHeader { magic: 0x010b })
         );
+    }
+
+    #[test]
+    fn rejects_misaligned_raw_section_size() {
+        let mut bytes = valid_fixture();
+        put_u32(&mut bytes, SECTION_TABLE_OFFSET + 16, 0x180);
+        assert!(matches!(parse_pe32_plus(&bytes),
+            Err(PeError::InvalidRawAlignment { index: 0, .. })));
     }
 
     #[test]
