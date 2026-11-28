@@ -16,7 +16,7 @@
 - [x] Add 64-bit GPR arithmetic/logical operations, CF/ZF/SF/OF/PF flags, conditional branches and bounded scalar guest memory.
 - [x] Add LEA, RBP stack frames, LOOP/LOOPE/LOOPNE/JRCXZ, RSP-backed CALL/RET/PUSH/POP/LEAVE.
 - [x] Add SSE2 subset: 16 XMM registers, MOVDQU, PXOR and PADDQ; test unaligned guest memory and 64-bit vector lanes.
-- [x] Validate partial-width GPR aliases, operation-width flags, scalar memory MOV, MOVZX/MOVSX/MOVSXD, memory arithmetic/unary operations, XCHG/XADD, SHL/SHR/SAR, two/three-operand IMUL, immediate/memory PUSH, memory POP, LEA aliases, DIV/IDIV, ADC/SBB, CMOVcc/SETcc and BSWAP/BSF/BSR: 61 CPU tests plus iOS ARM64 and Simulator compile checks passed (run 46134208668).
+- [x] Validate partial-width GPR aliases, operation-width flags, scalar memory MOV, MOVZX/MOVSX/MOVSXD, memory arithmetic/unary operations, XCHG/XADD/CMPXCHG, SHL/SHR/SAR, one/two/three-operand MUL/IMUL, immediate/memory PUSH, memory POP, LEA aliases, DIV/IDIV, ADC/SBB, CMOVcc/SETcc and BSWAP/BSF/BSR: 66 CPU tests plus iOS ARM64 and Simulator compile checks passed (run 46134737797).
 - [ ] Audit larger x86-64 interpreter/translator candidates for ISA coverage, OS assumptions and licenses.
 - [ ] Define the minimum guest ISA, Windows x64 ABI, exception, TLS and unwind requirements.
 - [x] Add self-authored fixtures for 8/16/32/64-bit GPR alias reads/writes, EAX zero-extension, high-byte registers and width-specific arithmetic/logic flags.
@@ -32,6 +32,8 @@
 - [x] Add BSWAP/BSF/BSR fixtures for 32/64-bit byte swapping, bit indices, zero-source behavior and bounded memory sources.
 - [x] Add XADD register/memory fixtures for old-value exchange, arithmetic writeback and flag behavior.
 - [x] Add memory PUSH/POP fixtures for bounded source/destination access, stack restoration and POP [RSP] post-increment addressing.
+- [x] Add CMPXCHG register/memory success and failure fixtures with accumulator results and comparison flags.
+- [x] Add one-operand MUL/IMUL fixtures for accumulator register pairs, high/low products, signed/unsigned overflow and memory sources.
 - [ ] Expand self-authored fixtures for wider SIMD, additional memory corner cases and Windows x64 calling conventions.
 - [ ] Verify executable-memory/JIT feasibility under supported iOS signing and entitlement rules.
 - [ ] Measure correctness, speed, memory and thermal behavior on an actual A14 device.
