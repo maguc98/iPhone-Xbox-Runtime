@@ -989,9 +989,9 @@ mod tests {
         put_u64(&mut file, 0x288, IMAGE_ORDINAL_FLAG64 | 7);
         put_u64(&mut file, 0x290, 0);
 
-        file[0x2c0..0x2c0 + 13].copy_from_slice(b"KERNEL32.dll\\0");
+        file[0x2c0..0x2c0 + 13].copy_from_slice(b"KERNEL32.dll\0");
         put_u16(&mut file, 0x300, 0x42);
-        file[0x302..0x307].copy_from_slice(b"Sleep\\0");
+        file[0x302..0x307].copy_from_slice(b"Sleep\0");
         file
     }
 
