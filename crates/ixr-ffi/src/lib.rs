@@ -602,6 +602,13 @@ pub extern "C" fn ixr_runtime_stream_resource_to_metal(
             return 2;
         }
     };
+    let staging_bytes = match byte_count.checked_mul(2) {
+        Some(bytes) => bytes,
+        None => {
+            write_message(message_out, message_capacity, "CPU staging byte count overflowed");
+            return 2;
+        }
+    };
     let controller = unsafe { &mut *handle };
     #[cfg(target_os = "ios")]
     {
@@ -609,12 +616,37 @@ pub extern "C" fn ixr_runtime_stream_resource_to_metal(
             write_message(message_out, message_capacity, "Metal backend is not attached; start Runtime first");
             return 1;
         };
+        let Some(shared_budget) = controller.runtime.memory_budget().cloned() else {
+            write_message(message_out, message_capacity, "Runtime shared memory budget is unavailable");
+            return 2;
+        };
+        let budget_before_staging = shared_budget.used_bytes();
+        let staging_reservation = match shared_budget.try_reserve(staging_bytes) {
+            Ok(reservation) => reservation,
+            Err(error) => {
+                write_message(
+                    message_out,
+                    message_capacity,
+                    &format!("CPU staging buffers exceed Runtime memory budget: {error}"),
+                );
+                return 2;
+            }
+        };
+
+        // Both input and readback buffers are caller-owned and accounted before allocation.
         let mut pixels = Vec::new();
         if pixels.try_reserve_exact(byte_count).is_err() {
-            write_message(message_out, message_capacity, "Could not allocate bounded CPU staging buffer");
+            write_message(message_out, message_capacity, "Could not allocate bounded CPU upload buffer");
             return 2;
         }
         pixels.resize(byte_count, 0);
+        let mut readback_pixels = Vec::new();
+        if readback_pixels.try_reserve_exact(byte_count).is_err() {
+            write_message(message_out, message_capacity, "Could not allocate bounded CPU readback buffer");
+            return 2;
+        }
+        readback_pixels.resize(byte_count, 0);
+
         let read = match controller.runtime.read_resource_range(
             package_index as usize,
             ixr_resource::ResourceId(resource_id),
@@ -645,20 +677,22 @@ pub extern "C" fn ixr_runtime_stream_resource_to_metal(
             write_message(message_out, message_capacity, &format!("Metal upload failed: {error}"));
             return 2;
         }
-        let readback = match texture.resource().read_bgra8_pixels() {
-            Ok(readback) => readback,
-            Err(error) => {
-                write_message(message_out, message_capacity, &format!("Metal texture readback failed: {error}"));
-                return 2;
-            }
-        };
-        let exact_match = readback == pixels;
+        if let Err(error) = texture.resource().read_bgra8_pixels_into(&mut readback_pixels) {
+            write_message(message_out, message_capacity, &format!("Metal texture readback failed: {error}"));
+            return 2;
+        }
+        let exact_match = readback_pixels == pixels;
         let cache_bytes = controller.runtime.resource_cache().map_or(0, |cache| cache.used_bytes());
         let cache_entries = controller.runtime.resource_cache().map_or(0, |cache| cache.entry_count());
-        let budget_used_with_texture = graphics.budget().used_bytes();
+        let shared_budget_during = shared_budget.used_bytes();
         let texture_bytes = texture.size_bytes();
+
         drop(texture);
-        let budget_used_after_release = graphics.budget().used_bytes();
+        drop(readback_pixels);
+        drop(pixels);
+        drop(staging_reservation);
+        let shared_budget_after_drop = shared_budget.used_bytes();
+
         if !exact_match {
             write_message(message_out, message_capacity, "STREAM→METAL FAIL | uploaded/readback bytes differ");
             return 2;
@@ -667,7 +701,7 @@ pub extern "C" fn ixr_runtime_stream_resource_to_metal(
             message_out,
             message_capacity,
             &format!(
-                "STREAM→METAL PASS | package={} | resource={} | bytes={} | cache_hit={} | cache_inserted={} | texture={}x{} | texture_bytes={} | cache_bytes={} | cache_entries={} | gpu_budget_during={} | gpu_budget_after_drop={}",
+                "STREAM→METAL PASS | package={} | resource={} | bytes={} | cache_hit={} | cache_inserted={} | texture={}x{} | texture_bytes={} | cpu_staging_reserved={} | cache_bytes={} | cache_entries={} | shared_budget_before={} | shared_budget_during={} | shared_budget_after_drop={}",
                 package_index,
                 resource_id,
                 read.bytes_read,
@@ -676,10 +710,12 @@ pub extern "C" fn ixr_runtime_stream_resource_to_metal(
                 width,
                 height,
                 texture_bytes,
+                staging_bytes,
                 cache_bytes,
                 cache_entries,
-                budget_used_with_texture,
-                budget_used_after_release
+                budget_before_staging,
+                shared_budget_during,
+                shared_budget_after_drop
             ),
         );
         0
