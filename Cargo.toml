@@ -5,6 +5,7 @@ members = [
     "crates/ixr-memory",
     "crates/ixr-resource",
     "crates/ixr-image",
+    "crates/ixr-cpu",
     "crates/ixr-loader",
     "crates/ixr-graphics",
 ]
