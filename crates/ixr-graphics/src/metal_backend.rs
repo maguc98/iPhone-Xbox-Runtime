@@ -1,7 +1,7 @@
-//! Native Apple Metal allocation backend (iOS).
+//! Native Apple Metal backend and offscreen rendering smoke test (iOS).
 //!
-//! This backend allocates Metal buffers and 2D textures. It does not yet expose
-//! command submission, render pipelines, shader translation, or drawable output.
+//! This backend allocates Metal buffers and textures. Its diagnostic renderer
+//! compiles a small self-authored MSL shader and draws into an offscreen texture.
 
 use metal::{
     Device, MTLResourceOptions, MTLTextureType, MTLTextureUsage, MTLPixelFormat,
@@ -41,11 +41,96 @@ impl MetalBackend {
     }
 
     /// Submits an empty command buffer and waits for completion.
-    /// This is a minimal command-submission smoke test, not rendering.
+    /// This verifies command submission only; it does not render.
     pub fn submit_empty_command_buffer(&self) {
         let command_buffer = self.command_queue.new_command_buffer();
         command_buffer.commit();
         command_buffer.wait_until_completed();
+    }
+
+    /// Renders a self-authored RGB triangle into an offscreen BGRA8 texture.
+    ///
+    /// This is a diagnostic path, not a production renderer: it compiles the
+    /// embedded MSL source for each call, clears the target, draws three
+    /// generated vertices, submits the command buffer and waits synchronously.
+    /// The caller owns the returned texture and can use its native handle for
+    /// later presentation or readback work.
+    pub fn render_test_triangle(
+        &self,
+        width: u32,
+        height: u32,
+    ) -> Result<MetalTexture, BackendError> {
+        let target_descriptor = TextureDescriptor {
+            width,
+            height,
+            mip_levels: 1,
+            array_length: 1,
+            format: TextureFormat::Bgra8Unorm,
+            usage: TextureUsage::RenderTarget,
+        };
+        target_descriptor
+            .estimated_size_bytes()
+            .map_err(|error| BackendError::new(error.to_string()))?;
+
+        let target = self.create_texture(target_descriptor)?;
+
+        let compile_options = metal::CompileOptions::new();
+        let library = self
+            .device
+            .new_library_with_source(
+                include_str!("../shaders/test_triangle.metal"),
+                &compile_options,
+            )
+            .map_err(|error| {
+                BackendError::new(format!("Metal test shader compilation failed: {error}"))
+            })?;
+        let vertex_function = library
+            .get_function("ixr_triangle_vertex", None)
+            .map_err(|error| {
+                BackendError::new(format!("Metal vertex function lookup failed: {error}"))
+            })?;
+        let fragment_function = library
+            .get_function("ixr_triangle_fragment", None)
+            .map_err(|error| {
+                BackendError::new(format!("Metal fragment function lookup failed: {error}"))
+            })?;
+
+        let pipeline_descriptor = metal::RenderPipelineDescriptor::new();
+        pipeline_descriptor.set_vertex_function(Some(&vertex_function));
+        pipeline_descriptor.set_fragment_function(Some(&fragment_function));
+        let pipeline_color = pipeline_descriptor
+            .color_attachments()
+            .object_at(0)
+            .ok_or_else(|| BackendError::new("Metal pipeline has no color attachment slot"))?;
+        pipeline_color.set_pixel_format(MTLPixelFormat::BGRA8Unorm);
+
+        let pipeline = self
+            .device
+            .new_render_pipeline_state(&pipeline_descriptor)
+            .map_err(|error| {
+                BackendError::new(format!("Metal test render pipeline creation failed: {error}"))
+            })?;
+
+        let render_pass = metal::RenderPassDescriptor::new();
+        let color_attachment = render_pass
+            .color_attachments()
+            .object_at(0)
+            .ok_or_else(|| BackendError::new("Metal render pass has no color attachment slot"))?;
+        color_attachment.set_texture(Some(&target.texture));
+        color_attachment.set_load_action(metal::MTLLoadAction::Clear);
+        color_attachment.set_store_action(metal::MTLStoreAction::Store);
+        color_attachment.set_clear_color(metal::MTLClearColor::new(0.035, 0.055, 0.09, 1.0));
+
+        let command_buffer = self.command_queue.new_command_buffer();
+        let encoder = command_buffer.new_render_command_encoder(&render_pass);
+        encoder.set_render_pipeline_state(&pipeline);
+        encoder.draw_primitives(metal::MTLPrimitiveType::Triangle, 0, 3);
+        encoder.end_encoding();
+
+        command_buffer.commit();
+        command_buffer.wait_until_completed();
+
+        Ok(target)
     }
 }
 
@@ -99,6 +184,11 @@ impl MetalTexture {
 
     pub fn descriptor(&self) -> TextureDescriptor {
         self.descriptor
+    }
+
+    /// Borrows the underlying native Metal texture.
+    pub fn native_texture(&self) -> &metal::Texture {
+        &self.texture
     }
 }
 
