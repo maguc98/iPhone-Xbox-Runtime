@@ -32,3 +32,8 @@ Move only the runtime-required assets into a compact, independently streamable r
 - The repository does not currently contain GTA VI source archives or an authorized sample that establishes the game's native container semantics. Therefore no GTA VI archive parser or playable-game result is claimed.
 
 The next coding milestone is validation on the physical A14 device, followed by content-hash deduplication and a source-format adapter based on authorized game assets. IXRP v2 now assembles multiple independently packed resources, embeds their IXCT tables, and exposes selective decoded-range loading through the iOS Runtime bridge.
+
+
+## Phase 9 update
+
+A synthetic RPF9 header probe now exercises the 64-byte header recognizer through the iOS Rust C ABI. It validates only fixed length and magic and preserves raw bytes. It does not parse an archive TOC or load GTA VI files.

@@ -18,6 +18,57 @@ pub extern "C" fn ixr_ffi_abi_version() -> u32 { 1 }
 #[unsafe(no_mangle)]
 pub extern "C" fn ixr_ffi_ping() -> u32 { 0x49585231 }
 
+/// Read-only RPF9 header inspection through the C ABI.
+///
+/// Status codes: 0 valid header, 1 truncated input, 2 invalid magic,
+/// 3 null input pointer, 4 output header buffer missing/too small.
+/// Only the fixed 64-byte header and four-byte magic are validated.
+/// Raw bytes are copied out unchanged; field semantics are not interpreted.
+#[unsafe(no_mangle)]
+pub extern "C" fn ixr_rpf9_inspect_header(
+    input: *const u8,
+    input_len: usize,
+    raw_header_out: *mut u8,
+    raw_header_capacity: usize,
+    message_out: *mut c_char,
+    message_capacity: usize,
+) -> i32 {
+    if input.is_null() {
+        write_message(message_out, message_capacity, "RPF9 header inspection failed: null input");
+        return 3;
+    }
+    if raw_header_out.is_null() || raw_header_capacity < ixr_loader::rpf9::RPF9_HEADER_SIZE {
+        write_message(message_out, message_capacity, "RPF9 header inspection failed: output buffer must be at least 64 bytes");
+        return 4;
+    }
+    let bytes = unsafe { slice::from_raw_parts(input, input_len) };
+    match ixr_loader::rpf9::Rpf9Header::parse(bytes) {
+        Ok(header) => {
+            let raw = header.as_bytes();
+            unsafe { ptr::copy_nonoverlapping(raw.as_ptr(), raw_header_out, raw.len()); }
+            let hex = raw.iter().map(|byte| format!("{byte:02X}")).collect::<Vec<_>>().join(" ");
+            write_message(message_out, message_capacity, &format!(
+                "RPF9 HEADER PASS | size=64 | magic={:02X} {:02X} {:02X} {:02X} | raw_header={hex} | fields=raw_only",
+                raw[0], raw[1], raw[2], raw[3]
+            ));
+            0
+        }
+        Err(ixr_loader::rpf9::Rpf9HeaderError::HeaderTooShort { actual }) => {
+            write_message(message_out, message_capacity, &format!(
+                "RPF9 HEADER FAIL | truncated | expected=64 | actual={actual}"
+            ));
+            1
+        }
+        Err(ixr_loader::rpf9::Rpf9HeaderError::InvalidMagic { actual }) => {
+            write_message(message_out, message_capacity, &format!(
+                "RPF9 HEADER FAIL | invalid_magic={:02X} {:02X} {:02X} {:02X}",
+                actual[0], actual[1], actual[2], actual[3]
+            ));
+            2
+        }
+    }
+}
+
 fn write_message(out: *mut c_char, capacity: usize, message: &str) {
     if out.is_null() || capacity == 0 { return; }
     let bytes = message.as_bytes();
@@ -132,6 +183,72 @@ mod tests {
         assert_eq!(status, 3);
         let message = unsafe { core::ffi::CStr::from_ptr(buffer.as_ptr()) };
         assert_eq!(message.to_str().unwrap(), "Rust Metal diagnostic is iOS-only");
+    }
+
+    #[test]
+    fn rpf9_header_ffi_validates_and_copies_raw_header() {
+        let mut input = [0u8; 64];
+        input[..4].copy_from_slice(&ixr_loader::rpf9::RPF9_MAGIC);
+        for (index, byte) in input.iter_mut().enumerate().skip(4) {
+            *byte = (index * 7 % 256) as u8;
+        }
+        let mut raw = [0u8; 64];
+        let mut message = [0_i8; 512];
+        let status = ixr_rpf9_inspect_header(
+            input.as_ptr(), input.len(), raw.as_mut_ptr(), raw.len(),
+            message.as_mut_ptr(), message.len(),
+        );
+        assert_eq!(status, 0);
+        assert_eq!(raw, input);
+        let text = unsafe { CStr::from_ptr(message.as_ptr()) }.to_str().unwrap();
+        assert!(text.contains("RPF9 HEADER PASS"));
+        assert!(text.contains("fields=raw_only"));
+    }
+
+    #[test]
+    fn rpf9_header_ffi_reports_truncated_and_invalid_magic() {
+        let mut valid = ixr_loader::rpf9::RPF9_MAGIC.to_vec();
+        valid.extend_from_slice(&[0u8; 60]);
+        let mut raw = [0u8; 64];
+        let mut message = [0_i8; 256];
+        let truncated = ixr_rpf9_inspect_header(
+            valid.as_ptr(), 63, raw.as_mut_ptr(), raw.len(),
+            message.as_mut_ptr(), message.len(),
+        );
+        assert_eq!(truncated, 1);
+        let text = unsafe { CStr::from_ptr(message.as_ptr()) }.to_str().unwrap();
+        assert!(text.contains("truncated"));
+        let mut invalid = valid;
+        invalid[..4].copy_from_slice(b"RPF7");
+        let invalid_status = ixr_rpf9_inspect_header(
+            invalid.as_ptr(), invalid.len(), raw.as_mut_ptr(), raw.len(),
+            message.as_mut_ptr(), message.len(),
+        );
+        assert_eq!(invalid_status, 2);
+        let text = unsafe { CStr::from_ptr(message.as_ptr()) }.to_str().unwrap();
+        assert!(text.contains("invalid_magic"));
+    }
+
+    #[test]
+    fn rpf9_header_ffi_rejects_null_and_small_output() {
+        let mut raw = [0u8; 64];
+        let mut message = [0_i8; 256];
+        assert_eq!(
+            ixr_rpf9_inspect_header(
+                ptr::null(), 64, raw.as_mut_ptr(), raw.len(),
+                message.as_mut_ptr(), message.len(),
+            ),
+            3,
+        );
+        let mut valid = ixr_loader::rpf9::RPF9_MAGIC.to_vec();
+        valid.extend_from_slice(&[0u8; 60]);
+        assert_eq!(
+            ixr_rpf9_inspect_header(
+                valid.as_ptr(), valid.len(), raw.as_mut_ptr(), 63,
+                message.as_mut_ptr(), message.len(),
+            ),
+            4,
+        );
     }
 
     #[test]
