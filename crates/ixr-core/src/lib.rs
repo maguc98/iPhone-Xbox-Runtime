@@ -847,7 +847,7 @@ mod tests {
         ).unwrap();
         assert_eq!(output, payload[768..2304]);
         assert_eq!(stats.bytes_written, output.len());
-        assert_eq!(stats.chunks_decoded, 2);
+        assert_eq!(stats.chunks_decoded, 3);
         // The per-read chunk table and workspace are temporary. Only the
         // Runtime-owned package index remains charged until stop().
         assert_eq!(budget.used_bytes(), package_index_bytes);
