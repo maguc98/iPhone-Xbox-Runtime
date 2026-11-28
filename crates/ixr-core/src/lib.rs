@@ -6,7 +6,7 @@
 
 use ixr_cpu::{execute_x86_64, CpuError, CpuState, DEFAULT_MEMORY_SIZE};
 use ixr_loader::{
-    pe::{parse_pe32_plus, Pe32PlusImage, PeDataDirectory, PeError, PeMapError},
+    pe::{parse_pe32_plus, Pe32PlusImage, PeDataDirectory, PeError, PeImportError, PeMapError},
     read_decoded_range_cached, CachedDecodeError, DecodedRangeRead,
 };
 use ixr_memory::{GuestMemory, GuestMemoryError, MemoryBudget, ReserveError};
@@ -83,6 +83,7 @@ pub enum RuntimeError {
     GuestMemory(GuestMemoryError),
     GuestMemoryAlreadyAllocated,
     PeImage(PeError),
+    PeImports(PeImportError),
     PeMapping(PeMapError),
     PeImageTooLarge { bytes: u32 },
 }
@@ -107,6 +108,7 @@ impl core::fmt::Display for RuntimeError {
             Self::GuestMemory(error) => write!(f, "guest address-space allocation failed: {error}"),
             Self::GuestMemoryAlreadyAllocated => f.write_str("runtime guest address space is already allocated"),
             Self::PeImage(error) => write!(f, "invalid PE32+ guest image: {error:?}"),
+            Self::PeImports(error) => write!(f, "invalid PE32+ import table: {error:?}"),
             Self::PeMapping(error) => write!(f, "PE32+ guest image mapping failed: {error:?}"),
             Self::PeImageTooLarge { bytes } => write!(f, "PE32+ image size {bytes} cannot fit this host address space"),
         }
@@ -183,6 +185,7 @@ pub struct Pe32PlusLoadReport {
     pub entry_point_rva: u32,
     pub section_count: usize,
     pub import_directory: Option<PeDataDirectory>,
+    pub import_module_count: usize,
     pub relocations_applied: u32,
     pub absolute_relocations_skipped: u32,
 }
@@ -284,6 +287,9 @@ impl Runtime {
 
         let image_size = usize::try_from(image.size_of_image)
             .map_err(|_| RuntimeError::PeImageTooLarge { bytes: image.size_of_image })?;
+        // Inspect the import graph before reserving or modifying guest memory.
+        let import_module_count = image.parse_imports()
+            .map_err(RuntimeError::PeImports)?.len();
         self.allocate_guest_memory(load_base, image_size)?;
 
         let mapping_result = match self.guest_memory.as_mut() {
@@ -305,6 +311,7 @@ impl Runtime {
             entry_point_rva: image.entry_point_rva,
             section_count: image.sections.len(),
             import_directory: image.import_directory(),
+            import_module_count,
             relocations_applied: relocation_report.applied,
             absolute_relocations_skipped: relocation_report.skipped_absolute,
         })
@@ -724,6 +731,7 @@ mod tests {
         assert_eq!(report.mapped_base, 0x1_4000_0000);
         assert_eq!(report.relocations_applied, 0);
         assert_eq!(report.import_directory, None);
+        assert_eq!(report.import_module_count, 0);
         assert_eq!(report.image_size, 0x2000);
         assert_eq!(report.entry_point_rva, 0x1000);
         assert_eq!(report.section_count, 1);
