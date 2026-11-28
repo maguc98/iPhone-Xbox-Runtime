@@ -37,6 +37,17 @@ The package payload is never copied wholesale by PackageReader. The caller contr
 
 Each cache has a local capacity and can also share a global `MemoryBudget` with decoder, renderer and runtime allocations. The counter tracks reserved payload bytes, not all process RSS or allocator overhead. Components should reserve memory before creating large temporary decode buffers. On iPhone 12 mini, start with small chunk sizes and tune from on-device measurements rather than reserving the theoretical maximum RAM.
 
+## Serialized chunk-table record
+
+- Adds the standalone IXCT v1 record for one resource's chunk table.
+- The 40-byte little-endian header stores the resource ID, encoded/decoded sizes, and descriptor count.
+- Each descriptor is 32 bytes and records encoded offset/size, decoded offset/size, codec tag, and zeroed reserved bytes.
+- The parser validates version, reserved fields, exact record length, codec tags, contiguous ranges, and complete encoded/decoded coverage before returning a table.
+- Descriptor memory is reserved against the shared MemoryBudget before allocation; parsing does not create an intermediate descriptor vector.
+- The writer fills a caller-owned exact-size buffer and does not allocate.
+
+IXCT is currently a serializable sidecar metadata record. It is not yet embedded in an IXRP package, and it does not parse GTA VI's native archive format. The next package-format step is to define how IXCT records are located by a versioned package index and consumed by PackageReader.
+
 ## Not implemented
 
 - Concrete codec implementations and format-specific decompression
