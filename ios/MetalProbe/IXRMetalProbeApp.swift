@@ -2,7 +2,7 @@ import SwiftUI
 
 @main
 struct IXRMetalProbeApp: App {
-    var body: some Scene { WindowGroup { ProbeView() } }
+    var body: some Scene { WindowGroup { RPF9FileInspectorHost { ProbeView() } } }
 }
 
 struct ProbeView: View {
