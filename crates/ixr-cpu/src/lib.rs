@@ -5,7 +5,7 @@
 //! safe Rust so guest semantics can be tested before selecting a larger engine.
 //!
 //! Implemented: partial-width GPR moves, arithmetic/ADC/SBB, logic, unary/shift operations, MUL/IMUL, DIV/IDIV, CMPXCHG, CMOVcc/SETcc, XCHG/XADD, immediate and memory stack operations, bounded memory,
-//! SSE2 XMM operations (MOVDQA/MOVDQU/MOVD/MOVQ/PXOR/PAND/PANDN/POR/PADD/PSUB/PCMPEQ/PMOVMSKB/PUNPCK/PSHUFLW/PSHUFHW/PSHUFD/PSLL/PSRL/PSRA), NOP, branches, CALL/RET,
+//! SSE2 XMM operations (integer moves, logic, packed arithmetic/shuffles/shifts, and a bounded single-precision scalar/packed subset), NOP, branches, CALL/RET,
 //! PUSH/POP and LEAVE. Calls and stack operations use RSP in bounded guest
 //! memory. Full ISA coverage, AVX/AVX2, Windows ABI, exceptions, and generated
 //! ARM64 code are not implemented.
@@ -594,6 +594,70 @@ fn read_xmm_operand(
     }
 }
 
+fn read_scalar_f32_source(
+    state: &CpuState,
+    instruction: &iced_x86::Instruction,
+    ip: u64,
+) -> Result<u32, CpuError> {
+    match instruction.op_kind(1) {
+        OpKind::Register => {
+            let Some(index) = xmm_index(instruction.op_register(1)) else {
+                return Err(CpuError::UnsupportedInstruction {
+                    ip,
+                    mnemonic: instruction.mnemonic(),
+                });
+            };
+            Ok(u32::from_le_bytes(
+                state.xmm[index][..4]
+                    .try_into()
+                    .expect("fixed scalar XMM lane"),
+            ))
+        }
+        OpKind::Memory => {
+            if instruction.memory_size().size() != 4 {
+                return Err(CpuError::UnsupportedInstruction {
+                    ip,
+                    mnemonic: instruction.mnemonic(),
+                });
+            }
+            let address = memory_address(state, instruction, ip)?;
+            Ok(load_gpr_memory(state, ip, address, 4)? as u32)
+        }
+        _ => Err(CpuError::UnsupportedInstruction {
+            ip,
+            mnemonic: instruction.mnemonic(),
+        }),
+    }
+}
+
+fn float_min_max(mnemonic: Mnemonic, lhs: f32, rhs: f32) -> f32 {
+    // MINPS/MINSS and MAXPS/MAXSS select the source operand when either
+    // operand is NaN or when the values compare equal (including signed zero).
+    match mnemonic {
+        Mnemonic::Minps | Mnemonic::Minss => {
+            if lhs.is_nan() || rhs.is_nan() || lhs == rhs || lhs > rhs { rhs } else { lhs }
+        }
+        Mnemonic::Maxps | Mnemonic::Maxss => {
+            if lhs.is_nan() || rhs.is_nan() || lhs == rhs || lhs < rhs { rhs } else { lhs }
+        }
+        _ => rhs,
+    }
+}
+
+fn apply_f32_operation(mnemonic: Mnemonic, lhs: f32, rhs: f32) -> f32 {
+    match mnemonic {
+        Mnemonic::Addps | Mnemonic::Addss => lhs + rhs,
+        Mnemonic::Subps | Mnemonic::Subss => lhs - rhs,
+        Mnemonic::Mulps | Mnemonic::Mulss => lhs * rhs,
+        Mnemonic::Divps | Mnemonic::Divss => lhs / rhs,
+        Mnemonic::Sqrtps | Mnemonic::Sqrtss => rhs.sqrt(),
+        Mnemonic::Minps | Mnemonic::Minss | Mnemonic::Maxps | Mnemonic::Maxss => {
+            float_min_max(mnemonic, lhs, rhs)
+        }
+        _ => rhs,
+    }
+}
+
 fn push_u64(state: &mut CpuState, ip: u64, value: u64) -> Result<(), CpuError> {
     let rsp = state.gpr[4];
     let new_rsp = rsp.checked_sub(8).ok_or(CpuError::MemoryOutOfBounds {
@@ -751,18 +815,22 @@ fn shift_gpr_result(
     if count == 0 {
         return Ok(lhs);
     }
-    // OF is architecturally undefined for multi-bit shifts; this bounded
-    // interpreter normalizes it to false for deterministic test behavior.
-    // CF is also undefined for counts >= operand width, so reject those cases.
-    if count >= width {
-        return Err(CpuError::UnsupportedInstruction { ip, mnemonic });
-    }
-
+    // OF is architecturally undefined for multi-bit shifts; normalize it to
+    // false for deterministic behavior. CF is defined for count == width and
+    // undefined above width, where this interpreter normalizes it to false.
     let sign_bit = 1_u64 << (width - 1);
     let (result, carry, overflow) = match mnemonic {
         Mnemonic::Shl => {
-            let carry = ((lhs >> (width - count)) & 1) != 0;
-            let result = lhs.wrapping_shl(u32::from(count)) & mask;
+            let carry = if count <= width {
+                ((lhs >> (width - count)) & 1) != 0
+            } else {
+                false
+            };
+            let result = if count >= width {
+                0
+            } else {
+                lhs.wrapping_shl(u32::from(count)) & mask
+            };
             let overflow = if count == 1 {
                 ((result & sign_bit) != 0) ^ carry
             } else {
@@ -771,15 +839,27 @@ fn shift_gpr_result(
             (result, carry, overflow)
         }
         Mnemonic::Shr => {
-            let carry = ((lhs >> (count - 1)) & 1) != 0;
-            let result = lhs >> count;
+            let carry = if count <= width {
+                ((lhs >> (count - 1)) & 1) != 0
+            } else {
+                false
+            };
+            let result = if count >= width { 0 } else { lhs >> count };
             let overflow = if count == 1 { (lhs & sign_bit) != 0 } else { false };
             (result, carry, overflow)
         }
         Mnemonic::Sar => {
-            let carry = ((lhs >> (count - 1)) & 1) != 0;
             let signed_value = sign_extend(lhs, width) as i64;
-            let result = (signed_value >> count) as u64 & mask;
+            let carry = if count <= width {
+                ((lhs >> (count - 1)) & 1) != 0
+            } else {
+                (lhs & sign_bit) != 0
+            };
+            let result = if count >= width {
+                if (lhs & sign_bit) != 0 { mask } else { 0 }
+            } else {
+                (signed_value >> count) as u64 & mask
+            };
             (result, carry, false)
         }
         _ => return Err(CpuError::UnsupportedInstruction { ip, mnemonic }),
@@ -858,7 +938,7 @@ fn condition(state: &CpuState, mnemonic: Mnemonic) -> Option<bool> {
 /// - 8/16/32/64-bit GPR MOV/ADD/ADC/SUB/SBB/CMP/AND/OR/XOR/TEST/INC/DEC/NEG/NOT/SHL/SHR/SAR/XCHG/XADD/CMPXCHG/BSWAP/BSF/BSR
 /// - Bounded guest-memory GPR MOV from registers/immediates, arithmetic/logic/unary/shift/XCHG
 /// - MOVZX/MOVSX/MOVSXD, one/two/three-operand MUL/IMUL, bounded DIV/IDIV, partial-width LEA and immediate PUSH
-/// - SSE2 XMM MOVDQA (16-byte aligned) / MOVDQU (unaligned), MOVD/MOVQ scalar transfers, packed logic/arithmetic/compare, PMOVMSKB, PUNPCKL/H, PSHUFLW/PSHUFHW/PSHUFD and packed/byte shifts
+/// - SSE2 XMM MOVDQA (16-byte aligned) / MOVDQU (unaligned), MOVD/MOVQ scalar transfers, packed logic/integer arithmetic/compare/shuffle/shift operations, PMOVMSKB, PUNPCKL/H, plus single-precision ADD/SUB/MUL/DIV/SQRT/MIN/MAX (packed and scalar; MXCSR exception state is not modeled)
 /// - CMOVcc (16/32/64-bit GPR destinations), SETcc (8-bit GPR/memory), NOP, JMP/Jcc,
 ///   JRCXZ, LOOP/LOOPE/LOOPNE
 /// - CALL/RET, register/immediate/memory PUSH and register/memory POP, LEAVE using the bounded guest stack
@@ -888,6 +968,63 @@ pub fn execute_x86_64(
         let mnemonic = instruction.mnemonic();
 
         match mnemonic {
+            Mnemonic::Addps
+            | Mnemonic::Subps
+            | Mnemonic::Mulps
+            | Mnemonic::Divps
+            | Mnemonic::Sqrtps
+            | Mnemonic::Minps
+            | Mnemonic::Maxps
+                if instruction.op0_kind() == OpKind::Register =>
+            {
+                let Some(dst) = xmm_index(instruction.op0_register()) else {
+                    return Err(CpuError::UnsupportedInstruction { ip, mnemonic });
+                };
+                let source = read_xmm_operand(&state, &instruction, ip)?;
+                let destination = state.xmm[dst];
+                for lane in 0..4 {
+                    let start = lane * 4;
+                    let lhs = f32::from_bits(u32::from_le_bytes(
+                        destination[start..start + 4]
+                            .try_into()
+                            .expect("fixed packed f32 lane"),
+                    ));
+                    let rhs = f32::from_bits(u32::from_le_bytes(
+                        source[start..start + 4]
+                            .try_into()
+                            .expect("fixed packed f32 lane"),
+                    ));
+                    let result = apply_f32_operation(mnemonic, lhs, rhs).to_bits();
+                    state.xmm[dst][start..start + 4]
+                        .copy_from_slice(&result.to_le_bytes());
+                }
+                state.rip = next_ip;
+            }
+            Mnemonic::Addss
+            | Mnemonic::Subss
+            | Mnemonic::Mulss
+            | Mnemonic::Divss
+            | Mnemonic::Sqrtss
+            | Mnemonic::Minss
+            | Mnemonic::Maxss
+                if instruction.op0_kind() == OpKind::Register =>
+            {
+                let Some(dst) = xmm_index(instruction.op0_register()) else {
+                    return Err(CpuError::UnsupportedInstruction { ip, mnemonic });
+                };
+                let source_bits = read_scalar_f32_source(&state, &instruction, ip)?;
+                let destination_bits = u32::from_le_bytes(
+                    state.xmm[dst][..4]
+                        .try_into()
+                        .expect("fixed scalar destination lane"),
+                );
+                let lhs = f32::from_bits(destination_bits);
+                let rhs = f32::from_bits(source_bits);
+                let result = apply_f32_operation(mnemonic, lhs, rhs).to_bits();
+                state.xmm[dst][..4].copy_from_slice(&result.to_le_bytes());
+                // Scalar SSE operations preserve the upper 96 destination bits.
+                state.rip = next_ip;
+            }
             Mnemonic::Movd | Mnemonic::Movq
                 if instruction.op0_kind() == OpKind::Register
                     && xmm_index(instruction.op0_register()).is_some() =>
@@ -1134,7 +1271,12 @@ pub fn execute_x86_64(
                     return Err(CpuError::UnsupportedInstruction { ip, mnemonic });
                 };
                 let (value, source_width) = read_gpr_source(&state, &instruction, 1, ip)?;
-                if source_width != 16 {
+                let valid_source = match instruction.op_kind(1) {
+                    OpKind::Register => source_width == 32,
+                    OpKind::Memory => source_width == 16,
+                    _ => false,
+                };
+                if !valid_source {
                     return Err(CpuError::UnsupportedInstruction { ip, mnemonic });
                 }
                 let lane = usize::from(instruction.immediate8() & 0x07);
@@ -3680,12 +3822,28 @@ mod tests {
         assert!(result.overflow);
         assert!(!result.carry);
 
-        // A byte shift by 8 has architecturally undefined CF here; the
-        // interpreter rejects it instead of inventing a value.
-        assert!(matches!(
-            execute_x86_64(&[0xC0, 0xE0, 0x08, 0xC3], CpuState::new(), 4),
-            Err(CpuError::UnsupportedInstruction { mnemonic: Mnemonic::Shl, .. })
-        ));
+        // A byte shift by exactly its width yields zero; CF receives bit 0.
+        let mut byte_state = CpuState::new();
+        assert!(byte_state.set_register(Register::AL, 0x81));
+        let byte = execute_x86_64(&[0xC0, 0xE0, 0x08, 0xC3], byte_state, 4).unwrap();
+        assert_eq!(byte.register(Register::AL), Some(0));
+        assert!(byte.carry && byte.zero);
+
+        // Counts greater than the operand width produce the defined result;
+        // the undefined CF value is normalized to false by this interpreter.
+        let mut wide_count_state = CpuState::new();
+        assert!(wide_count_state.set_register(Register::AL, 0x81));
+        let wide_count =
+            execute_x86_64(&[0xC0, 0xE8, 0x09, 0xC3], wide_count_state, 4).unwrap();
+        assert_eq!(wide_count.register(Register::AL), Some(0));
+        assert!(!wide_count.carry && wide_count.zero);
+
+        // SAR by a count larger than the width fills from the sign bit.
+        let mut sar_state = CpuState::new();
+        assert!(sar_state.set_register(Register::AL, 0x81));
+        let sar = execute_x86_64(&[0xC0, 0xF8, 0x09, 0xC3], sar_state, 4).unwrap();
+        assert_eq!(sar.register(Register::AL), Some(0xFF));
+        assert!(sar.carry && sar.sign);
     }
 
     #[test]
@@ -4046,4 +4204,118 @@ mod tests {
         assert!(!result.carry);
         assert!(!result.overflow);
     }
+
+    #[test]
+    fn pinsrw_accepts_r32_and_m16_sources_and_pextrw_zero_extends_r32() {
+        let mut register_state = CpuState::new();
+        assert!(register_state.set_register(Register::RCX, 0xAABB_CCDD));
+        assert!(register_state.set_xmm_register(Register::XMM0, [0x11; 16]));
+        // pinsrw xmm0,ecx,2 ; pextrw ecx,xmm0,2 ; ret
+        let register_result = execute_x86_64(
+            &[0x66, 0x0F, 0xC4, 0xC1, 0x02, 0x66, 0x0F, 0xC5, 0xC1, 0x02, 0xC3],
+            register_state,
+            6,
+        )
+        .unwrap();
+        let mut expected = [0x11; 16];
+        expected[4..6].copy_from_slice(&0xCCDD_u16.to_le_bytes());
+        assert_eq!(register_result.xmm_register(Register::XMM0), Some(expected));
+        assert_eq!(register_result.register(Register::RCX), Some(0xCCDD));
+
+        let mut memory_state = CpuState::new();
+        assert!(memory_state.set_register(Register::RBX, 0x4601));
+        assert!(memory_state.write_memory(0x4601, &0xBEEF_u16.to_le_bytes()));
+        // pinsrw xmm1,word ptr [rbx],3
+        let memory_result =
+            execute_x86_64(&[0x66, 0x0F, 0xC4, 0x0B, 0x03, 0xC3], memory_state, 4).unwrap();
+        let mut expected_memory = [0; 16];
+        expected_memory[6..8].copy_from_slice(&0xBEEF_u16.to_le_bytes());
+        assert_eq!(memory_result.xmm_register(Register::XMM1), Some(expected_memory));
+    }
+
+    #[test]
+    fn sse2_packed_single_precision_arithmetic_and_unary_operations() {
+        let lhs = [1.5_f32, -2.0, 9.0, 16.0];
+        let rhs = [2.0_f32, 4.0, 3.0, -4.0];
+        let cases: [(&[u8], [f32; 4]); 4] = [
+            (&[0x0F, 0x58, 0xC1, 0xC3], [3.5, 2.0, 12.0, 12.0]),
+            (&[0x0F, 0x5C, 0xC1, 0xC3], [-0.5, -6.0, 6.0, 20.0]),
+            (&[0x0F, 0x59, 0xC1, 0xC3], [3.0, -8.0, 27.0, -64.0]),
+            (&[0x0F, 0x5E, 0xC1, 0xC3], [0.75, -0.5, 3.0, -4.0]),
+        ];
+        for (code, expected) in cases {
+            let mut state = CpuState::new();
+            let lhs_bytes: [u8; 16] = lhs
+                .into_iter()
+                .flat_map(f32::to_le_bytes)
+                .collect::<Vec<_>>()
+                .try_into()
+                .unwrap();
+            let rhs_bytes: [u8; 16] = rhs
+                .into_iter()
+                .flat_map(f32::to_le_bytes)
+                .collect::<Vec<_>>()
+                .try_into()
+                .unwrap();
+            assert!(state.set_xmm_register(Register::XMM0, lhs_bytes));
+            assert!(state.set_xmm_register(Register::XMM1, rhs_bytes));
+            let result = execute_x86_64(code, state, 4).unwrap();
+            let output = result.xmm_register(Register::XMM0).unwrap();
+            for lane in 0..4 {
+                let actual = f32::from_le_bytes(output[lane * 4..lane * 4 + 4].try_into().unwrap());
+                assert_eq!(actual, expected[lane]);
+            }
+        }
+
+        let sqrt_source = [4.0_f32, 9.0, 16.0, 25.0];
+        let mut sqrt_state = CpuState::new();
+        let bytes: [u8; 16] = sqrt_source
+            .into_iter()
+            .flat_map(f32::to_le_bytes)
+            .collect::<Vec<_>>()
+            .try_into()
+            .unwrap();
+        assert!(sqrt_state.set_xmm_register(Register::XMM1, bytes));
+        // sqrtps xmm0,xmm1
+        let sqrt =
+            execute_x86_64(&[0x0F, 0x51, 0xC1, 0xC3], sqrt_state, 4).unwrap();
+        let output = sqrt.xmm_register(Register::XMM0).unwrap();
+        let expected = [2.0_f32, 3.0, 4.0, 5.0];
+        for lane in 0..4 {
+            let actual = f32::from_le_bytes(output[lane * 4..lane * 4 + 4].try_into().unwrap());
+            assert_eq!(actual, expected[lane]);
+        }
+    }
+
+    #[test]
+    fn sse2_scalar_single_precision_ops_preserve_upper_xmm_bytes_and_read_memory() {
+        let mut state = CpuState::new();
+        assert!(state.set_register(Register::RBX, 0x4701));
+        assert!(state.write_memory(0x4701, &2.5_f32.to_le_bytes()));
+        let original_upper = [0xA5_u8; 12];
+        let mut initial = [0_u8; 16];
+        initial[..4].copy_from_slice(&1.0_f32.to_le_bytes());
+        initial[4..].copy_from_slice(&original_upper);
+        assert!(state.set_xmm_register(Register::XMM0, initial));
+        // addss xmm0,dword ptr [rbx] ; ret
+        let result = execute_x86_64(&[0xF3, 0x0F, 0x58, 0x03, 0xC3], state, 4).unwrap();
+        let output = result.xmm_register(Register::XMM0).unwrap();
+        assert_eq!(f32::from_le_bytes(output[..4].try_into().unwrap()), 3.5);
+        assert_eq!(&output[4..], &original_upper);
+
+        let mut min_state = CpuState::new();
+        let mut lhs = [0_u8; 16];
+        lhs[..4].copy_from_slice(&f32::NAN.to_le_bytes());
+        assert!(min_state.set_xmm_register(Register::XMM0, lhs));
+        let mut rhs = [0_u8; 16];
+        rhs[..4].copy_from_slice(&4.0_f32.to_le_bytes());
+        assert!(min_state.set_xmm_register(Register::XMM1, rhs));
+        // minss xmm0,xmm1 selects the source when either operand is NaN.
+        let min = execute_x86_64(&[0xF3, 0x0F, 0x5D, 0xC1, 0xC3], min_state, 4).unwrap();
+        assert_eq!(
+            f32::from_le_bytes(min.xmm_register(Register::XMM0).unwrap()[..4].try_into().unwrap()),
+            4.0
+        );
+    }
+
 }
