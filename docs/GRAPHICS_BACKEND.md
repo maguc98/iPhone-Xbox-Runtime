@@ -45,14 +45,16 @@ uncompressed formats represented by `TextureFormat` and maps the portable usage
 flags to Metal usage flags. Buffers use shared storage mode to make later CPU
 upload work possible on iOS.
 
-The backend currently does **not** create a command queue, submit command
-buffers, perform texture uploads, render a drawable, compile shaders, translate
-DXIL, or provide a test scene. The portable `GraphicsDevice` can wrap the native
+The backend now owns an `MTLCommandQueue` and exposes a synchronous empty
+command-buffer submission smoke test. This verifies the minimal queue/submit/wait
+path when run on-device, but it does not render anything. The backend currently
+does **not** perform texture uploads, render a drawable, compile shaders,
+translate DXIL, or provide a test scene. The portable `GraphicsDevice` can wrap the native
 backend so its logical allocation estimates remain reserved for the resource
 lifetime. Metal's actual allocation sizes and driver overhead are still not
 measured.
 
-The next milestone is command queue/command buffer support, followed by a
-self-authored clear/triangle test scene. The adapter must be validated by
+The next milestone is a self-authored clear/triangle test scene, followed by
+texture upload and shader pipeline experiments. The adapter must be validated by
 compiling both iOS device and simulator targets, and ultimately by running on
 real A14 hardware.
