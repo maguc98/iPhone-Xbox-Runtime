@@ -6,7 +6,11 @@ use core::ptr;
 use ixr_core::{Runtime, RuntimeConfig};
 
 #[cfg(target_os = "ios")]
-use ixr_graphics::{GraphicsDevice, MetalBackend};
+use ixr_graphics::{
+    BufferDescriptor, BufferUsage, BudgetedBuffer, BudgetedTexture, GraphicsDevice,
+    MetalBackend, MetalBuffer, MetalTexture, TextureDescriptor, TextureFormat,
+    TextureUsage,
+};
 
 #[unsafe(no_mangle)]
 pub extern "C" fn ixr_ffi_abi_version() -> u32 { 1 }
@@ -152,12 +156,22 @@ mod tests {
     }
 }
 
+/// Retained diagnostic allocations used to prove persistent GPU resource
+/// accounting and explicit release. Payload sizes are estimates, not driver metrics.
+#[cfg(target_os = "ios")]
+struct RuntimeGpuProbeResources {
+    texture: BudgetedTexture<MetalTexture>,
+    buffer: BudgetedBuffer<MetalBuffer>,
+}
+
 /// Persistent controller handle used by the iOS UI. This is a lifecycle shell,
 /// not a game execution engine.
 pub struct IXRRuntimeHandle {
     runtime: Runtime,
     #[cfg(target_os = "ios")]
     graphics: Option<GraphicsDevice<MetalBackend>>,
+    #[cfg(target_os = "ios")]
+    gpu_probe_resources: Option<RuntimeGpuProbeResources>,
 }
 
 #[unsafe(no_mangle)]
@@ -166,6 +180,8 @@ pub extern "C" fn ixr_runtime_create() -> *mut IXRRuntimeHandle {
         runtime: Runtime::new(RuntimeConfig::conservative_mobile()),
         #[cfg(target_os = "ios")]
         graphics: None,
+        #[cfg(target_os = "ios")]
+        gpu_probe_resources: None,
     }))
 }
 
@@ -221,9 +237,13 @@ pub extern "C" fn ixr_runtime_start(handle: *mut IXRRuntimeHandle, message_out: 
 pub extern "C" fn ixr_runtime_stop(handle: *mut IXRRuntimeHandle, message_out: *mut c_char, message_capacity: usize) -> i32 {
     if handle.is_null() { write_message(message_out, message_capacity, "Runtime handle is null"); return 2; }
     let controller = unsafe { &mut *handle };
-    // Drop the platform backend before Runtime releases the shared budget.
+    // Release retained GPU objects before dropping the backend and before
+    // Runtime releases the shared budget.
     #[cfg(target_os = "ios")]
-    { controller.graphics = None; }
+    {
+        controller.gpu_probe_resources = None;
+        controller.graphics = None;
+    }
     if matches!(controller.runtime.status().state, ixr_core::RuntimeState::Running | ixr_core::RuntimeState::Ready) {
         if let Err(error) = controller.runtime.stop() {
             write_message(message_out, message_capacity, &format!("Runtime stop failed: {error}")); return 2;
@@ -292,6 +312,144 @@ pub extern "C" fn ixr_runtime_metal_diagnostic(
     #[cfg(not(target_os = "ios"))]
     {
         write_message(message_out, message_capacity, "Runtime-owned Metal diagnostic is iOS-only");
+        3
+    }
+}
+
+/// Allocates retained Metal probe resources and charges their estimated
+/// payloads to the persistent Runtime memory budget. Call from a background thread.
+#[unsafe(no_mangle)]
+pub extern "C" fn ixr_runtime_gpu_resources_allocate(
+    handle: *mut IXRRuntimeHandle,
+    message_out: *mut c_char,
+    message_capacity: usize,
+) -> i32 {
+    if handle.is_null() {
+        write_message(message_out, message_capacity, "Runtime handle is null");
+        return 2;
+    }
+    let controller = unsafe { &mut *handle };
+
+    #[cfg(target_os = "ios")]
+    {
+        let Some(graphics) = controller.graphics.as_ref() else {
+            write_message(message_out, message_capacity, "Metal backend is not attached; start Runtime first");
+            return 1;
+        };
+        if let Some(resources) = controller.gpu_probe_resources.as_ref() {
+            let budget = graphics.budget();
+            write_message(
+                message_out,
+                message_capacity,
+                &format!(
+                    "GPU probe resources already retained | texture={} bytes | buffer={} bytes | budget_used={} | budget_peak={}",
+                    resources.texture.size_bytes(),
+                    resources.buffer.size_bytes(),
+                    budget.used_bytes(),
+                    budget.peak_bytes()
+                ),
+            );
+            return 0;
+        }
+
+        let (resources, used_before, used_after, peak, limit, payload_bytes) = {
+            let budget = graphics.budget();
+            let used_before = budget.used_bytes();
+            let texture = match graphics.create_texture(TextureDescriptor {
+                width: 256,
+                height: 256,
+                mip_levels: 1,
+                array_length: 1,
+                format: TextureFormat::Rgba8Unorm,
+                usage: TextureUsage::Sampled,
+            }) {
+                Ok(resource) => resource,
+                Err(error) => {
+                    write_message(message_out, message_capacity, &format!("GPU texture allocation failed: {error}"));
+                    return 2;
+                }
+            };
+            let buffer = match graphics.create_buffer(BufferDescriptor {
+                length: 64 * 1024,
+                usage: BufferUsage::Storage,
+            }) {
+                Ok(resource) => resource,
+                Err(error) => {
+                    // The local texture is dropped here, returning its reservation.
+                    write_message(message_out, message_capacity, &format!("GPU buffer allocation failed; texture reservation rolled back: {error}"));
+                    return 2;
+                }
+            };
+            let payload_bytes = texture.size_bytes() + buffer.size_bytes();
+            let used_after = budget.used_bytes();
+            (
+                RuntimeGpuProbeResources { texture, buffer },
+                used_before,
+                used_after,
+                budget.peak_bytes(),
+                budget.limit_bytes(),
+                payload_bytes,
+            )
+        };
+        controller.gpu_probe_resources = Some(resources);
+        write_message(
+            message_out,
+            message_capacity,
+            &format!(
+                "GPU resources RETAINED | texture=256x256 RGBA8 (262144 bytes) | storage_buffer=65536 bytes | payload_reserved={} | budget_limit={} | used_before={} | used_after={} | peak={} | driver_private_overhead=not_measured",
+                payload_bytes, limit, used_before, used_after, peak
+            ),
+        );
+        0
+    }
+
+    #[cfg(not(target_os = "ios"))]
+    {
+        let _ = controller;
+        write_message(message_out, message_capacity, "Persistent Metal GPU resources are iOS-only");
+        3
+    }
+}
+
+/// Releases the retained Metal probe resources and returns their reservations
+/// to the Runtime-wide memory budget. Call from a background thread.
+#[unsafe(no_mangle)]
+pub extern "C" fn ixr_runtime_gpu_resources_release(
+    handle: *mut IXRRuntimeHandle,
+    message_out: *mut c_char,
+    message_capacity: usize,
+) -> i32 {
+    if handle.is_null() {
+        write_message(message_out, message_capacity, "Runtime handle is null");
+        return 2;
+    }
+    let controller = unsafe { &mut *handle };
+
+    #[cfg(target_os = "ios")]
+    {
+        let released_bytes = controller
+            .gpu_probe_resources
+            .take()
+            .map(|resources| resources.texture.size_bytes() + resources.buffer.size_bytes())
+            .unwrap_or(0);
+        let budget = controller.graphics.as_ref().map(|graphics| graphics.budget());
+        let used_after = budget.map(|value| value.used_bytes()).unwrap_or(0);
+        let peak = budget.map(|value| value.peak_bytes()).unwrap_or(0);
+        write_message(
+            message_out,
+            message_capacity,
+            &format!(
+                "GPU resources RELEASED | payload_released={} | budget_used_after={} | peak={}",
+                released_bytes, used_after, peak
+            ),
+        );
+        0
+    }
+
+    #[cfg(not(target_os = "ios"))]
+    {
+        let _ = controller;
+        write_message(message_out, message_capacity, "Persistent Metal GPU resources are iOS-only");
         3
     }
 }
