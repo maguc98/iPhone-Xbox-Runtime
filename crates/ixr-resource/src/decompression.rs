@@ -257,7 +257,7 @@ mod tests {
     fn rejects_size_addition_overflow_before_reserving() {
         let budget = MemoryBudget::new(usize::MAX);
         let result = DecompressionWorkspace::try_new(&budget, usize::MAX, 1);
-        assert_eq!(result, Err(WorkspaceError::SizeOverflow));
+        assert!(matches!(result, Err(WorkspaceError::SizeOverflow)));
         assert_eq!(budget.used_bytes(), 0);
     }
 }
