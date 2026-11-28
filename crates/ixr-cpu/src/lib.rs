@@ -621,6 +621,61 @@ fn set_add_flags_width(state: &mut CpuState, lhs: u64, rhs: u64, result: u64, wi
     state.overflow = (!(lhs ^ rhs) & (lhs ^ result) & sign_bit) != 0;
 }
 
+fn set_adc_flags_width(
+    state: &mut CpuState,
+    lhs: u64,
+    rhs: u64,
+    carry_in: bool,
+    result: u64,
+    width: u8,
+) {
+    let mask = width_mask(width);
+    let sign_bit = 1_u64 << (width - 1);
+    let lhs = lhs & mask;
+    let rhs = rhs & mask;
+    let result = result & mask;
+    let carry_value = u128::from(carry_in);
+    let full_sum = u128::from(lhs) + u128::from(rhs) + carry_value;
+    let signed_lhs = sign_extend(lhs, width) as i64 as i128;
+    let signed_rhs = sign_extend(rhs, width) as i64 as i128;
+    let signed_sum = signed_lhs + signed_rhs + i128::from(carry_in);
+    let min = -(1_i128 << (width - 1));
+    let max = (1_i128 << (width - 1)) - 1;
+
+    state.zero = result == 0;
+    state.sign = (result & sign_bit) != 0;
+    state.parity = (result as u8).count_ones().is_multiple_of(2);
+    state.carry = full_sum > u128::from(mask);
+    state.overflow = signed_sum < min || signed_sum > max;
+}
+
+fn set_sbb_flags_width(
+    state: &mut CpuState,
+    lhs: u64,
+    rhs: u64,
+    borrow_in: bool,
+    result: u64,
+    width: u8,
+) {
+    let mask = width_mask(width);
+    let sign_bit = 1_u64 << (width - 1);
+    let lhs = lhs & mask;
+    let rhs = rhs & mask;
+    let result = result & mask;
+    let subtrahend = u128::from(rhs) + u128::from(borrow_in);
+    let signed_lhs = sign_extend(lhs, width) as i64 as i128;
+    let signed_rhs = sign_extend(rhs, width) as i64 as i128;
+    let signed_difference = signed_lhs - signed_rhs - i128::from(borrow_in);
+    let min = -(1_i128 << (width - 1));
+    let max = (1_i128 << (width - 1)) - 1;
+
+    state.zero = result == 0;
+    state.sign = (result & sign_bit) != 0;
+    state.parity = (result as u8).count_ones().is_multiple_of(2);
+    state.carry = u128::from(lhs) < subtrahend;
+    state.overflow = signed_difference < min || signed_difference > max;
+}
+
 fn set_logic_flags_width(state: &mut CpuState, result: u64, width: u8) {
     let result = result & width_mask(width);
     state.zero = result == 0;
@@ -1014,7 +1069,9 @@ pub fn execute_x86_64(
                 state.rip = next_ip;
             }
             Mnemonic::Add
+            | Mnemonic::Adc
             | Mnemonic::Sub
+            | Mnemonic::Sbb
             | Mnemonic::Cmp
             | Mnemonic::And
             | Mnemonic::Or
@@ -1037,6 +1094,18 @@ pub fn execute_x86_64(
                     Mnemonic::Add => {
                         let result = lhs.wrapping_add(rhs) & mask;
                         set_add_flags_width(&mut state, lhs, rhs, result, width);
+                        result
+                    }
+                    Mnemonic::Adc => {
+                        let carry_in = state.carry;
+                        let result = (u128::from(lhs) + u128::from(rhs) + u128::from(carry_in)) as u64 & mask;
+                        set_adc_flags_width(&mut state, lhs, rhs, carry_in, result, width);
+                        result
+                    }
+                    Mnemonic::Sbb => {
+                        let borrow_in = state.carry;
+                        let result = lhs.wrapping_sub(rhs).wrapping_sub(u64::from(borrow_in)) & mask;
+                        set_sbb_flags_width(&mut state, lhs, rhs, borrow_in, result, width);
                         result
                     }
                     Mnemonic::Sub | Mnemonic::Cmp => {
@@ -1192,7 +1261,7 @@ pub fn execute_x86_64(
                 write_gpr_register(&mut state, instruction.op0_register(), result);
                 state.rip = next_ip;
             }
-            Mnemonic::Add | Mnemonic::Sub | Mnemonic::Cmp
+            Mnemonic::Add | Mnemonic::Adc | Mnemonic::Sub | Mnemonic::Sbb | Mnemonic::Cmp
                 if instruction.op0_kind() == OpKind::Register =>
             {
                 let Some(dst) = gpr_slice(instruction.op0_register()) else {
@@ -1204,14 +1273,30 @@ pub fn execute_x86_64(
                 let Some(rhs) = read_gpr_operand(&state, &instruction, 1, dst.width) else {
                     return Err(CpuError::UnsupportedInstruction { ip, mnemonic });
                 };
-                let result = if mnemonic == Mnemonic::Add {
-                    let result = lhs.wrapping_add(rhs) & dst.mask();
-                    set_add_flags_width(&mut state, lhs, rhs, result, dst.width);
-                    result
-                } else {
-                    let result = lhs.wrapping_sub(rhs) & dst.mask();
-                    set_sub_flags_width(&mut state, lhs, rhs, result, dst.width);
-                    result
+                let result = match mnemonic {
+                    Mnemonic::Add => {
+                        let result = lhs.wrapping_add(rhs) & dst.mask();
+                        set_add_flags_width(&mut state, lhs, rhs, result, dst.width);
+                        result
+                    }
+                    Mnemonic::Adc => {
+                        let carry_in = state.carry;
+                        let result = (u128::from(lhs) + u128::from(rhs) + u128::from(carry_in)) as u64 & dst.mask();
+                        set_adc_flags_width(&mut state, lhs, rhs, carry_in, result, dst.width);
+                        result
+                    }
+                    Mnemonic::Sub | Mnemonic::Cmp => {
+                        let result = lhs.wrapping_sub(rhs) & dst.mask();
+                        set_sub_flags_width(&mut state, lhs, rhs, result, dst.width);
+                        result
+                    }
+                    Mnemonic::Sbb => {
+                        let borrow_in = state.carry;
+                        let result = lhs.wrapping_sub(rhs).wrapping_sub(u64::from(borrow_in)) & dst.mask();
+                        set_sbb_flags_width(&mut state, lhs, rhs, borrow_in, result, dst.width);
+                        result
+                    }
+                    _ => unreachable!(),
                 };
                 if mnemonic != Mnemonic::Cmp {
                     write_gpr_register(&mut state, instruction.op0_register(), result);
