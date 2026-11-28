@@ -10,6 +10,7 @@ struct ProbeView: View {
     @State private var running = false
     @State private var runtimeStarted = false
     @State private var retainedResourceSets = 0
+    @State private var cacheProbeCompleted = false
     @State private var runtimeHandle: OpaquePointer?
 
     var body: some View {
@@ -57,6 +58,15 @@ struct ProbeView: View {
                 }
                 .buttonStyle(.bordered)
                 .disabled(running || !runtimeStarted || runtimeHandle == nil)
+
+                Button {
+                    runFileCacheProbe()
+                } label: {
+                    Label("Run File Cache Probe", systemImage: "doc.text.magnifyingglass")
+                        .frame(maxWidth: .infinity).padding()
+                }
+                .buttonStyle(.bordered)
+                .disabled(running || !runtimeStarted || cacheProbeCompleted || runtimeHandle == nil)
 
                 Button {
                     runGpuResourceAction(allocate: true, setCount: 1)
@@ -132,7 +142,99 @@ struct ProbeView: View {
                 runtimeHandle = nil
                 runtimeStarted = false
                 retainedResourceSets = 0
+                cacheProbeCompleted = false
                 report = "Stop status: \(status)\n\(text)\nRuntime handle destroyed; next start will create a fresh Runtime."
+                running = false
+            }
+        }
+    }
+
+    private func runFileCacheProbe() {
+        guard let handle = runtimeHandle, runtimeStarted else {
+            report = "Start Runtime before running the file cache probe."
+            return
+        }
+
+        // Self-authored IXRP v1 fixture: one resource (ID 7) containing UTF-8 test bytes.
+        let payload = Array("IXR file cache probe".utf8)
+        var package = Data()
+        package.append(contentsOf: [0x49, 0x58, 0x52, 0x50]) // IXRP magic
+
+        func appendLittleEndian<T: FixedWidthInteger>(_ value: T, to data: inout Data) {
+            var littleEndian = value.littleEndian
+            withUnsafeBytes(of: &littleEndian) { data.append(contentsOf: $0) }
+        }
+
+        appendLittleEndian(UInt16(1), to: &package) // version
+        appendLittleEndian(UInt16(0), to: &package) // reserved
+        appendLittleEndian(UInt32(1), to: &package) // resource count
+        appendLittleEndian(UInt32(16), to: &package) // index offset
+        appendLittleEndian(UInt64(7), to: &package) // resource ID
+        appendLittleEndian(UInt64(40), to: &package) // payload offset
+        appendLittleEndian(UInt64(payload.count), to: &package)
+        package.append(contentsOf: payload)
+
+        let packageURL = FileManager.default.temporaryDirectory
+            .appendingPathComponent("ixr-cache-probe-\\(UUID().uuidString).ixrp")
+        do {
+            try package.write(to: packageURL, options: .atomic)
+        } catch {
+            report = "Could not create IXRP probe package: \\(error)"
+            return
+        }
+
+        running = true
+        report = "Opening self-authored IXRP package and reading the same range twice…"
+        DispatchQueue.global(qos: .userInitiated).async {
+            var packageIndex: UInt32 = UInt32.max
+            var message = [CChar](repeating: 0, count: 1024)
+            let openStatus = withUnsafeMutablePointer(to: &packageIndex) { indexPointer in
+                packageURL.path.withCString { pathPointer in
+                    message.withUnsafeMutableBufferPointer { messagePointer in
+                        ixr_runtime_open_package(
+                            handle,
+                            pathPointer,
+                            indexPointer,
+                            messagePointer.baseAddress!,
+                            messagePointer.count
+                        )
+                    }
+                }
+            }
+            var lines = ["Open status: \\(openStatus)", String(cString: message)]
+            var successful = openStatus == 0
+
+            if successful {
+                for pass in 1...2 {
+                    var output = [UInt8](repeating: 0, count: payload.count)
+                    var readMessage = [CChar](repeating: 0, count: 1024)
+                    let status = output.withUnsafeMutableBufferPointer { outputPointer in
+                        readMessage.withUnsafeMutableBufferPointer { messagePointer in
+                            ixr_runtime_read_resource_range(
+                                handle,
+                                packageIndex,
+                                7,
+                                0,
+                                outputPointer.baseAddress!,
+                                outputPointer.count,
+                                messagePointer.baseAddress!,
+                                messagePointer.count
+                            )
+                        }
+                    }
+                    let text = String(cString: readMessage)
+                    let value = String(decoding: output, as: UTF8.self)
+                    lines.append("Read #\\(pass): status=\\(status) | \\(text) | data=\\(value)")
+                    if status != 0 {
+                        successful = false
+                        break
+                    }
+                }
+            }
+
+            DispatchQueue.main.async {
+                report = lines.joined(separator: "\\n")
+                cacheProbeCompleted = successful
                 running = false
             }
         }
