@@ -25,6 +25,7 @@ pub enum CpuError {
     MissingReturn,
     InvalidBranchTarget { ip: u64, target: u64 },
     MemoryOutOfBounds { ip: u64, address: u64, size: usize },
+    MemoryMisaligned { ip: u64, address: u64, alignment: usize },
     DivideByZero { ip: u64 },
     DivideOverflow { ip: u64 },
 }
@@ -43,6 +44,9 @@ impl std::fmt::Display for CpuError {
             }
             Self::MemoryOutOfBounds { ip, address, size } => {
                 write!(f, "x86 memory access {address:#x}+{size} out of bounds at {ip:#x}")
+            }
+            Self::MemoryMisaligned { ip, address, alignment } => {
+                write!(f, "x86 memory access {address:#x} is not aligned to {alignment} at {ip:#x}")
             }
             Self::DivideByZero { ip } => write!(f, "x86 division by zero at {ip:#x}"),
             Self::DivideOverflow { ip } => write!(f, "x86 division quotient overflow at {ip:#x}"),
@@ -453,6 +457,19 @@ fn memory_address(
         );
     }
 
+    Ok(address)
+}
+
+fn aligned_memory_address(
+    state: &CpuState,
+    instruction: &iced_x86::Instruction,
+    ip: u64,
+    alignment: usize,
+) -> Result<u64, CpuError> {
+    let address = memory_address(state, instruction, ip)?;
+    if address % alignment as u64 != 0 {
+        return Err(CpuError::MemoryMisaligned { ip, address, alignment });
+    }
     Ok(address)
 }
 
@@ -871,6 +888,48 @@ pub fn execute_x86_64(
         let mnemonic = instruction.mnemonic();
 
         match mnemonic {
+            Mnemonic::Movdqa
+                if instruction.op0_kind() == OpKind::Register
+                    && instruction.op1_kind() == OpKind::Register =>
+            {
+                let Some(dst) = xmm_index(instruction.op0_register()) else {
+                    return Err(CpuError::UnsupportedInstruction { ip, mnemonic });
+                };
+                let Some(src) = xmm_index(instruction.op1_register()) else {
+                    return Err(CpuError::UnsupportedInstruction { ip, mnemonic });
+                };
+                state.xmm[dst] = state.xmm[src];
+                state.rip = next_ip;
+            }
+            Mnemonic::Movdqa
+                if instruction.op0_kind() == OpKind::Register
+                    && instruction.op1_kind() == OpKind::Memory =>
+            {
+                if instruction.memory_size().size() != 16 {
+                    return Err(CpuError::UnsupportedInstruction { ip, mnemonic });
+                }
+                let Some(dst) = xmm_index(instruction.op0_register()) else {
+                    return Err(CpuError::UnsupportedInstruction { ip, mnemonic });
+                };
+                let address = aligned_memory_address(&state, &instruction, ip, 16)?;
+                state.xmm[dst] = load_xmm_memory(&state, ip, address)?;
+                state.rip = next_ip;
+            }
+            Mnemonic::Movdqa
+                if instruction.op0_kind() == OpKind::Memory
+                    && instruction.op1_kind() == OpKind::Register =>
+            {
+                if instruction.memory_size().size() != 16 {
+                    return Err(CpuError::UnsupportedInstruction { ip, mnemonic });
+                }
+                let Some(src) = xmm_index(instruction.op1_register()) else {
+                    return Err(CpuError::UnsupportedInstruction { ip, mnemonic });
+                };
+                let address = aligned_memory_address(&state, &instruction, ip, 16)?;
+                let value = state.xmm[src];
+                store_xmm_memory(&mut state, ip, address, &value)?;
+                state.rip = next_ip;
+            }
             Mnemonic::Movdqu
                 if instruction.op0_kind() == OpKind::Register
                     && instruction.op1_kind() == OpKind::Register
