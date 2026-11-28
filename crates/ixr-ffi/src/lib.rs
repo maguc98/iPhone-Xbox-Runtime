@@ -1,8 +1,9 @@
 //! Minimal C ABI boundary for the iOS IXR runtime.
-//! Diagnostic-only: this does not run game code.
+//! Diagnostics validate bootstrap and platform graphics; no game code is executed.
 
 use core::ffi::c_char;
 use core::ptr;
+use ixr_core::{Runtime, RuntimeConfig};
 
 #[cfg(target_os = "ios")]
 use ixr_graphics::MetalBackend;
@@ -13,21 +14,70 @@ pub extern "C" fn ixr_ffi_abi_version() -> u32 { 1 }
 #[unsafe(no_mangle)]
 pub extern "C" fn ixr_ffi_ping() -> u32 { 0x49585231 }
 
-/// Run Rust-owned Metal validation on iOS. Call from a background thread.
-/// Returns 0 success, 1 Metal/device unavailable, 2 diagnostic/render error, 3 non-iOS.
+fn write_message(out: *mut c_char, capacity: usize, message: &str) {
+    if out.is_null() || capacity == 0 { return; }
+    let bytes = message.as_bytes();
+    let copy_len = bytes.len().min(capacity.saturating_sub(1));
+    // Caller guarantees a writable buffer of the stated capacity.
+    unsafe {
+        ptr::copy_nonoverlapping(bytes.as_ptr(), out.cast::<u8>(), copy_len);
+        *out.add(copy_len) = 0;
+    }
+}
+
+/// Runs a complete bootstrap-to-start smoke test.
+/// Returns 0 success, 1 graphics unavailable, 2 bootstrap/runtime error, 3 non-iOS.
 #[unsafe(no_mangle)]
-pub extern "C" fn ixr_metal_diagnostic(message_out: *mut c_char, message_capacity: usize) -> i32 {
-    fn write_message(out: *mut c_char, capacity: usize, message: &str) {
-        if out.is_null() || capacity == 0 { return; }
-        let bytes = message.as_bytes();
-        let copy_len = bytes.len().min(capacity.saturating_sub(1));
-        // Caller guarantees a writable buffer of the stated capacity.
-        unsafe {
-            ptr::copy_nonoverlapping(bytes.as_ptr(), out.cast::<u8>(), copy_len);
-            *out.add(copy_len) = 0;
-        }
+pub extern "C" fn ixr_runtime_smoke_test(message_out: *mut c_char, message_capacity: usize) -> i32 {
+    let mut runtime = Runtime::new(RuntimeConfig::conservative_mobile());
+    if let Err(error) = runtime.bootstrap() {
+        write_message(message_out, message_capacity, &format!("Runtime bootstrap FAILED: {error}"));
+        return 2;
     }
 
+    let bootstrap_status = runtime.status();
+    let bootstrap_report = format!(
+        "Bootstrap: PASS | state={:?} | memory={} | resources={} | cpu={} | graphics={}",
+        bootstrap_status.state, bootstrap_status.memory_ready, bootstrap_status.resources_ready,
+        bootstrap_status.cpu_ready, bootstrap_status.graphics_ready
+    );
+
+    #[cfg(target_os = "ios")]
+    {
+        let backend = match MetalBackend::new() {
+            Ok(backend) => backend,
+            Err(error) => {
+                write_message(message_out, message_capacity, &format!("{bootstrap_report}\nMetal: FAILED | {error}"));
+                let _ = runtime.stop();
+                return 1;
+            }
+        };
+        if let Err(error) = runtime.mark_graphics_ready().and_then(|_| runtime.start()) {
+            write_message(message_out, message_capacity, &format!("{bootstrap_report}\nMetal: READY | device={}\nRuntime start: FAILED | {error}", backend.name()));
+            let _ = runtime.stop();
+            return 2;
+        }
+        let status = runtime.status();
+        let report = format!(
+            "{bootstrap_report}\nMetal: READY | device={}\nRuntime start: PASS | state={:?}\nGame execution: NOT IMPLEMENTED",
+            backend.name(), status.state
+        );
+        let _ = runtime.stop();
+        write_message(message_out, message_capacity, &report);
+        0
+    }
+
+    #[cfg(not(target_os = "ios"))]
+    {
+        write_message(message_out, message_capacity, &format!("{bootstrap_report}\nGraphics: iOS-only smoke test\nRuntime start: NOT RUN"));
+        let _ = runtime.stop();
+        3
+    }
+}
+
+/// Rust-owned Metal render/readback validation. Call from a background thread.
+#[unsafe(no_mangle)]
+pub extern "C" fn ixr_metal_diagnostic(message_out: *mut c_char, message_capacity: usize) -> i32 {
     #[cfg(target_os = "ios")]
     {
         let backend = match MetalBackend::new() {
@@ -86,5 +136,18 @@ mod tests {
         let mut zero_capacity = [0_i8; 1];
         assert_eq!(ixr_metal_diagnostic(zero_capacity.as_mut_ptr(), 0), 3);
         assert_eq!(zero_capacity[0], 0);
+    }
+
+    #[test]
+    fn runtime_smoke_test_bootstraps_on_non_ios_and_reports_platform_limit() {
+        let mut buffer = [0_i8; 256];
+        let status = ixr_runtime_smoke_test(buffer.as_mut_ptr(), buffer.len());
+        assert_eq!(status, 3);
+        let message = unsafe { core::ffi::CStr::from_ptr(buffer.as_ptr()) }.to_str().unwrap();
+        assert!(message.contains("Bootstrap: PASS"));
+        assert!(message.contains("memory=true"));
+        assert!(message.contains("resources=true"));
+        assert!(message.contains("cpu=true"));
+        assert!(message.contains("iOS-only"));
     }
 }
