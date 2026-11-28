@@ -2173,6 +2173,76 @@ mod tests {
     }
 
     #[test]
+    fn packed_integer_add_sub_support_all_sse2_lane_widths() {
+        let lhs = [0xFF_u8; 16];
+        let rhs = [0x01_u8; 16];
+        for (opcode, lane_width, is_add) in [
+            (0xFC_u8, 1_usize, true),
+            (0xFD, 2, true),
+            (0xFE, 4, true),
+            (0xD4, 8, true),
+            (0xF8, 1, false),
+            (0xF9, 2, false),
+            (0xFA, 4, false),
+            (0xFB, 8, false),
+        ] {
+            let mut state = CpuState::new();
+            assert!(state.set_xmm_register(Register::XMM0, lhs));
+            assert!(state.set_xmm_register(Register::XMM1, rhs));
+            let code = [0x66, 0x0F, opcode, 0xC1, 0xC3];
+            let result = execute_x86_64(&code, state, 4).unwrap();
+            let output = result.xmm_register(Register::XMM0).unwrap();
+            let expected: [u8; 16] = core::array::from_fn(|index| {
+                let lane_start = (index / lane_width) * lane_width;
+                let lane_end = lane_start + lane_width;
+                let mut left_value = 0_u64;
+                let mut right_value = 0_u64;
+                for byte in 0..lane_width {
+                    left_value |= u64::from(lhs[lane_start + byte]) << (byte * 8);
+                    right_value |= u64::from(rhs[lane_start + byte]) << (byte * 8);
+                }
+                let bits = lane_width * 8;
+                let mask = if bits == 64 { u64::MAX } else { (1_u64 << bits) - 1 };
+                let lane_result = if is_add {
+                    left_value.wrapping_add(right_value) & mask
+                } else {
+                    left_value.wrapping_sub(right_value) & mask
+                };
+                ((lane_result >> ((index - lane_start) * 8)) & 0xFF) as u8
+            });
+            assert_eq!(output, expected, "opcode {opcode:#04x}");
+        }
+    }
+
+    #[test]
+    fn packed_bitwise_sse2_operations_support_register_and_memory_sources() {
+        let lhs = [0xAA_u8; 16];
+        let rhs = [0x55_u8; 16];
+        for (opcode, expected) in [
+            (0xDB_u8, [0x00_u8; 16]), // pand
+            (0xEB, [0xFF_u8; 16]),     // por
+            (0xDF, [0x55_u8; 16]),     // pandn = !lhs & rhs
+            (0xEF, [0xFF_u8; 16]),     // pxor
+        ] {
+            let mut state = CpuState::new();
+            assert!(state.set_xmm_register(Register::XMM0, lhs));
+            assert!(state.set_xmm_register(Register::XMM1, rhs));
+            let code = [0x66, 0x0F, opcode, 0xC1, 0xC3];
+            let result = execute_x86_64(&code, state, 4).unwrap();
+            assert_eq!(result.xmm_register(Register::XMM0), Some(expected));
+        }
+
+        let mut memory_state = CpuState::new();
+        assert!(memory_state.set_register(Register::RBX, 0x3601));
+        assert!(memory_state.set_xmm_register(Register::XMM0, lhs));
+        assert!(memory_state.write_memory(0x3601, &rhs));
+        // pandn xmm0,[rbx]
+        let memory =
+            execute_x86_64(&[0x66, 0x0F, 0xDF, 0x03, 0xC3], memory_state, 4).unwrap();
+        assert_eq!(memory.xmm_register(Register::XMM0), Some([0x55_u8; 16]));
+    }
+
+    #[test]
     fn paddq_adds_two_independent_64bit_lanes() {
         let mut state = CpuState::new();
         assert!(state.set_register(Register::RBX, 0x2000));
