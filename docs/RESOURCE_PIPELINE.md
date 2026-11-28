@@ -56,12 +56,6 @@ The IXRP prototype is a research package and is not an adapter for the upstream 
 
 ## Decompression buffer contract
 
-The generic workspace is codec-neutral. The caller provides a validated compressed-input capacity and a validated upper bound for decoded output. The workspace charges the sum to the shared `MemoryBudget` before allocating buffers. A decoder callback receives only the valid input prefix and a fixed output slice, and its reported output length is checked before a result slice is returned.
-
-The workspace does not yet implement BCPack, zlib, XMA or the game's native archive decoder. Codec implementations must not allocate hidden scratch buffers if they are expected to stay within this accounting scheme. Allocation-capacity slack and process RSS are not fully represented by requested-size accounting.
-
-## Decompression buffer contract
-
 The generic workspace is codec-neutral. The caller supplies a validated compressed-input capacity and a validated upper bound for decoded output. Their sum is reserved from the shared `MemoryBudget` before either allocation. A decoder callback receives only the valid input prefix and a fixed output slice; its reported output length is checked before a result slice is returned. Reused output buffers are cleared before each decode so stale bytes are not exposed.
 
 A self-authored test fixture verifies the full PackageReader-to-workspace-to-decoder path using a tiny run-length test codec. This validates buffer wiring only; it is not an implementation of BCPack, zlib, XMA or the game's native archive decoder. Codec implementations must not allocate hidden scratch buffers if they are expected to stay within this accounting scheme. Requested-size accounting does not cover allocator capacity slack or full process RSS.
