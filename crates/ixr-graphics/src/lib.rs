@@ -7,7 +7,9 @@ pub use resources::*;
 pub mod metal_backend;
 
 #[cfg(target_os = "ios")]
-pub use metal_backend::{MetalBackend, MetalBuffer, MetalTexture};
+pub use metal_backend::{
+    MetalBackend, MetalBuffer, MetalTexture, MetalTextureReadback, MetalTriangleValidation,
+};
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum RendererState {
