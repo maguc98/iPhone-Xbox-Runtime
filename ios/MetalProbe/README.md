@@ -1,15 +1,32 @@
-# iOS Metal Probe Shell
+# iOS Metal Probe
 
-This directory contains a standalone SwiftUI hardware diagnostic source. It
-creates a Metal device and command queue, compiles an embedded self-authored
-shader, renders a triangle into a shared BGRA8 offscreen target, waits for the
-GPU command buffer, and reads corner/center pixels back to CPU memory.
+This directory contains a small SwiftUI diagnostic app that calls the Rust IXR
+C ABI and exercises the Rust-owned Metal backend.
 
-**Important:** this Swift probe tests iOS Metal hardware and API behavior. It is
-not yet bridged to the Rust IXR MetalBackend, so it does not validate Rust
-resource allocation or Rust shader code. It is intended as a hardware smoke test
-while a Rust-to-Swift bridge and app packaging are planned.
+The diagnostic path is:
 
-The source is in `ios/MetalProbe/IXRMetalProbeApp.swift`. To make it runnable,
-an Xcode project and device signing setup are still required. The repository
-currently does not contain a Mac-side project or signing configuration.
+`SwiftUI → C ABI (ixr-ffi) → ixr-graphics::MetalBackend → Apple Metal`
+
+Press **Run Rust Metal Diagnostic** to:
+
+1. Query the exported ABI version and ping value.
+2. Create the Rust `MetalBackend`.
+3. Render the backend's diagnostic triangle into an offscreen BGRA8 target.
+4. Read pixels back and report the device name and validation result.
+
+## Build integration
+
+The GitHub Actions workflow builds the Rust static library for:
+
+- `aarch64-apple-ios` (physical iOS devices)
+- `aarch64-apple-ios-sim` (Apple Silicon simulator)
+- `x86_64-apple-ios` (Intel simulator)
+
+The two simulator libraries are combined into a universal archive at
+`target/ios-simulator-universal/release/libixr_ffi.a`. The Xcode project uses
+SDK-specific library search paths so simulator builds link the universal
+archive while device builds link the iOS ARM64 archive.
+
+The workflow compiles and links the app. It does not execute the app on a
+physical iPhone, certify runtime correctness on hardware, create a signed IPA,
+or demonstrate compatibility with GTA VI.
