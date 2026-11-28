@@ -41,6 +41,7 @@ pub enum CachedDecodeError {
     },
     DecodedSizeMismatch { expected_bytes: usize, actual_bytes: usize },
     ChunkIndexOutOfBounds { index: usize },
+    DecodedRangeOutOfBounds { offset: u64, length: usize, resource_size: u64 },
 }
 
 /// Loads one zlib-wrapped DEFLATE chunk, caching decoded bytes by
@@ -188,6 +189,128 @@ pub fn read_chunk_cached<R: Read + Seek>(
             })
         }
     }
+}
+
+/// Statistics for a decoded range assembled from one or more chunks.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct DecodedRangeRead {
+    pub bytes_read: usize,
+    pub cache_hits: usize,
+    pub cache_insertions: usize,
+}
+
+/// Reads an arbitrary decoded-resource range by scheduling only the chunks
+/// that intersect it. Each cache miss reads and decodes a whole bounded chunk
+/// into the shared workspace, copies only the requested segment to output,
+/// and caches the decoded chunk. Cache hits skip both I/O and decoding.
+pub fn read_decoded_range_cached<R: Read + Seek>(
+    reader: &mut PackageReader<R>,
+    cache: &mut ChunkCache,
+    table: &ChunkTable,
+    decoded_offset: u64,
+    workspace: &mut DecompressionWorkspace,
+    output: &mut [u8],
+) -> Result<DecodedRangeRead, CachedDecodeError> {
+    let end = decoded_offset
+        .checked_add(output.len() as u64)
+        .ok_or(CachedDecodeError::DecodedRangeOutOfBounds {
+            offset: decoded_offset, length: output.len(), resource_size: table.decoded_size(),
+        })?;
+    if end > table.decoded_size() {
+        return Err(CachedDecodeError::DecodedRangeOutOfBounds {
+            offset: decoded_offset, length: output.len(), resource_size: table.decoded_size(),
+        });
+    }
+
+    let mut cursor = decoded_offset;
+    let mut output_at = 0usize;
+    let mut cache_hits = 0usize;
+    let mut cache_insertions = 0usize;
+
+    while cursor < end {
+        let (_, chunk) = table.chunk_for_decoded_offset(cursor)
+            .ok_or(CachedDecodeError::DecodedRangeOutOfBounds {
+                offset: cursor, length: 1, resource_size: table.decoded_size(),
+            })?;
+        let chunk_end = chunk.decoded_offset + u64::from(chunk.decoded_size);
+        let segment_end = end.min(chunk_end);
+        let segment_len = usize::try_from(segment_end - cursor)
+            .map_err(|_| CachedDecodeError::DecodedRangeOutOfBounds {
+                offset: cursor, length: output.len(), resource_size: table.decoded_size(),
+            })?;
+        let within_chunk = usize::try_from(cursor - chunk.decoded_offset)
+            .map_err(|_| CachedDecodeError::DecodedRangeOutOfBounds {
+                offset: cursor, length: output.len(), resource_size: table.decoded_size(),
+            })?;
+        let chunk_output_len = chunk.decoded_size as usize;
+        let cache_key = chunk.compressed_offset;
+
+        let cached_hit = if let Some(cached) = cache.get(table.resource_id(), cache_key) {
+            if cached.len() == chunk_output_len {
+                let cached_end = within_chunk + segment_len;
+                output[output_at..output_at + segment_len]
+                    .copy_from_slice(&cached[within_chunk..cached_end]);
+                true
+            } else {
+                false
+            }
+        } else {
+            false
+        };
+
+        if cached_hit {
+            cache_hits += 1;
+        } else {
+            let compressed_len = chunk.compressed_size as usize;
+            if compressed_len > workspace.input_capacity()
+                || chunk_output_len > workspace.output_capacity()
+            {
+                return Err(CachedDecodeError::WorkspaceTooSmall {
+                    required_input: compressed_len,
+                    input_capacity: workspace.input_capacity(),
+                    required_output: chunk_output_len,
+                    output_capacity: workspace.output_capacity(),
+                });
+            }
+
+            let decoder = |input: &[u8], decoded: &mut [u8]| {
+                match chunk.codec {
+                    ResourceCodec::Zlib => decode_zlib(input, decoded),
+                    ResourceCodec::Stored => {
+                        if input.len() > decoded.len() {
+                            return Err(ZlibError::OutputBufferTooSmall);
+                        }
+                        decoded[..input.len()].copy_from_slice(input);
+                        Ok(input.len())
+                    }
+                }
+            };
+            let decoded = reader
+                .read_and_decode(table.resource_id(), chunk.compressed_offset, compressed_len, workspace, decoder)
+                .map_err(CachedDecodeError::Stream)?;
+            if decoded.len() != chunk_output_len {
+                return Err(CachedDecodeError::DecodedSizeMismatch {
+                    expected_bytes: chunk_output_len, actual_bytes: decoded.len(),
+                });
+            }
+
+            let decoded_end = within_chunk + segment_len;
+            output[output_at..output_at + segment_len]
+                .copy_from_slice(&decoded[within_chunk..decoded_end]);
+            if cache.insert_copy(table.resource_id(), cache_key, decoded) {
+                cache_insertions += 1;
+            }
+        }
+
+        cursor = segment_end;
+        output_at += segment_len;
+    }
+
+    Ok(DecodedRangeRead {
+        bytes_read: output_at,
+        cache_hits,
+        cache_insertions,
+    })
 }
 
 /// Reads a bounded range into caller-owned memory, using the shared ChunkCache.
@@ -456,6 +579,83 @@ mod tests {
             read_chunk_cached(&mut reader, &mut cache, &table, 0, Some(&mut workspace), &mut output),
             Err(CachedDecodeError::DecodedSizeMismatch { expected_bytes: 21, actual_bytes: 20 }),
         );
+        assert_eq!(cache.entry_count(), 0);
+    }
+
+    #[test]
+    fn decoded_range_scheduler_reads_only_required_blocks_and_reuses_lru_cache() {
+        use ixr_resource::chunks::{ChunkDescriptor, ChunkTable, ResourceCodec};
+
+        let compressed = ZLIB_HELLO;
+        let stored = b"DATA";
+        let mut payload = compressed.to_vec();
+        payload.extend_from_slice(stored);
+        let index_at = HEADER_SIZE;
+        let payload_at = index_at + INDEX_ENTRY_SIZE;
+        let mut package = vec![0u8; payload_at + payload.len()];
+        package[..4].copy_from_slice(&PACKAGE_MAGIC);
+        package[4..6].copy_from_slice(&PACKAGE_VERSION.to_le_bytes());
+        package[8..12].copy_from_slice(&1u32.to_le_bytes());
+        package[12..16].copy_from_slice(&(index_at as u32).to_le_bytes());
+        package[index_at..index_at + 8].copy_from_slice(&77u64.to_le_bytes());
+        package[index_at + 8..index_at + 16].copy_from_slice(&(payload_at as u64).to_le_bytes());
+        package[index_at + 16..index_at + 24].copy_from_slice(&(payload.len() as u64).to_le_bytes());
+        package[payload_at..].copy_from_slice(&payload);
+
+        let mut reader = PackageReader::from_reader(Cursor::new(package)).unwrap();
+        let budget = MemoryBudget::new(256);
+        let mut cache = ChunkCache::with_budget(64, budget.clone());
+        let mut workspace = DecompressionWorkspace::try_new(&budget, 32, 64).unwrap();
+        let table = ChunkTable::try_new(
+            &budget, ResourceId(77), (compressed.len() + stored.len()) as u64, 24,
+            &[
+                ChunkDescriptor {
+                    compressed_offset: 0, compressed_size: compressed.len() as u32,
+                    decoded_offset: 0, decoded_size: 20, codec: ResourceCodec::Zlib,
+                },
+                ChunkDescriptor {
+                    compressed_offset: compressed.len() as u64, compressed_size: 4,
+                    decoded_offset: 20, decoded_size: 4, codec: ResourceCodec::Stored,
+                },
+            ],
+        ).unwrap();
+
+        let mut output = [0u8; 4];
+        let first = read_decoded_range_cached(
+            &mut reader, &mut cache, &table, 18, &mut workspace, &mut output,
+        ).unwrap();
+        assert_eq!(&output, b"!DAT");
+        assert_eq!(first, DecodedRangeRead { bytes_read: 4, cache_hits: 0, cache_insertions: 2 });
+
+        output.fill(0);
+        let second = read_decoded_range_cached(
+            &mut reader, &mut cache, &table, 18, &mut workspace, &mut output,
+        ).unwrap();
+        assert_eq!(&output, b"!DAT");
+        assert_eq!(second, DecodedRangeRead { bytes_read: 4, cache_hits: 2, cache_insertions: 0 });
+    }
+
+    #[test]
+    fn decoded_range_rejects_out_of_bounds_without_touching_cache() {
+        use ixr_resource::chunks::{ChunkDescriptor, ChunkTable, ResourceCodec};
+
+        let mut reader = PackageReader::from_reader(Cursor::new(compressed_fixture())).unwrap();
+        let budget = MemoryBudget::new(128);
+        let mut cache = ChunkCache::with_budget(64, budget.clone());
+        let mut workspace = DecompressionWorkspace::try_new(&budget, 32, 64).unwrap();
+        let table = ChunkTable::try_new(
+            &budget, ResourceId(55), ZLIB_HELLO.len() as u64, 20,
+            &[ChunkDescriptor {
+                compressed_offset: 0, compressed_size: ZLIB_HELLO.len() as u32,
+                decoded_offset: 0, decoded_size: 20, codec: ResourceCodec::Zlib,
+            }],
+        ).unwrap();
+        let mut output = [0u8; 2];
+
+        assert!(matches!(
+            read_decoded_range_cached(&mut reader, &mut cache, &table, 19, &mut workspace, &mut output),
+            Err(CachedDecodeError::DecodedRangeOutOfBounds { .. })
+        ));
         assert_eq!(cache.entry_count(), 0);
     }
 
