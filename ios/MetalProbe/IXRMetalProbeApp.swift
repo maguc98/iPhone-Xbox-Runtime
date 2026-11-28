@@ -6,15 +6,22 @@ struct IXRMetalProbeApp: App {
 }
 
 struct ProbeView: View {
-    @State private var report = "选择测试：Runtime Bootstrap 或 Metal 渲染验证。"
+    @State private var report = "Runtime 尚未创建。"
     @State private var running = false
+    @State private var runtimeStarted = false
+    @State private var runtimeHandle: UnsafeMutablePointer<IXRRuntimeHandle>?
 
     var body: some View {
-        VStack(spacing: 18) {
+        VStack(spacing: 16) {
             Text("IXR Runtime")
                 .font(.largeTitle.weight(.bold))
             Text("SwiftUI → C ABI → Rust Runtime → Metal")
                 .font(.subheadline).foregroundStyle(.secondary)
+            HStack(spacing: 8) {
+                Circle().fill(runtimeStarted ? .green : .orange).frame(width: 10, height: 10)
+                Text(runtimeStarted ? "RUNNING" : "STOPPED")
+                    .font(.caption.weight(.bold))
+            }
             ScrollView {
                 Text(report)
                     .font(.system(.body, design: .monospaced))
@@ -22,20 +29,29 @@ struct ProbeView: View {
                     .padding()
                     .background(.thinMaterial, in: RoundedRectangle(cornerRadius: 16))
             }
-            VStack(spacing: 12) {
+            VStack(spacing: 10) {
                 Button {
-                    runRuntimeSmokeTest()
+                    startPersistentRuntime()
                 } label: {
-                    Label(running ? "Running…" : "Run Runtime Bootstrap", systemImage: "cpu")
+                    Label(running ? "Working…" : "Start Runtime", systemImage: "play.fill")
                         .frame(maxWidth: .infinity).padding()
                 }
                 .buttonStyle(.borderedProminent)
-                .disabled(running)
+                .disabled(running || runtimeStarted)
+
+                Button {
+                    stopPersistentRuntime()
+                } label: {
+                    Label("Stop Runtime", systemImage: "stop.fill")
+                        .frame(maxWidth: .infinity).padding()
+                }
+                .buttonStyle(.bordered)
+                .disabled(running || !runtimeStarted)
 
                 Button {
                     runMetalDiagnostic()
                 } label: {
-                    Label("Run Metal Render Diagnostic", systemImage: "cube.transparent")
+                    Label("Metal Render Diagnostic", systemImage: "cube.transparent")
                         .frame(maxWidth: .infinity).padding()
                 }
                 .buttonStyle(.bordered)
@@ -45,38 +61,54 @@ struct ProbeView: View {
         .padding()
     }
 
-    private func runRuntimeSmokeTest() {
-        run(title: "Runtime Smoke Test") { buffer in
-            ixr_runtime_smoke_test(buffer, 1024)
+    private func startPersistentRuntime() {
+        running = true
+        report = "Creating persistent Rust Runtime…"
+        DispatchQueue.global(qos: .userInitiated).async {
+            var buffer = [CChar](repeating: 0, count: 1024)
+            let handle = runtimeHandle ?? ixr_runtime_create()
+            let status = buffer.withUnsafeMutableBufferPointer { ptr in
+                ixr_runtime_start(handle, ptr.baseAddress!, ptr.count)
+            }
+            let text = String(cString: buffer)
+            DispatchQueue.main.async {
+                runtimeHandle = handle
+                runtimeStarted = status == 0
+                report = "Start status: \(status)\n\(text)"
+                running = false
+            }
+        }
+    }
+
+    private func stopPersistentRuntime() {
+        guard let handle = runtimeHandle else { return }
+        running = true
+        report = "Stopping Runtime and releasing owned resources…"
+        DispatchQueue.global(qos: .userInitiated).async {
+            var buffer = [CChar](repeating: 0, count: 1024)
+            let status = buffer.withUnsafeMutableBufferPointer { ptr in
+                ixr_runtime_stop(handle, ptr.baseAddress!, ptr.count)
+            }
+            let text = String(cString: buffer)
+            DispatchQueue.main.async {
+                runtimeStarted = false
+                report = "Stop status: \(status)\n\(text)"
+                running = false
+            }
         }
     }
 
     private func runMetalDiagnostic() {
-        run(title: "Metal Render Diagnostic") { buffer in
-            ixr_metal_diagnostic(buffer, 1024)
-        }
-    }
-
-    private func run(title: String, call: @escaping (UnsafeMutablePointer<CChar>, Int) -> Int32) {
         running = true
-        report = "\(title)\nCalling Rust FFI…"
+        report = "Calling Rust Metal diagnostic…"
         DispatchQueue.global(qos: .userInitiated).async {
             var buffer = [CChar](repeating: 0, count: 1024)
-            let abi = ixr_ffi_abi_version()
-            let ping = ixr_ffi_ping()
             let status = buffer.withUnsafeMutableBufferPointer { ptr in
-                call(ptr.baseAddress!, ptr.count)
+                ixr_metal_diagnostic(ptr.baseAddress!, ptr.count)
             }
-            let message = String(cString: buffer)
-            let result = """
-            Test: \(title)
-            ABI version: \(abi)
-            Ping: 0x\(String(ping, radix: 16).uppercased())
-            Status code: \(status)
-            \(message)
-            """
+            let text = String(cString: buffer)
             DispatchQueue.main.async {
-                report = result
+                report = "Metal status: \(status)\n\(text)"
                 running = false
             }
         }
