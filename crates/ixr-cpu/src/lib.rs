@@ -834,7 +834,7 @@ fn condition(state: &CpuState, mnemonic: Mnemonic) -> Option<bool> {
 /// - SSE2 XMM MOVDQU, PXOR and PADDQ (128-bit values, unaligned MOVDQU)
 /// - CMOVcc (16/32/64-bit GPR destinations), SETcc (8-bit GPR/memory), NOP, JMP/Jcc,
 ///   JRCXZ, LOOP/LOOPE/LOOPNE
-/// - CALL/RET, register PUSH/POP and LEAVE using the bounded guest stack
+/// - CALL/RET, register/immediate/memory PUSH and register/memory POP, LEAVE using the bounded guest stack
 ///
 /// Direct branches must remain inside code. Guest memory addresses are offsets
 /// into CpuState's fixed-size byte vector. No host pointers are dereferenced.
