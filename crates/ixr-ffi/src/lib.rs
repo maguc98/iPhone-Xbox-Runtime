@@ -574,6 +574,124 @@ pub extern "C" fn ixr_runtime_gpu_resources_allocate_batch(
     }
 }
 
+/// Streams a raw BGRA8 resource range from an opened IXRP package into a
+/// budgeted Metal texture, then reads it back and verifies byte-for-byte equality.
+/// Dimensions are intentionally capped for this diagnostic path.
+#[unsafe(no_mangle)]
+pub extern "C" fn ixr_runtime_stream_resource_to_metal(
+    handle: *mut IXRRuntimeHandle,
+    package_index: u32,
+    resource_id: u64,
+    width: u32,
+    height: u32,
+    message_out: *mut c_char,
+    message_capacity: usize,
+) -> i32 {
+    if handle.is_null() {
+        write_message(message_out, message_capacity, "Runtime handle is null");
+        return 2;
+    }
+    if width == 0 || height == 0 || width > 512 || height > 512 {
+        write_message(message_out, message_capacity, "Streaming probe dimensions must be 1..512");
+        return 2;
+    }
+    let byte_count = match (width as usize).checked_mul(height as usize).and_then(|px| px.checked_mul(4)) {
+        Some(bytes) if bytes <= 1024 * 1024 => bytes,
+        _ => {
+            write_message(message_out, message_capacity, "Streaming probe payload exceeds 1 MiB");
+            return 2;
+        }
+    };
+    let controller = unsafe { &mut *handle };
+    #[cfg(target_os = "ios")]
+    {
+        let Some(graphics) = controller.graphics.as_ref() else {
+            write_message(message_out, message_capacity, "Metal backend is not attached; start Runtime first");
+            return 1;
+        };
+        let mut pixels = Vec::new();
+        if pixels.try_reserve_exact(byte_count).is_err() {
+            write_message(message_out, message_capacity, "Could not allocate bounded CPU staging buffer");
+            return 2;
+        }
+        pixels.resize(byte_count, 0);
+        let read = match controller.runtime.read_resource_range(
+            package_index as usize,
+            ixr_resource::ResourceId(resource_id),
+            0,
+            &mut pixels,
+        ) {
+            Ok(read) => read,
+            Err(error) => {
+                write_message(message_out, message_capacity, &format!("File-backed resource read failed: {error}"));
+                return 2;
+            }
+        };
+        let texture = match graphics.create_texture(TextureDescriptor {
+            width,
+            height,
+            mip_levels: 1,
+            array_length: 1,
+            format: TextureFormat::Bgra8Unorm,
+            usage: TextureUsage::Sampled,
+        }) {
+            Ok(texture) => texture,
+            Err(error) => {
+                write_message(message_out, message_capacity, &format!("Budgeted Metal texture allocation failed: {error}"));
+                return 2;
+            }
+        };
+        if let Err(error) = texture.resource().upload_bgra8_pixels(&pixels) {
+            write_message(message_out, message_capacity, &format!("Metal upload failed: {error}"));
+            return 2;
+        }
+        let readback = match texture.resource().read_bgra8_pixels() {
+            Ok(readback) => readback,
+            Err(error) => {
+                write_message(message_out, message_capacity, &format!("Metal texture readback failed: {error}"));
+                return 2;
+            }
+        };
+        let exact_match = readback == pixels;
+        let cache_bytes = controller.runtime.resource_cache().map_or(0, |cache| cache.used_bytes());
+        let cache_entries = controller.runtime.resource_cache().map_or(0, |cache| cache.entry_count());
+        let budget_used_with_texture = graphics.budget().used_bytes();
+        let texture_bytes = texture.size_bytes();
+        drop(texture);
+        let budget_used_after_release = graphics.budget().used_bytes();
+        if !exact_match {
+            write_message(message_out, message_capacity, "STREAM→METAL FAIL | uploaded/readback bytes differ");
+            return 2;
+        }
+        write_message(
+            message_out,
+            message_capacity,
+            &format!(
+                "STREAM→METAL PASS | package={} | resource={} | bytes={} | cache_hit={} | cache_inserted={} | texture={}x{} | texture_bytes={} | cache_bytes={} | cache_entries={} | gpu_budget_during={} | gpu_budget_after_drop={}",
+                package_index,
+                resource_id,
+                read.bytes_read,
+                read.cache_hit,
+                read.cache_inserted,
+                width,
+                height,
+                texture_bytes,
+                cache_bytes,
+                cache_entries,
+                budget_used_with_texture,
+                budget_used_after_release
+            ),
+        );
+        0
+    }
+    #[cfg(not(target_os = "ios"))]
+    {
+        let _ = controller;
+        write_message(message_out, message_capacity, "Streaming to Metal is iOS-only");
+        3
+    }
+}
+
 /// Releases the retained Metal probe resources and returns their reservations
 /// to the Runtime-wide memory budget. Call from a background thread.
 #[unsafe(no_mangle)]
