@@ -6,7 +6,7 @@ Move only the runtime-required assets into a compact, independently streamable r
 
 ## Pipeline
 
-1. **Source inventory** — identify the container, index, codec, alignment, and dependency rules from a documented format specification or authorized sample files. This adapter is not implemented yet.
+1. **Source inventory** — identify the container, index, codec, alignment, and dependency rules from a documented format specification or authorized sample files. Public RPF9 research now provides a read-only 64-byte header baseline, but third-party notes conflict on key offsets (`0x04`, `0x0C`, `0x10`) and do not provide a complete authoritative TOC specification. See [GTA VI RPF9 research](GTA_VI_RPF9_RESEARCH.md). A native archive adapter is not implemented.
 2. **Read-only source access** — expose bounded file ranges; do not unpack every source archive into a second full-size copy.
 3. **Chunk normalization** — divide decoded resources into independently addressable chunks so a scene can request only the ranges it needs.
 4. **Compression choice** — compare each candidate encoded chunk with its original size. Use zlib only when it reduces total stored bytes; otherwise retain the chunk as Stored. Do not recompress already-compressed texture/audio/video payloads blindly.
