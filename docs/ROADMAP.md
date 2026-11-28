@@ -47,7 +47,7 @@
 - [x] Build bounded resource index parser.
 - [x] Implement caller-buffer range reads.
 - [x] Add basic LRU chunk cache.
-- [x] Add bounded file-backed IXRP streaming via Read + Seek; payload reads are caller-buffer bounded and metadata index capped at 16 MiB.\n- [x] Integrate streaming range reads with LRU cache through the loader crate, with cache-hit reporting and cache-pressure fallback.\n- [x] Add budget-first cache copy insertion so streaming cache copies reserve shared memory before allocation.
+- [x] Add bounded file-backed IXRP streaming via Read + Seek; payload reads are caller-buffer bounded and metadata index capped at 16 MiB.\n- [x] Integrate streaming range reads with LRU cache through the loader crate, with cache-hit reporting and cache-pressure fallback.\n- [x] Add budget-first cache copy insertion so streaming cache copies reserve shared memory before allocation.\n- [x] Add bounded stream-to-decode helper using fixed workspace buffers and caller-supplied decoder callback.\n- [x] Reserve package-index memory against shared MemoryBudget before index allocations, and release it with reader lifetime.
 - [ ] Validate upstream format semantics against public specifications and synthetic fixtures.
 - [ ] Add chunk tables and decompression.
 - [ ] Add corrupted-input and memory-pressure coverage.
