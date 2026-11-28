@@ -485,7 +485,7 @@ struct ProbeView: View {
                 let matches = output == expected
                 let readText = String(cString: readMessage)
                 lines.append("Decoded range status: \(readStatus) | bytes_match=\(matches) | \(readText)")
-                success = readStatus == 0 && matches && readText.contains("chunks_decoded=2")
+                success = readStatus == 0 && matches && readText.contains("chunks_used=2")
                 lines.append("Decoded range expected: bytes=300 | cross_chunk=true | matched=\(matches)")
 
                 if success {
@@ -517,10 +517,10 @@ struct ProbeView: View {
                         if afterDrop != baselineAfterDrop { stableBudget = false }
                         let passOK = metalStatus == 0
                             && metalText.contains("bytes_match=true")
-                            && metalText.contains("chunks_decoded=2")
+                            && metalText.contains("chunks_used=2")
                             && !afterDrop.isEmpty
                         allPasses = allPasses && passOK
-                        passResults.append("V2 Metal pass \(pass)/\(stressPasses): status=\(metalStatus) | bytes_match=\(metalText.contains("bytes_match=true")) | chunks=2 | budget_after_drop=\(afterDrop)")
+                        passResults.append("V2 Metal pass \(pass)/\(stressPasses): status=\(metalStatus) | bytes_match=\(metalText.contains("bytes_match=true")) | chunks_used=2 | cache_hits=\(metalText.contains("cache_hits=2")) | budget_after_drop=\(afterDrop)")
                         if !passOK { break }
                     }
                     lines.append(contentsOf: passResults)
