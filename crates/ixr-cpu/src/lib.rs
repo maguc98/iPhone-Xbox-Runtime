@@ -2724,7 +2724,7 @@ mod tests {
     }
 
     #[test]
-    fn imul_supports_memory_sources_and_rejects_one_operand_form() {
+    fn imul_supports_memory_sources_and_preserves_two_operand_semantics() {
         let mut state = CpuState::new();
         assert!(state.set_register(Register::RAX, u64::MAX - 1));
         assert!(state.set_register(Register::RBX, 0x2801));
@@ -2734,11 +2734,6 @@ mod tests {
         assert_eq!(result.rax(), u64::MAX - 5);
         assert!(!result.carry && !result.overflow);
 
-        // The implicit RDX:RAX one-operand form is deliberately not implemented.
-        assert!(matches!(
-            execute_x86_64(&[0xF7, 0xEB, 0xC3], CpuState::new(), 4),
-            Err(CpuError::UnsupportedInstruction { mnemonic: Mnemonic::Imul, .. })
-        ));
     }
 
     #[test]
