@@ -28,6 +28,7 @@ pub enum CpuError {
     MemoryMisaligned { ip: u64, address: u64, alignment: usize },
     DivideByZero { ip: u64 },
     DivideOverflow { ip: u64 },
+    MemoryAllocationFailed { requested_bytes: usize },
 }
 
 impl std::fmt::Display for CpuError {
@@ -50,6 +51,7 @@ impl std::fmt::Display for CpuError {
             }
             Self::DivideByZero { ip } => write!(f, "x86 division by zero at {ip:#x}"),
             Self::DivideOverflow { ip } => write!(f, "x86 division quotient overflow at {ip:#x}"),
+            Self::MemoryAllocationFailed { requested_bytes } => write!(f, "could not allocate {requested_bytes} bytes for x86 guest memory"),
         }
     }
 }
@@ -72,6 +74,21 @@ pub struct CpuState {
 
 impl Default for CpuState {
     fn default() -> Self {
+        Self::try_new().expect("could not allocate default x86 guest memory")
+    }
+}
+
+impl CpuState {
+    /// Fallibly creates a bounded interpreter state with its default guest memory.
+    pub fn try_new() -> Result<Self, CpuError> {
+        let mut memory = Vec::new();
+        memory
+            .try_reserve_exact(DEFAULT_MEMORY_SIZE)
+            .map_err(|_| CpuError::MemoryAllocationFailed {
+                requested_bytes: DEFAULT_MEMORY_SIZE,
+            })?;
+        memory.resize(DEFAULT_MEMORY_SIZE, 0);
+
         let mut state = Self {
             gpr: [0; GPR_COUNT],
             xmm: [[0; 16]; 16],
@@ -82,14 +99,12 @@ impl Default for CpuState {
             overflow: false,
             parity: false,
             call_depth: 0,
-            memory: vec![0; DEFAULT_MEMORY_SIZE],
+            memory,
         };
         state.gpr[4] = DEFAULT_MEMORY_SIZE as u64;
-        state
+        Ok(state)
     }
-}
 
-impl CpuState {
     pub fn new() -> Self {
         Self::default()
     }
