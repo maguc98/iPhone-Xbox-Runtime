@@ -1,43 +1,51 @@
 # IXR Roadmap
 
 ## Phase 0 — Architecture & Compatibility Audit
-- [x] Verify VIctory repository state and license.
-- [x] Read upstream architecture/workspace/toolchain metadata.
-- [x] Identify major Windows-only assumptions and D3D12 dependency.
-- [x] Preliminary reuse/adapt/replace/blocked matrix.
-- [x] Review first candidate crate (`victory-pe`) source and manifest.
-- [ ] Audit candidate crate transitive dependencies and target features.
-- [ ] Inspect `victory-formats` and `victory-pipeline` candidates.
-- [ ] Audit unsafe, build scripts, architecture-specific code, and OS API assumptions.
-- [ ] Verify iOS ARM64 compilation feasibility with a reproducible portable-crate experiment.
+- [x] Verify VIctory repository state, workspace architecture and GPL-3.0-or-later license.
+- [x] Inspect manifests for all main upstream crates.
+- [x] Inspect representative PE, loader, formats, pipeline, shader, GPU and HLE source entry points.
+- [x] Record portable candidates, Windows-only boundaries, DXIL/D3D12 coupling and iOS gaps.
+- [x] Record code-reuse and third-party attribution constraints.
+- [x] Add an independent PE32+ machine-header inspector in `crates/ixr-image`.
+- [ ] Confirm the new PE parser passes host tests and iOS ARM64 compile checks in CI.
+- [ ] Complete a full unsafe/build-script/target-API scan before any upstream code reuse.
 
-## Phase 1 — Native Foundation
+## Phase 1 — CPU / Runtime Feasibility (highest priority)
+- [ ] Audit candidate x86-64-to-AArch64 interpreter/translator projects and licenses.
+- [ ] Define the minimum guest ISA, Windows x64 ABI, exception, TLS and unwind requirements.
+- [ ] Run a self-authored x86-64 toy instruction fixture against a native reference.
+- [ ] Verify executable-memory/JIT feasibility under supported iOS signing and entitlement rules.
+- [ ] Measure correctness, speed, memory and thermal behavior on an actual A14 device.
+- [ ] Make a documented go/no-go decision before implementing the full loader.
+
+## Phase 2 — Native iOS Foundation
 - [x] Establish Rust workspace and module boundaries (scaffold).
-- [x] Add portable unit tests and CI.
+- [x] Add portable unit tests and iOS-target compile CI.
+- [x] Add safe PE architecture detection.
 - [ ] Design Swift-to-Rust bridge.
 - [ ] Add iOS app shell and runtime diagnostics.
 
-## Phase 2 — Resource Pipeline
-- [x] Define initial versioned resource package format.
+## Phase 3 — Graphics Feasibility
+- [ ] Define backend-neutral console GPU abstractions.
+- [ ] Build a minimal Metal renderer and test scene.
+- [ ] Prototype a shader IR-to-MSL/Metal path with self-authored shaders.
+- [ ] Map A14 GPU features and identify missing hardware capabilities.
+- [ ] Measure frame time, memory and sustained thermal behavior.
+
+## Phase 4 — Resource Pipeline
+- [x] Define initial versioned IXR research package format.
 - [x] Build bounded resource index parser.
 - [x] Implement caller-buffer range reads.
 - [x] Add basic LRU chunk cache.
-- [ ] Add file-backed streaming, chunk table and decompression.
-- [ ] Test random access and corrupted-input coverage.
+- [ ] Validate upstream format semantics against public specifications and synthetic fixtures.
+- [ ] Add file-backed streaming, chunk tables and decompression.
+- [ ] Add corrupted-input and memory-pressure coverage.
+- Note: the current IXRP prototype is not an adapter for the upstream game's actual archive formats.
 
-## Phase 3 — Memory Budget
-- [ ] Define configurable budget.
-- [ ] Track runtime, resource, graphics, and transient allocations.
-- [ ] Add cache-pressure response and eviction.
-- [ ] Add stress tests and telemetry.
-
-## Phase 4 — Graphics
-- [ ] Define backend-neutral rendering interface.
-- [ ] Build a minimal Metal renderer.
-- [ ] Add test scene, textures, and frame telemetry.
-
-## Phase 5 — Device Integration
-- [ ] Build and install on iPhone 12 mini.
-- [ ] Run resource and memory stress tests.
-- [ ] Record crashes, thermal behavior, and frame pacing.
-- [ ] Set realistic next-device targets based on measurements.
+## Phase 5 — Memory Budget & Device Integration
+- [ ] Define a configurable device memory budget with an iOS-safe ceiling.
+- [ ] Track runtime, resource, graphics and transient allocations.
+- [ ] Add cache-pressure response, eviction and telemetry.
+- [ ] Build/install a native iOS app shell on iPhone 12 mini.
+- [ ] Run CPU, graphics, resource and memory stress tests on-device.
+- [ ] Record crashes, thermal behavior and frame pacing; set realistic next-device targets.
