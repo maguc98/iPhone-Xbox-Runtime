@@ -16,6 +16,9 @@
 - Cache payloads can be charged to a shared `ixr-memory::MemoryBudget` using `ChunkCache::with_budget`.
 - LRU eviction, `evict_to`, `clear` and shrinking/replacing entries release the corresponding shared reservations.
 - When shared memory is temporarily unavailable, insertion evicts local LRU entries before failing; a failed replacement keeps the original chunk.
+- Adds `DecompressionWorkspace`, which reserves compressed-input and decoded-output capacities together before allocating either buffer.
+- Uses fallible buffer reservation and fixed-size slices so codecs cannot grow the supplied output buffer through this interface.
+- Rejects input lengths or decoder-reported output lengths that exceed the preallocated capacities, and releases the shared reservation when the workspace is dropped.
 - Adds a seekable, file-backed PackageReader over Read + Seek sources.
 - File-backed open reads only the header and index; it does not allocate or read the resource payloads.
 - File-backed reads seek directly to a resource-relative range and fill a caller-owned buffer.
@@ -36,7 +39,7 @@ Each cache has a local capacity and can also share a global `MemoryBudget` with 
 
 ## Not implemented
 
-- Compression or decompression
+- Concrete codec implementations and format-specific decompression
 - Actual Xbox / GTA VI archive format parsing
 - Async or concurrent reads from one reader instance
 - GPU upload or Metal resource residency
@@ -50,3 +53,9 @@ The IXRP prototype is a research package and is not an adapter for the upstream 
 - One PackageReader performs seek/read operations sequentially and is not internally synchronized for concurrent access.
 - The cache budget counts chunk payload lengths. Hash-map metadata, allocator capacity, source file cache and caller-owned decode buffers need their own accounting.
 - IXRP remains a self-authored research package, not the game's native archive format.
+
+## Decompression buffer contract
+
+The generic workspace is codec-neutral. The caller provides a validated compressed-input capacity and a validated upper bound for decoded output. The workspace charges the sum to the shared `MemoryBudget` before allocating buffers. A decoder callback receives only the valid input prefix and a fixed output slice, and its reported output length is checked before a result slice is returned.
+
+The workspace does not yet implement BCPack, zlib, XMA or the game's native archive decoder. Codec implementations must not allocate hidden scratch buffers if they are expected to stay within this accounting scheme. Allocation-capacity slack and process RSS are not fully represented by requested-size accounting.
