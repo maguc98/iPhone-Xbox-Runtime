@@ -909,32 +909,62 @@ pub fn execute_x86_64(
                 store_xmm_memory(&mut state, ip, address, &value)?;
                 state.rip = next_ip;
             }
-            Mnemonic::Pxor | Mnemonic::Paddq
+            Mnemonic::Pxor | Mnemonic::Pand | Mnemonic::Pandn | Mnemonic::Por
+            | Mnemonic::Paddb | Mnemonic::Paddw | Mnemonic::Paddd | Mnemonic::Paddq
+            | Mnemonic::Psubb | Mnemonic::Psubw | Mnemonic::Psubd | Mnemonic::Psubq
                 if instruction.op0_kind() == OpKind::Register =>
             {
                 let Some(dst) = xmm_index(instruction.op0_register()) else {
                     return Err(CpuError::UnsupportedInstruction { ip, mnemonic });
                 };
                 let rhs = read_xmm_operand(&state, &instruction, ip)?;
-                if mnemonic == Mnemonic::Pxor {
-                    for (lhs_byte, rhs_byte) in state.xmm[dst].iter_mut().zip(rhs) {
-                        *lhs_byte ^= rhs_byte;
+                match mnemonic {
+                    Mnemonic::Pxor | Mnemonic::Pand | Mnemonic::Pandn | Mnemonic::Por => {
+                        for (lhs_byte, rhs_byte) in state.xmm[dst].iter_mut().zip(rhs) {
+                            *lhs_byte = match mnemonic {
+                                Mnemonic::Pxor => *lhs_byte ^ rhs_byte,
+                                Mnemonic::Pand => *lhs_byte & rhs_byte,
+                                Mnemonic::Pandn => !*lhs_byte & rhs_byte,
+                                Mnemonic::Por => *lhs_byte | rhs_byte,
+                                _ => unreachable!(),
+                            };
+                        }
                     }
-                } else {
-                    for lane in 0..2 {
-                        let start = lane * 8;
-                        let lhs = u64::from_le_bytes(
-                            state.xmm[dst][start..start + 8]
-                                .try_into()
-                                .expect("fixed qword lane"),
-                        );
-                        let rhs = u64::from_le_bytes(
-                            rhs[start..start + 8]
-                                .try_into()
-                                .expect("fixed qword lane"),
-                        );
-                        state.xmm[dst][start..start + 8]
-                            .copy_from_slice(&lhs.wrapping_add(rhs).to_le_bytes());
+                    _ => {
+                        let lane_width: usize = match mnemonic {
+                            Mnemonic::Paddb | Mnemonic::Psubb => 1,
+                            Mnemonic::Paddw | Mnemonic::Psubw => 2,
+                            Mnemonic::Paddd | Mnemonic::Psubd => 4,
+                            Mnemonic::Paddq | Mnemonic::Psubq => 8,
+                            _ => unreachable!(),
+                        };
+                        let lane_bits = (lane_width * 8) as u32;
+                        let mask = if lane_bits == 64 {
+                            u64::MAX
+                        } else {
+                            (1_u64 << lane_bits) - 1
+                        };
+                        for start in (0..16).step_by(lane_width) {
+                            let mut lhs_bytes = [0_u8; 8];
+                            let mut rhs_bytes = [0_u8; 8];
+                            lhs_bytes[..lane_width]
+                                .copy_from_slice(&state.xmm[dst][start..start + lane_width]);
+                            rhs_bytes[..lane_width]
+                                .copy_from_slice(&rhs[start..start + lane_width]);
+                            let lhs = u64::from_le_bytes(lhs_bytes);
+                            let rhs = u64::from_le_bytes(rhs_bytes);
+                            let is_add = matches!(
+                                mnemonic,
+                                Mnemonic::Paddb | Mnemonic::Paddw | Mnemonic::Paddd | Mnemonic::Paddq
+                            );
+                            let result = if is_add {
+                                lhs.wrapping_add(rhs) & mask
+                            } else {
+                                lhs.wrapping_sub(rhs) & mask
+                            };
+                            state.xmm[dst][start..start + lane_width]
+                                .copy_from_slice(&result.to_le_bytes()[..lane_width]);
+                        }
                     }
                 }
                 state.rip = next_ip;
