@@ -113,3 +113,6 @@ mod tests {
         assert_eq!(c.used_bytes(),6); assert!(!c.insert(ResourceId(4),0,b"1234567".to_vec()));
     }
 }
+
+/// Seekable, file-backed package reads with bounded caller-owned buffers.
+pub mod stream;
