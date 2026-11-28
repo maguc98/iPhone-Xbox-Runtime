@@ -175,11 +175,11 @@ struct ProbeView: View {
         package.append(contentsOf: payload)
 
         let packageURL = FileManager.default.temporaryDirectory
-            .appendingPathComponent("ixr-cache-probe-\\(UUID().uuidString).ixrp")
+            .appendingPathComponent("ixr-cache-probe-\(UUID().uuidString).ixrp")
         do {
             try package.write(to: packageURL, options: .atomic)
         } catch {
-            report = "Could not create IXRP probe package: \\(error)"
+            report = "Could not create IXRP probe package: \(error)"
             return
         }
 
@@ -201,7 +201,7 @@ struct ProbeView: View {
                     }
                 }
             }
-            var lines = ["Open status: \\(openStatus)", String(cString: message)]
+            var lines = ["Open status: \(openStatus)", String(cString: message)]
             var successful = openStatus == 0
 
             if successful {
@@ -224,7 +224,7 @@ struct ProbeView: View {
                     }
                     let text = String(cString: readMessage)
                     let value = String(decoding: output, as: UTF8.self)
-                    lines.append("Read #\\(pass): status=\\(status) | \\(text) | data=\\(value)")
+                    lines.append("Read #\(pass): status=\(status) | \(text) | data=\(value)")
                     if status != 0 {
                         successful = false
                         break
@@ -233,7 +233,7 @@ struct ProbeView: View {
             }
 
             DispatchQueue.main.async {
-                report = lines.joined(separator: "\\n")
+                report = lines.joined(separator: "\n")
                 cacheProbeCompleted = successful
                 running = false
             }
