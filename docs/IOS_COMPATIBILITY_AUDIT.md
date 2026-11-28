@@ -1,30 +1,83 @@
 # VIctory → iOS ARM64 Compatibility Audit
 
-Status: Not yet audited
-Audit target: Current upstream VIctory source snapshot
+Status: **Preliminary source-backed audit completed; detailed crate/source inspection and compile experiment remain pending.**
+Audit target: upstream `Marvisak/VIctory`, snapshot commit `63bcca43c6a00a758510398fa43096ce7e4f7df0` (2026-11-25)
+Upstream: https://github.com/Marvisak/VIctory
 Destination: iOS device ARM64
-Purpose: Determine what can be reused, adapted, or replaced.
+Purpose: Determine what can be reused, adapted, replaced, or is blocked.
 
-## Audit checklist
+## Snapshot and license
 
-- [ ] Record upstream URL, commit SHA, and license.
-- [ ] Inventory crates/modules and build scripts.
-- [ ] Inventory dependencies and target-specific features.
-- [ ] Identify Windows/Win32 assumptions.
-- [ ] Identify D3D12/DXGI and shader pipeline dependencies.
-- [ ] Identify executable loading and binary-format assumptions.
-- [ ] Identify dynamic code generation/JIT use and iOS restrictions.
-- [ ] Identify filesystem, threading, networking, and synchronization assumptions.
-- [ ] Check unsafe code and architecture-specific instructions.
-- [ ] Verify compilation feasibility for aarch64-apple-ios.
-- [ ] Separate pure Rust reusable components from platform-specific layers.
+- Repository: `Marvisak/VIctory`
+- Snapshot: `63bcca43c6a00a758510398fa43096ce7e4f7df0`
+- License: **GPL-3.0-or-later**. Any code reuse must preserve license obligations; this is not a permissive dependency.
+- Upstream is designed for Windows x64 and D3D12, not as a cross-platform library.
+- The upstream README describes the Xbox title's x86-64 code running unchanged in-process. That execution model is not directly available to a normal iOS app.
 
-## Classification
+## Verified architecture inventory
 
-| Component | Classification | Evidence | Action |
+The upstream architecture document identifies these major components:
+
+- `victory-core`: configuration, asset-policy guard, logging
+- `victory-pe`: PE32+ and import-library analysis
+- `victory-loader`: prepare, map, bind and start title image
+- `victory-hle`: console API implementations and host pass-through policy
+- `victory-gpu`: D3D12.X objects/command lists and GPU memory translated to host D3D12
+- `victory-shader`: console shader containers translated to host shaders
+- `victory-formats`: texture layouts/tiling/detiling, BCPack and audio codecs
+- `victory-pipeline`: converters and content-addressed cache
+- `victory-game`: game-specific formats, identities and hooks
+- `apps/victory`: command-line frontend
+- `xtask`: asset-policy checks and git hooks
+
+The upstream Cargo workspace is Rust 2024, pins Rust 1.98.1, and currently declares Windows-related dependencies including `windows-sys`, `windows`, and `windows-core`. Its toolchain file currently targets `x86_64-pc-windows-msvc`. This is evidence of a Windows-hosted project, not an iOS build target.
+
+## Reuse / adapt / replace / blocked matrix
+
+| Area | Decision | Evidence / reason | IXR action |
 |---|---|---|---|
-| TBD | Reuse / Adapt / Replace / Blocked | TBD | TBD |
+| Config, logging, diagnostics concepts | **Adapt** | Mostly architecture-level functionality; platform output and app lifecycle differ | Reimplement as IXR-native core; reuse concepts, not assume code is portable |
+| PE32+ parser / import-library analysis | **Potential reuse / adapt** | `victory-pe` is described as read-only analysis; PE format parsing is not inherently Windows-host-only | Isolate parser; audit dependencies and compile for iOS before adopting |
+| Loader and executable mapping | **Replace / blocked** | VIctory maps and executes x86-64 title code unchanged in-process; iOS ARM64 cannot use that execution model directly, and third-party iOS apps cannot rely on unrestricted JIT | IXR needs a separate executable-format study and an AOT/translation strategy; no loader compatibility claim yet |
+| HLE / Win32 host services | **Replace** | Host pass-through policy and Windows APIs are central to VIctory's Windows runtime | Build an iOS-specific service layer; do not carry Windows pass-through assumptions |
+| GPU object/runtime layer | **Replace** | Upstream translates console GPU behavior to host D3D12 | IXR graphics abstraction plus Metal backend is a separate implementation |
+| Shader translation | **Adapt / replace output backend** | Upstream shader pipeline emits DXIL for D3D12; DXIL is not a Metal shader backend | Investigate reusable parsing/IR only after code-level audit; implement an MSL/Metal path or another valid Metal strategy |
+| Texture layouts, detiling, BCPack, audio codecs | **Potential reuse / adapt** | Format conversion and codec work can be platform-independent, but target-specific assumptions and dependencies need audit | Prioritize isolated pure-Rust modules and small compile probes |
+| Content-addressed cache / pipeline conversion framework | **Adapt** | Cache and converter concepts are portable; pipeline objects and cache keys tied to D3D12/GPU drivers are not | Reuse concepts; IXR cache format and Metal pipeline cache must be separate |
+| Game-specific hooks and identities | **Replace / out of scope for initial IXR foundation** | Tightly coupled to one game build and its runtime | Keep IXR test foundation independent; use self-authored fixtures |
+| CLI, Windows build scripts, hooks | **Replace** | Current frontend and toolchain are Windows-oriented | Use iOS app shell, CI, and developer tooling appropriate to IXR |
+| GPL-3.0-or-later source reuse | **Legal review required** | Upstream license is GPL-3.0-or-later | Before copying code into a distributable IXR app, decide licensing/distribution model and review obligations |
+
+## iOS blockers and implications
+
+1. **CPU execution:** Native ARM64 IXR code does not make an x86-64 executable ARM64. VIctory's unchanged x86-64 execution model cannot simply be carried over.
+2. **JIT policy:** A normal iOS app cannot assume unrestricted dynamic code generation. Any CPU translation approach must be investigated against Apple's current platform rules and device constraints; do not treat JIT as available.
+3. **Graphics:** D3D12/DXGI are unavailable on iOS. A Metal backend and a different shader translation/output strategy are substantial independent work.
+4. **Memory/performance:** Upstream's latest documented Windows world workload is far beyond an iPhone 12 mini's 4 GB physical memory class. IXR must begin with small synthetic workloads and strict budgets; compatibility does not imply playable performance.
+5. **Toolchain:** Upstream's pinned toolchain and Windows target do not prove iOS ARM64 compilation. A small isolated crate compile experiment is required.
+6. **Licensing:** GPL-3.0-or-later obligations need to be resolved before code reuse or distributing a derivative app.
+
+## Preliminary decisions
+
+- **Do not fork/port VIctory wholesale.**
+- **Audit and test small, isolated portable components first.**
+- **IXR remains a native ARM64 research framework**, with its own loader, platform service layer, and Metal backend.
+- Treat upstream as a source of technical reference and selected reusable algorithms—not a ready-made iOS runtime.
+- No GTA VI compatibility, execution, or performance claim is made.
+
+## Remaining audit checklist
+
+- [x] Record upstream URL, snapshot commit SHA, and license.
+- [x] Read upstream architecture and workspace/toolchain metadata.
+- [x] Identify major platform-specific subsystems and D3D12 dependency.
+- [x] Establish preliminary reuse/adapt/replace/blocked matrix.
+- [ ] Inspect crate manifests and source-level dependency graph in detail.
+- [ ] Audit Windows/Win32 API use, build scripts, unsafe code, and architecture-specific instructions per candidate crate.
+- [ ] Identify filesystem, threading, networking, synchronization, and code-generation assumptions in candidate modules.
+- [ ] Check Apple's current CPU translation/JIT restrictions against a concrete proposed approach.
+- [ ] Verify compilation feasibility for `aarch64-apple-ios` using an isolated portable crate.
+- [ ] Run a small, reproducible compile/test experiment in CI or an Apple toolchain environment.
 
 ## Required conclusion
 
-The audit must end with a source-backed decision matrix and a small, reproducible compile experiment. No iOS compatibility claims should be made before the relevant build is verified.
+The preliminary audit is enough to reject a direct VIctory-to-iOS port. It is **not** enough to approve code reuse. The next technical step is a source-level audit of candidate pure-Rust components, followed by a minimal iOS-target compile experiment. No iOS compatibility claims should be made before the relevant build is verified.
