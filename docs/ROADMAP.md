@@ -57,7 +57,7 @@
 - [ ] Add iOS app shell and runtime diagnostics.
 
 ## Phase 3 — Graphics Feasibility
-- [ ] Define backend-neutral console GPU abstractions.
+- [x] Define backend-neutral console GPU resource abstractions: buffer/texture descriptors, a backend allocation trait, and shared-budget ownership wrappers.
 - [ ] Build a minimal Metal renderer and test scene.
 - [ ] Prototype a shader IR-to-MSL/Metal path with self-authored shaders.
 - [ ] Map A14 GPU features and identify missing hardware capabilities.
@@ -80,7 +80,8 @@
 - [ ] Define and measure a configurable device memory ceiling and safety reserve on iPhone 12 mini.
 - [x] Add a budgeted, fixed-capacity decompression workspace for compressed input and decoded output buffers, with overflow/budget/allocation checks and bounded decoder output.
 - [ ] Integrate a concrete codec and stream chunks from PackageReader into the workspace.
-- [ ] Connect runtime and Metal allocations to the shared budget.
+- [x] Add a backend-neutral GPU allocation contract that reserves estimated buffer/texture payload bytes before backend allocation and releases reservations with resource ownership.
+- [ ] Connect actual runtime and native Metal allocations to the shared budget.
 - [ ] Add iOS memory-pressure callbacks and runtime telemetry.
 - [ ] Build/install a native iOS app shell on iPhone 12 mini.
 - [ ] Run CPU, graphics, resource and memory stress tests on-device.
