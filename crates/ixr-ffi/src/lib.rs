@@ -171,7 +171,7 @@ pub struct IXRRuntimeHandle {
     #[cfg(target_os = "ios")]
     graphics: Option<GraphicsDevice<MetalBackend>>,
     #[cfg(target_os = "ios")]
-    gpu_probe_resources: Option<RuntimeGpuProbeResources>,
+    gpu_probe_resources: Vec<RuntimeGpuProbeResources>,
 }
 
 #[unsafe(no_mangle)]
@@ -181,7 +181,7 @@ pub extern "C" fn ixr_runtime_create() -> *mut IXRRuntimeHandle {
         #[cfg(target_os = "ios")]
         graphics: None,
         #[cfg(target_os = "ios")]
-        gpu_probe_resources: None,
+        gpu_probe_resources: Vec::new(),
     }))
 }
 
@@ -241,7 +241,7 @@ pub extern "C" fn ixr_runtime_stop(handle: *mut IXRRuntimeHandle, message_out: *
     // Runtime releases the shared budget.
     #[cfg(target_os = "ios")]
     {
-        controller.gpu_probe_resources = None;
+        controller.gpu_probe_resources.clear();
         controller.graphics = None;
     }
     if matches!(controller.runtime.status().state, ixr_core::RuntimeState::Running | ixr_core::RuntimeState::Ready) {
@@ -316,16 +316,41 @@ pub extern "C" fn ixr_runtime_metal_diagnostic(
     }
 }
 
-/// Allocates retained Metal probe resources and charges their estimated
-/// payloads to the persistent Runtime memory budget. Call from a background thread.
+const MAX_GPU_PROBE_RESOURCE_SETS: usize = 8;
+
+/// Allocates one retained GPU texture/buffer pair.
 #[unsafe(no_mangle)]
 pub extern "C" fn ixr_runtime_gpu_resources_allocate(
     handle: *mut IXRRuntimeHandle,
     message_out: *mut c_char,
     message_capacity: usize,
 ) -> i32 {
+    ixr_runtime_gpu_resources_allocate_batch(handle, 1, message_out, message_capacity)
+}
+
+/// Allocates a bounded batch of retained Metal texture/buffer pairs.
+/// Each set owns a 256x256 RGBA8 texture and a 64 KiB storage buffer.
+/// All new reservations are transactional: if any allocation fails, every
+/// resource created by this call is dropped and the existing retained sets stay intact.
+/// The total number of retained sets is capped at 8 to keep this diagnostic bounded.
+#[unsafe(no_mangle)]
+pub extern "C" fn ixr_runtime_gpu_resources_allocate_batch(
+    handle: *mut IXRRuntimeHandle,
+    set_count: u32,
+    message_out: *mut c_char,
+    message_capacity: usize,
+) -> i32 {
     if handle.is_null() {
         write_message(message_out, message_capacity, "Runtime handle is null");
+        return 2;
+    }
+    let requested = set_count as usize;
+    if requested == 0 || requested > MAX_GPU_PROBE_RESOURCE_SETS {
+        write_message(
+            message_out,
+            message_capacity,
+            "GPU resource batch count must be between 1 and 8",
+        );
         return 2;
     }
     let controller = unsafe { &mut *handle };
@@ -336,68 +361,101 @@ pub extern "C" fn ixr_runtime_gpu_resources_allocate(
             write_message(message_out, message_capacity, "Metal backend is not attached; start Runtime first");
             return 1;
         };
-        if let Some(resources) = controller.gpu_probe_resources.as_ref() {
-            let budget = graphics.budget();
+        let retained_before = controller.gpu_probe_resources.len();
+        if retained_before.checked_add(requested).is_none_or(|total| total > MAX_GPU_PROBE_RESOURCE_SETS) {
             write_message(
                 message_out,
                 message_capacity,
                 &format!(
-                    "GPU probe resources already retained | texture={} bytes | buffer={} bytes | budget_used={} | budget_peak={}",
-                    resources.texture.size_bytes(),
-                    resources.buffer.size_bytes(),
-                    budget.used_bytes(),
-                    budget.peak_bytes()
+                    "GPU resource set limit reached | retained={} | requested={} | maximum={}",
+                    retained_before, requested, MAX_GPU_PROBE_RESOURCE_SETS
                 ),
             );
-            return 0;
+            return 2;
         }
 
-        let (resources, used_before, used_after, peak, limit, payload_bytes) = {
+        let (mut new_resources, used_before, used_after, peak, limit, payload_bytes) = {
             let budget = graphics.budget();
             let used_before = budget.used_bytes();
-            let texture = match graphics.create_texture(TextureDescriptor {
-                width: 256,
-                height: 256,
-                mip_levels: 1,
-                array_length: 1,
-                format: TextureFormat::Rgba8Unorm,
-                usage: TextureUsage::Sampled,
-            }) {
-                Ok(resource) => resource,
-                Err(error) => {
-                    write_message(message_out, message_capacity, &format!("GPU texture allocation failed: {error}"));
-                    return 2;
-                }
-            };
-            let buffer = match graphics.create_buffer(BufferDescriptor {
-                length: 64 * 1024,
-                usage: BufferUsage::Storage,
-            }) {
-                Ok(resource) => resource,
-                Err(error) => {
-                    // The local texture is dropped here, returning its reservation.
-                    write_message(message_out, message_capacity, &format!("GPU buffer allocation failed; texture reservation rolled back: {error}"));
-                    return 2;
-                }
-            };
-            let payload_bytes = texture.size_bytes() + buffer.size_bytes();
-            let used_after = budget.used_bytes();
+            let mut resources = Vec::new();
+            if resources.try_reserve_exact(requested).is_err() {
+                write_message(message_out, message_capacity, "Could not reserve host storage for GPU resource batch");
+                return 2;
+            }
+
+            for index in 0..requested {
+                let texture = match graphics.create_texture(TextureDescriptor {
+                    width: 256,
+                    height: 256,
+                    mip_levels: 1,
+                    array_length: 1,
+                    format: TextureFormat::Rgba8Unorm,
+                    usage: TextureUsage::Sampled,
+                }) {
+                    Ok(resource) => resource,
+                    Err(error) => {
+                        write_message(
+                            message_out,
+                            message_capacity,
+                            &format!(
+                                "GPU batch allocation rolled back at set {} texture: {}",
+                                index + 1,
+                                error
+                            ),
+                        );
+                        return 2;
+                    }
+                };
+                let buffer = match graphics.create_buffer(BufferDescriptor {
+                    length: 64 * 1024,
+                    usage: BufferUsage::Storage,
+                }) {
+                    Ok(resource) => resource,
+                    Err(error) => {
+                        // The current texture and all earlier sets are dropped on return.
+                        write_message(
+                            message_out,
+                            message_capacity,
+                            &format!(
+                                "GPU batch allocation rolled back at set {} buffer: {}",
+                                index + 1,
+                                error
+                            ),
+                        );
+                        return 2;
+                    }
+                };
+                resources.push(RuntimeGpuProbeResources { texture, buffer });
+            }
+
+            let payload_bytes = resources
+                .iter()
+                .map(|set| set.texture.size_bytes() + set.buffer.size_bytes())
+                .sum::<usize>();
             (
-                RuntimeGpuProbeResources { texture, buffer },
+                resources,
                 used_before,
-                used_after,
+                budget.used_bytes(),
                 budget.peak_bytes(),
                 budget.limit_bytes(),
                 payload_bytes,
             )
         };
-        controller.gpu_probe_resources = Some(resources);
+
+        let added_sets = new_resources.len();
+        controller.gpu_probe_resources.append(&mut new_resources);
         write_message(
             message_out,
             message_capacity,
             &format!(
-                "GPU resources RETAINED | texture=256x256 RGBA8 (262144 bytes) | storage_buffer=65536 bytes | payload_reserved={} | budget_limit={} | used_before={} | used_after={} | peak={} | driver_private_overhead=not_measured",
-                payload_bytes, limit, used_before, used_after, peak
+                "GPU resource batch RETAINED | added_sets={} | retained_sets={} | texture_each=262144 bytes | buffer_each=65536 bytes | payload_added={} | budget_limit={} | used_before={} | used_after={} | peak={} | driver_private_overhead=not_measured",
+                added_sets,
+                controller.gpu_probe_resources.len(),
+                payload_bytes,
+                limit,
+                used_before,
+                used_after,
+                peak
             ),
         );
         0
@@ -427,11 +485,13 @@ pub extern "C" fn ixr_runtime_gpu_resources_release(
 
     #[cfg(target_os = "ios")]
     {
-        let released_bytes = controller
-            .gpu_probe_resources
-            .take()
+        let released_sets = std::mem::take(&mut controller.gpu_probe_resources);
+        let released_count = released_sets.len();
+        let released_bytes = released_sets
+            .iter()
             .map(|resources| resources.texture.size_bytes() + resources.buffer.size_bytes())
-            .unwrap_or(0);
+            .sum::<usize>();
+        drop(released_sets);
         let budget = controller.graphics.as_ref().map(|graphics| graphics.budget());
         let used_after = budget.map(|value| value.used_bytes()).unwrap_or(0);
         let peak = budget.map(|value| value.peak_bytes()).unwrap_or(0);
@@ -439,8 +499,8 @@ pub extern "C" fn ixr_runtime_gpu_resources_release(
             message_out,
             message_capacity,
             &format!(
-                "GPU resources RELEASED | payload_released={} | budget_used_after={} | peak={}",
-                released_bytes, used_after, peak
+                "GPU resources RELEASED | released_sets={} | payload_released={} | budget_used_after={} | peak={}",
+                released_count, released_bytes, used_after, peak
             ),
         );
         0
@@ -511,6 +571,26 @@ mod persistent_runtime_tests {
         let release_message = unsafe { core::ffi::CStr::from_ptr(buffer.as_ptr()) }
             .to_str().unwrap();
         assert!(release_message.contains("iOS-only"));
+        ixr_runtime_destroy(handle);
+    }
+
+    #[test]
+    fn gpu_resource_batch_rejects_zero_and_oversized_counts() {
+        let handle = ixr_runtime_create();
+        assert!(!handle.is_null());
+        let mut buffer = [0_i8; 128];
+
+        assert_eq!(
+            ixr_runtime_gpu_resources_allocate_batch(handle, 0, buffer.as_mut_ptr(), buffer.len()),
+            2
+        );
+        assert_eq!(
+            ixr_runtime_gpu_resources_allocate_batch(handle, 9, buffer.as_mut_ptr(), buffer.len()),
+            2
+        );
+
+        let message = unsafe { core::ffi::CStr::from_ptr(buffer.as_ptr()) }.to_str().unwrap();
+        assert!(message.contains("between 1 and 8"));
         ixr_runtime_destroy(handle);
     }
 
