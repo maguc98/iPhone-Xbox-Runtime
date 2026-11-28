@@ -120,10 +120,12 @@ pub enum PeImportError {
     InvalidOrdinalThunk { value: u64 },
     TooManyModules,
     TooManySymbols { module_rva: u32 },
+    AllocationFailed,
 }
 
-const MAX_IMPORT_MODULES: usize = 4096;
-const MAX_IMPORT_SYMBOLS: usize = 65_536;
+const MAX_IMPORT_MODULES: usize = 256;
+/// Maximum across the entire import graph, not per DLL.
+const MAX_IMPORT_SYMBOLS: usize = 16_384;
 const MAX_IMPORT_STRING_BYTES: usize = 260;
 const IMAGE_ORDINAL_FLAG64: u64 = 1 << 63;
 
@@ -259,6 +261,9 @@ impl<'a> Pe32PlusImage<'a> {
         }
 
         let mut modules = Vec::new();
+        modules.try_reserve_exact(descriptor_count)
+            .map_err(|_| PeImportError::AllocationFailed)?;
+        let mut total_symbols = 0usize;
         let mut terminated = false;
         for index in 0..descriptor_count {
             let delta = u32::try_from(index.checked_mul(20).ok_or(
@@ -295,7 +300,7 @@ impl<'a> Pe32PlusImage<'a> {
                 return Err(PeImportError::MalformedDescriptorTable { rva: descriptor_rva });
             }
 
-            let name = self.read_import_string(name_rva)
+            let name = self.read_import_string(name_rva)?
                 .ok_or(PeImportError::InvalidModuleName { rva: name_rva })?;
             if name.is_empty() {
                 return Err(PeImportError::InvalidModuleName { rva: name_rva });
@@ -305,7 +310,7 @@ impl<'a> Pe32PlusImage<'a> {
             } else {
                 original_first_thunk
             };
-            let symbols = self.read_import_thunks(lookup_table_rva)?;
+            let symbols = self.read_import_thunks(lookup_table_rva, &mut total_symbols)?;
             modules.push(PeImportModule {
                 name,
                 lookup_table_rva,
@@ -319,22 +324,35 @@ impl<'a> Pe32PlusImage<'a> {
         Ok(modules)
     }
 
-    fn read_import_string(&self, rva: u32) -> Option<Vec<u8>> {
+    fn read_import_string(&self, rva: u32) -> Result<Option<Vec<u8>>, PeImportError> {
         let mut value = Vec::new();
         for index in 0..MAX_IMPORT_STRING_BYTES {
-            let delta = u32::try_from(index).ok()?;
-            let current_rva = rva.checked_add(delta)?;
-            let file_offset = self.rva_to_file_offset(current_rva, 1)?;
-            let byte = *self.file.get(file_offset)?;
+            let Some(delta) = u32::try_from(index).ok() else {
+                return Ok(None);
+            };
+            let Some(current_rva) = rva.checked_add(delta) else {
+                return Ok(None);
+            };
+            let Some(file_offset) = self.rva_to_file_offset(current_rva, 1) else {
+                return Ok(None);
+            };
+            let Some(&byte) = self.file.get(file_offset) else {
+                return Ok(None);
+            };
             if byte == 0 {
-                return Some(value);
+                return Ok(Some(value));
             }
+            value.try_reserve(1).map_err(|_| PeImportError::AllocationFailed)?;
             value.push(byte);
         }
-        None
+        Ok(None)
     }
 
-    fn read_import_thunks(&self, table_rva: u32) -> Result<Vec<PeImportSymbol>, PeImportError> {
+    fn read_import_thunks(
+        &self,
+        table_rva: u32,
+        total_symbols: &mut usize,
+    ) -> Result<Vec<PeImportSymbol>, PeImportError> {
         let mut symbols = Vec::new();
         for index in 0..MAX_IMPORT_SYMBOLS {
             let delta = u32::try_from(index.checked_mul(8).ok_or(
@@ -349,12 +367,17 @@ impl<'a> Pe32PlusImage<'a> {
             if value == 0 {
                 return Ok(symbols);
             }
+            if *total_symbols >= MAX_IMPORT_SYMBOLS {
+                return Err(PeImportError::TooManySymbols { module_rva: table_rva });
+            }
 
             if value & IMAGE_ORDINAL_FLAG64 != 0 {
                 if value & 0x7fff_ffff_ffff_0000 != 0 {
                     return Err(PeImportError::InvalidOrdinalThunk { value });
                 }
+                symbols.try_reserve(1).map_err(|_| PeImportError::AllocationFailed)?;
                 symbols.push(PeImportSymbol::Ordinal { ordinal: value as u16 });
+                *total_symbols += 1;
             } else {
                 let name_rva = u32::try_from(value)
                     .map_err(|_| PeImportError::InvalidImportName { rva: u32::MAX })?;
@@ -364,12 +387,14 @@ impl<'a> Pe32PlusImage<'a> {
                     .map_err(|_| PeImportError::InvalidImportName { rva: name_rva })?;
                 let symbol_rva = name_rva.checked_add(2)
                     .ok_or(PeImportError::InvalidImportName { rva: name_rva })?;
-                let name = self.read_import_string(symbol_rva)
+                let name = self.read_import_string(symbol_rva)?
                     .ok_or(PeImportError::InvalidImportName { rva: symbol_rva })?;
                 if name.is_empty() {
                     return Err(PeImportError::InvalidImportName { rva: symbol_rva });
                 }
+                symbols.try_reserve(1).map_err(|_| PeImportError::AllocationFailed)?;
                 symbols.push(PeImportSymbol::Name { hint, name });
+                *total_symbols += 1;
             }
         }
         Err(PeImportError::TooManySymbols { module_rva: table_rva })
