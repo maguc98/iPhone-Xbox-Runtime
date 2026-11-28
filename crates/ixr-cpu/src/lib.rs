@@ -798,11 +798,11 @@ pub fn execute_x86_64(
                 if instruction.op0_kind() == OpKind::Register
                     && instruction.op1_kind() == OpKind::Memory =>
             {
-                let Some(dst) = register_index(instruction.op0_register()) else {
+                let Some(_dst) = gpr_slice(instruction.op0_register()) else {
                     return Err(CpuError::UnsupportedInstruction { ip, mnemonic });
                 };
                 let address = memory_address(&state, &instruction, ip)?;
-                state.gpr[dst] = address;
+                write_gpr_register(&mut state, instruction.op0_register(), address);
                 state.rip = next_ip;
             }
             Mnemonic::Movzx | Mnemonic::Movsx | Mnemonic::Movsxd
