@@ -12,6 +12,7 @@ use crate::{
     BackendError, BufferDescriptor, BufferUsage, GraphicsBackend, TextureDescriptor,
     TextureFormat, TextureUsage,
 };
+use ixr_memory::MemoryBudget;
 
 const MAX_DIAGNOSTIC_READBACK_BYTES: usize = 16 * 1024 * 1024;
 
@@ -200,6 +201,38 @@ impl MetalBackend {
             clear_pixel_bgra8,
             center_pixel_bgra8,
         })
+    }
+
+    /// Validates the triangle while charging its render-target payload to the
+    /// Runtime-wide memory budget. The reservation remains live until rendering
+    /// and CPU readback finish, then is released automatically.
+    ///
+    /// This accounts for the target texture's estimated pixel payload. It does
+    /// not claim to measure Metal driver metadata or other private allocations.
+    pub fn validate_test_triangle_with_budget(
+        &self,
+        width: u32,
+        height: u32,
+        budget: &MemoryBudget,
+    ) -> Result<MetalTriangleValidation, BackendError> {
+        let descriptor = TextureDescriptor {
+            width,
+            height,
+            mip_levels: 1,
+            array_length: 1,
+            format: TextureFormat::Bgra8Unorm,
+            usage: TextureUsage::RenderTarget,
+        };
+        let target_bytes = descriptor
+            .estimated_size_bytes()
+            .map_err(|error| BackendError::new(error.to_string()))?;
+        let _reservation = budget.try_reserve(target_bytes).map_err(|error| {
+            BackendError::new(format!(
+                "Metal diagnostic target rejected by shared Runtime memory budget: {error}"
+            ))
+        })?;
+
+        self.validate_test_triangle(width, height)
     }
 }
 
@@ -491,5 +524,18 @@ mod device_tests {
             .expect("BGRA8 readback should succeed");
 
         assert_eq!(actual, expected);
+    }
+
+    #[test]
+    fn triangle_validation_reserves_and_releases_shared_runtime_budget() {
+        let backend = MetalBackend::new().expect("Metal device should be available");
+        let budget = MemoryBudget::new(32 * 32 * 4);
+        let result = backend
+            .validate_test_triangle_with_budget(32, 32, &budget)
+            .expect("triangle target should fit the shared memory budget");
+
+        assert_ne!(result.clear_pixel_bgra8, result.center_pixel_bgra8);
+        assert_eq!(budget.used_bytes(), 0, "temporary render target reservation must be released");
+        assert_eq!(budget.peak_bytes(), 32 * 32 * 4);
     }
 }

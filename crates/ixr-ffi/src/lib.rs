@@ -6,7 +6,7 @@ use core::ptr;
 use ixr_core::{Runtime, RuntimeConfig};
 
 #[cfg(target_os = "ios")]
-use ixr_graphics::MetalBackend;
+use ixr_graphics::{GraphicsDevice, MetalBackend};
 
 #[unsafe(no_mangle)]
 pub extern "C" fn ixr_ffi_abi_version() -> u32 { 1 }
@@ -157,7 +157,7 @@ mod tests {
 pub struct IXRRuntimeHandle {
     runtime: Runtime,
     #[cfg(target_os = "ios")]
-    graphics: Option<MetalBackend>,
+    graphics: Option<GraphicsDevice<MetalBackend>>,
 }
 
 #[unsafe(no_mangle)]
@@ -180,21 +180,34 @@ pub extern "C" fn ixr_runtime_start(handle: *mut IXRRuntimeHandle, message_out: 
     }
     #[cfg(target_os = "ios")]
     {
+        let budget = match controller.runtime.memory_budget() {
+            Some(budget) => budget.clone(),
+            None => {
+                write_message(message_out, message_capacity, "Runtime memory budget is unavailable after bootstrap");
+                return 2;
+            }
+        };
         if controller.graphics.is_none() {
             match MetalBackend::new() {
-                Ok(backend) => controller.graphics = Some(backend),
+                Ok(backend) => controller.graphics = Some(GraphicsDevice::new(backend, budget)),
                 Err(error) => { write_message(message_out, message_capacity, &format!("Metal initialization failed: {error}")); return 1; }
             }
         }
         if !controller.runtime.status().graphics_ready {
             if let Err(error) = controller.runtime.mark_graphics_ready() {
+                controller.graphics = None;
                 write_message(message_out, message_capacity, &format!("Graphics-ready transition failed: {error}")); return 2;
             }
         }
         if let Err(error) = controller.runtime.start() {
+            controller.graphics = None;
             write_message(message_out, message_capacity, &format!("Runtime start failed: {error}")); return 2;
         }
-        write_message(message_out, message_capacity, &format!("Runtime RUNNING | Metal device={} | game execution not implemented", controller.graphics.as_ref().map(|g| g.name()).unwrap_or_else(|| "unknown".to_string())));
+        let graphics = controller.graphics.as_ref().expect("Metal device initialized above");
+        write_message(message_out, message_capacity, &format!(
+            "Runtime RUNNING | Metal device={} | shared budget={} bytes | game execution not implemented",
+            graphics.backend().name(), graphics.budget().limit_bytes()
+        ));
         0
     }
     #[cfg(not(target_os = "ios"))]
@@ -208,13 +221,14 @@ pub extern "C" fn ixr_runtime_start(handle: *mut IXRRuntimeHandle, message_out: 
 pub extern "C" fn ixr_runtime_stop(handle: *mut IXRRuntimeHandle, message_out: *mut c_char, message_capacity: usize) -> i32 {
     if handle.is_null() { write_message(message_out, message_capacity, "Runtime handle is null"); return 2; }
     let controller = unsafe { &mut *handle };
+    // Drop the platform backend before Runtime releases the shared budget.
+    #[cfg(target_os = "ios")]
+    { controller.graphics = None; }
     if matches!(controller.runtime.status().state, ixr_core::RuntimeState::Running | ixr_core::RuntimeState::Ready) {
         if let Err(error) = controller.runtime.stop() {
             write_message(message_out, message_capacity, &format!("Runtime stop failed: {error}")); return 2;
         }
     }
-    #[cfg(target_os = "ios")]
-    { controller.graphics = None; }
     write_message(message_out, message_capacity, "Runtime STOPPED; owned bootstrap resources released");
     0
 }
@@ -233,6 +247,53 @@ pub extern "C" fn ixr_runtime_status(handle: *const IXRRuntimeHandle, message_ou
 pub extern "C" fn ixr_runtime_destroy(handle: *mut IXRRuntimeHandle) {
     if handle.is_null() { return; }
     unsafe { drop(Box::from_raw(handle)); }
+}
+
+/// Runs the Metal triangle diagnostic through the persistent Runtime-owned
+/// graphics device, charging the render target to the same shared memory budget.
+#[unsafe(no_mangle)]
+pub extern "C" fn ixr_runtime_metal_diagnostic(
+    handle: *mut IXRRuntimeHandle,
+    message_out: *mut c_char,
+    message_capacity: usize,
+) -> i32 {
+    if handle.is_null() {
+        write_message(message_out, message_capacity, "Runtime handle is null");
+        return 2;
+    }
+    let controller = unsafe { &mut *handle };
+
+    #[cfg(target_os = "ios")]
+    {
+        let Some(graphics) = controller.graphics.as_ref() else {
+            write_message(message_out, message_capacity, "Metal backend is not attached; start Runtime first");
+            return 1;
+        };
+        let budget = graphics.budget();
+        let used_before = budget.used_bytes();
+        match graphics.backend().validate_test_triangle_with_budget(64, 64, budget) {
+            Ok(validation) => {
+                let message = format!(
+                    "Rust Metal PASS | device={} | size={}x{} | clear={:?} | center={:?} | shared_budget={} | used_before={} | peak={} | used_after={}",
+                    graphics.backend().name(), validation.width, validation.height,
+                    validation.clear_pixel_bgra8, validation.center_pixel_bgra8,
+                    budget.limit_bytes(), used_before, budget.peak_bytes(), budget.used_bytes()
+                );
+                write_message(message_out, message_capacity, &message);
+                0
+            }
+            Err(error) => {
+                write_message(message_out, message_capacity, &error.to_string());
+                2
+            }
+        }
+    }
+
+    #[cfg(not(target_os = "ios"))]
+    {
+        write_message(message_out, message_capacity, "Runtime-owned Metal diagnostic is iOS-only");
+        3
+    }
 }
 
 #[cfg(all(test, not(target_os = "ios")))]

@@ -74,7 +74,8 @@
 - [x] Cache decoded chunks through the shared LRU cache, with cache-pressure fallback.
 - [x] Runtime creates per-load fixed workspaces from validated table maxima; workspace, table, package index, and cached payload reservations share one budget.
 - [ ] Add further codecs only when required by a documented container specification.
-- [ ] Connect actual runtime and native Metal allocations to shared budget.
+- [x] Attach the Runtime-owned Metal GraphicsDevice to the shared MemoryBudget and reserve the diagnostic render target during GPU execution.
+- [ ] Extend accounting to all persistent/transient GPU resources and measure backend-private allocation overhead.
 - [ ] Add iOS memory-pressure callbacks and runtime telemetry.
 - [x] Reserve raw guest program bytes and default interpreter guest-memory bytes during Runtime CPU execution.
 - [ ] Measure a device-specific ceiling and safety reserve on iPhone 12 mini (not yet measured).
@@ -88,8 +89,8 @@
 - [x] Add invalid-config, illegal-transition, start-gate and shutdown-release tests.
 - [x] Connect file-backed PackageReader ownership to Runtime; package indexes share the runtime budget and are released on stop.
 - [x] Make Runtime own registered chunk tables and expose decoded-range reads; stop releases chunk tables, readers, and the LRU cache.
-- [ ] Connect the bootstrap coordinator to the Swift/iOS FFI entrypoint.
+- [x] Connect the bootstrap coordinator to the Swift/iOS FFI entrypoint.
 - [x] Execute a bounded raw x86-64 validation program loaded from a Runtime-owned resource; interpreter guest memory is fallibly allocated and budget-reserved during execution.
 - [ ] Implement a persistent guest address space, decoded/chunked executable resource mapping, and Windows x64 ABI/process semantics.
-- [ ] Attach the actual Metal backend lifetime to Runtime and shared GPU budget.
+- [x] Attach the Metal backend lifetime to the persistent Runtime handle and share its MemoryBudget.
 - [ ] Add recoverable initialization errors, structured logs and diagnostics.

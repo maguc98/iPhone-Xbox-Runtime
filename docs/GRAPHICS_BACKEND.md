@@ -38,7 +38,10 @@ costs before the memory ceiling is treated as a reliable device limit.
 ## iOS Metal backend
 
 The iOS-only metal_backend module creates a system MTLDevice, an MTLCommandQueue,
-native MTLBuffer objects, and 2D/2D-array MTLTexture objects. It supports the
+native MTLBuffer objects, and 2D/2D-array MTLTexture objects. The persistent
+SwiftUI Runtime handle now owns a GraphicsDevice<MetalBackend> that shares the
+Runtime's MemoryBudget. The Rust-owned diagnostic reserves the render target's
+estimated payload against that same budget until rendering and readback finish. It supports the
 uncompressed formats represented by TextureFormat and maps the portable usage
 flags to Metal usage flags. Buffers use shared storage mode. Textures currently
 also use MTLStorageMode::Shared so the diagnostic path can access pixel data
@@ -48,6 +51,12 @@ mode a resource policy rather than forcing every texture to be CPU-visible.
 ## Diagnostic rendering and pixel transfer
 
 The backend exposes these synchronous diagnostics:
+
+- validate_test_triangle_with_budget runs the same pixel validation while
+  holding an RAII reservation for the BGRA8 render target. The SwiftUI probe
+  calls it through the persistent Runtime handle and reports budget limit,
+  used-before, peak and used-after counters. The reservation is released after
+  readback, including error paths.
 
 - submit_empty_command_buffer commits an empty command buffer and waits for
   completion. This validates command submission only.
@@ -83,8 +92,9 @@ the target A14 device, before they can be considered runtime-validated.
 
 Not implemented yet:
 
-- A device test harness that invokes validate_test_triangle and reports the
-  sampled pixel values from an actual iPhone.
+- Execute the SwiftUI device diagnostic on a physical iPhone 12 mini and
+  capture the sampled pixels and shared-budget counters. The harness is
+  implemented, but hardware execution is still pending.
 - UIKit/CAMetalLayer drawable acquisition and on-screen presentation.
 - Texture arrays, other pixel formats, mip-level transfer and GPU-only
   private-resource staging/blit readback.

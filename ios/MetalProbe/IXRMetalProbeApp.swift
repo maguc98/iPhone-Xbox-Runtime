@@ -55,7 +55,7 @@ struct ProbeView: View {
                         .frame(maxWidth: .infinity).padding()
                 }
                 .buttonStyle(.bordered)
-                .disabled(running)
+                .disabled(running || !runtimeStarted || runtimeHandle == nil)
             }
         }
         .padding()
@@ -110,12 +110,16 @@ struct ProbeView: View {
     }
 
     private func runMetalDiagnostic() {
+        guard let handle = runtimeHandle, runtimeStarted else {
+            report = "Start Runtime before running the budgeted Metal diagnostic."
+            return
+        }
         running = true
-        report = "Calling Rust Metal diagnostic…"
+        report = "Calling Runtime-owned Rust Metal diagnostic…"
         DispatchQueue.global(qos: .userInitiated).async {
             var buffer = [CChar](repeating: 0, count: 1024)
             let status = buffer.withUnsafeMutableBufferPointer { ptr in
-                ixr_metal_diagnostic(ptr.baseAddress!, ptr.count)
+                ixr_runtime_metal_diagnostic(handle, ptr.baseAddress!, ptr.count)
             }
             let text = String(cString: buffer)
             DispatchQueue.main.async {

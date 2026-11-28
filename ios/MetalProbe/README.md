@@ -7,12 +7,13 @@ The diagnostic path is:
 
 `SwiftUI → C ABI (ixr-ffi) → ixr-graphics::MetalBackend → Apple Metal`
 
-Press **Run Rust Metal Diagnostic** to:
+Press **Start Runtime** first, then press **Metal Render Diagnostic** to execute through the Runtime-owned Metal backend and shared memory budget:
 
 1. Query the exported ABI version and ping value.
 2. Create the Rust `MetalBackend`.
 3. Render the backend's diagnostic triangle into an offscreen BGRA8 target.
-4. Read pixels back and report the device name and validation result.
+4. Read pixels back and report the device name, sampled pixels, and shared-budget counters.
+5. Reserve the render-target payload for the duration of rendering/readback and release it afterward.
 
 ## Build integration
 
