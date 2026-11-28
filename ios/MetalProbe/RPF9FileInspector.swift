@@ -42,7 +42,8 @@ struct RPF9FileInspectorHost<Content: View>: View {
             allowsMultipleSelection: false
         ) { result in
             switch result {
-            case .success(let url):
+            case .success(let urls):
+                guard let url = urls.first else { return }
                 inspect(url)
             case .failure(let error):
                 report = "文件选择失败\n\(error.localizedDescription)"
