@@ -1564,12 +1564,32 @@ pub fn execute_x86_64(
                 push_u64(&mut state, ip, value)?;
                 state.rip = next_ip;
             }
+            Mnemonic::Push if instruction.op0_kind() == OpKind::Memory => {
+                if instruction.memory_size().size() != 8 {
+                    return Err(CpuError::UnsupportedInstruction { ip, mnemonic });
+                }
+                // PUSH reads the source using the pre-decrement stack state.
+                let address = memory_address(&state, &instruction, ip)?;
+                let value = load_u64(&state, ip, address)?;
+                push_u64(&mut state, ip, value)?;
+                state.rip = next_ip;
+            }
             Mnemonic::Push if instruction.op0_kind() == OpKind::Register => {
                 let Some(src) = register_index(instruction.op0_register()) else {
                     return Err(CpuError::UnsupportedInstruction { ip, mnemonic });
                 };
                 let value = state.gpr[src];
                 push_u64(&mut state, ip, value)?;
+                state.rip = next_ip;
+            }
+            Mnemonic::Pop if instruction.op0_kind() == OpKind::Memory => {
+                if instruction.memory_size().size() != 8 {
+                    return Err(CpuError::UnsupportedInstruction { ip, mnemonic });
+                }
+                let value = pop_u64(&mut state, ip)?;
+                // POP computes an RSP-based destination using the updated RSP.
+                let address = memory_address(&state, &instruction, ip)?;
+                store_u64(&mut state, ip, address, value)?;
                 state.rip = next_ip;
             }
             Mnemonic::Pop if instruction.op0_kind() == OpKind::Register => {
