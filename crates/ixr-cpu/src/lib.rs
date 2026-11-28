@@ -5,7 +5,7 @@
 //! safe Rust so guest semantics can be tested before selecting a larger engine.
 //!
 //! Implemented: partial-width GPR moves, arithmetic/ADC/SBB, logic, unary/shift operations, MUL/IMUL, DIV/IDIV, CMPXCHG, CMOVcc/SETcc, XCHG/XADD, immediate and memory stack operations, bounded memory,
-//! SSE2 XMM operations (MOVDQU/PXOR/PAND/PANDN/POR/PADD/PSUB/PCMPEQ/PMOVMSKB/PUNPCK), NOP, branches, CALL/RET,
+//! SSE2 XMM operations (MOVDQU/PXOR/PAND/PANDN/POR/PADD/PSUB/PCMPEQ/PMOVMSKB/PUNPCK/PSHUFD), NOP, branches, CALL/RET,
 //! PUSH/POP and LEAVE. Calls and stack operations use RSP in bounded guest
 //! memory. Full ISA coverage, AVX/AVX2, Windows ABI, exceptions, and generated
 //! ARM64 code are not implemented.
@@ -841,7 +841,7 @@ fn condition(state: &CpuState, mnemonic: Mnemonic) -> Option<bool> {
 /// - 8/16/32/64-bit GPR MOV/ADD/ADC/SUB/SBB/CMP/AND/OR/XOR/TEST/INC/DEC/NEG/NOT/SHL/SHR/SAR/XCHG/XADD/CMPXCHG/BSWAP/BSF/BSR
 /// - Bounded guest-memory GPR MOV from registers/immediates, arithmetic/logic/unary/shift/XCHG
 /// - MOVZX/MOVSX/MOVSXD, one/two/three-operand MUL/IMUL, bounded DIV/IDIV, partial-width LEA and immediate PUSH
-/// - SSE2 XMM MOVDQU, PXOR/PAND/PANDN/POR, packed PADD/PSUB, PCMPEQB/W/D, PMOVMSKB and PUNPCKL/H
+/// - SSE2 XMM MOVDQU, PXOR/PAND/PANDN/POR, packed PADD/PSUB, PCMPEQB/W/D, PMOVMSKB, PUNPCKL/H and PSHUFD
 /// - CMOVcc (16/32/64-bit GPR destinations), SETcc (8-bit GPR/memory), NOP, JMP/Jcc,
 ///   JRCXZ, LOOP/LOOPE/LOOPNE
 /// - CALL/RET, register/immediate/memory PUSH and register/memory POP, LEAVE using the bounded guest stack
