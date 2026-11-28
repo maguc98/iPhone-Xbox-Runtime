@@ -460,6 +460,7 @@ mod tests {
         put_u32(&mut bytes, section + 16, RAW_SIZE as u32);
         put_u32(&mut bytes, section + 20, RAW_OFFSET as u32);
         put_u32(&mut bytes, section + 36, IMAGE_SCN_MEM_EXECUTE | 0x4000_0000);
+        bytes[RAW_OFFSET..RAW_OFFSET + RAW_SIZE].fill(0xA5);
         bytes
     }
 
@@ -484,7 +485,8 @@ mod tests {
         let mut memory = GuestMemory::try_new(&budget, image.image_base, 0x2000).unwrap();
         image.map_into(&mut memory).unwrap();
 
-        assert_eq!(&memory.as_slice()[RAW_OFFSET..RAW_OFFSET + RAW_SIZE],
+        assert_eq!(&memory.as_slice()[..HEADERS_SIZE], &file[..HEADERS_SIZE]);
+        assert_eq!(&memory.as_slice()[0x1000..0x1200],
             &file[RAW_OFFSET..RAW_OFFSET + RAW_SIZE]);
         assert!(memory.as_slice()[0x1200..0x1300].iter().all(|byte| *byte == 0));
         assert_eq!(budget.used_bytes(), 0x2000);
