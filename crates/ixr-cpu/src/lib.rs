@@ -2217,6 +2217,67 @@ mod tests {
     }
 
     #[test]
+    fn pcmpeqb_pcmpeqw_and_pcmpeqd_generate_lane_masks() {
+        let mut byte_state = CpuState::new();
+        let lhs = [1_u8, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14, 15, 16];
+        let rhs = [1_u8, 0, 3, 0, 5, 0, 7, 0, 9, 0, 11, 0, 13, 0, 15, 0];
+        assert!(byte_state.set_xmm_register(Register::XMM0, lhs));
+        assert!(byte_state.set_xmm_register(Register::XMM1, rhs));
+        let byte = execute_x86_64(&[0x66, 0x0F, 0x74, 0xC1, 0xC3], byte_state, 4).unwrap();
+        assert_eq!(
+            byte.xmm_register(Register::XMM0),
+            Some([
+                0xFF, 0, 0xFF, 0, 0xFF, 0, 0xFF, 0,
+                0xFF, 0, 0xFF, 0, 0xFF, 0, 0xFF, 0
+            ])
+        );
+
+        let mut word_state = CpuState::new();
+        let words_left = [0x34_u8, 0x12, 0xCD, 0xAB, 0x78, 0x56, 0xEF, 0xBE,
+            1, 0, 2, 0, 3, 0, 4, 0];
+        let words_right = [0x34_u8, 0x12, 0x00, 0x00, 0x78, 0x56, 0x00, 0x00,
+            1, 0, 0, 0, 3, 0, 0, 0];
+        assert!(word_state.set_xmm_register(Register::XMM0, words_left));
+        assert!(word_state.set_xmm_register(Register::XMM1, words_right));
+        let word = execute_x86_64(&[0x66, 0x0F, 0x75, 0xC1, 0xC3], word_state, 4).unwrap();
+        assert_eq!(
+            word.xmm_register(Register::XMM0),
+            Some([
+                0xFF, 0xFF, 0, 0, 0xFF, 0xFF, 0, 0,
+                0xFF, 0xFF, 0, 0, 0xFF, 0xFF, 0, 0
+            ])
+        );
+
+        let mut dword_state = CpuState::new();
+        let dwords_left = [1_u8, 0, 0, 0, 2, 0, 0, 0, 3, 0, 0, 0, 4, 0, 0, 0];
+        let dwords_right = [1_u8, 0, 0, 0, 0, 0, 0, 0, 3, 0, 0, 0, 0, 0, 0, 0];
+        assert!(dword_state.set_xmm_register(Register::XMM0, dwords_left));
+        assert!(dword_state.set_xmm_register(Register::XMM1, dwords_right));
+        let dword = execute_x86_64(&[0x66, 0x0F, 0x76, 0xC1, 0xC3], dword_state, 4).unwrap();
+        assert_eq!(
+            dword.xmm_register(Register::XMM0),
+            Some([
+                0xFF, 0xFF, 0xFF, 0xFF, 0, 0, 0, 0,
+                0xFF, 0xFF, 0xFF, 0xFF, 0, 0, 0, 0
+            ])
+        );
+    }
+
+    #[test]
+    fn pmovmskb_extracts_byte_sign_bits_and_zero_extends_eax() {
+        let mut state = CpuState::new();
+        assert!(state.set_register(Register::RAX, u64::MAX));
+        let bytes = [
+            0x80_u8, 0x01, 0xFF, 0x00, 0x7F, 0x80, 0x00, 0x80,
+            0x01, 0x7F, 0x00, 0xFF, 0x01, 0x00, 0x7F, 0x80,
+        ];
+        assert!(state.set_xmm_register(Register::XMM0, bytes));
+        // High bits at byte positions 0,2,5,7,11,15 => 0x88A5.
+        let result = execute_x86_64(&[0x66, 0x0F, 0xD7, 0xC0, 0xC3], state, 4).unwrap();
+        assert_eq!(result.register(Register::RAX), Some(0x88A5));
+    }
+
+    #[test]
     fn packed_integer_add_sub_support_all_sse2_lane_widths() {
         let lhs = [0xFF_u8; 16];
         let rhs = [0x01_u8; 16];
