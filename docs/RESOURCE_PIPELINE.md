@@ -46,7 +46,7 @@ Each cache has a local capacity and can also share a global `MemoryBudget` with 
 - Descriptor memory is reserved against the shared MemoryBudget before allocation; parsing does not create an intermediate descriptor vector.
 - The writer fills a caller-owned exact-size buffer and does not allocate.
 
-IXCT is currently a serializable sidecar metadata record. It is not yet embedded in an IXRP package, and it does not parse GTA VI's native archive format. The next package-format step is to define how IXCT records are located by a versioned package index and consumed by PackageReader.
+IXCT is embedded in the self-authored IXRP v2 package format. It is still not a parser for GTA VI's native archive format.
 
 ## IXRP v2 multi-resource packages
 
@@ -59,11 +59,21 @@ IXCT is currently a serializable sidecar metadata record. It is not yet embedded
 
 IXRP v2 and its codecs are still our own generic runtime package format. They do not establish or parse GTA VI's native archive structure.
 
+## Runtime and iOS bridge
+
+- Runtime can own multiple file-backed IXRP v2 packages and charges the retained package index to its shared `MemoryBudget`.
+- `read_decoded_resource_range_v2` lazily loads the resource's IXCT table, allocates a fixed workspace sized to the table's maximum chunk sizes, and reads only the requested decoded range.
+- The temporary table and workspace reservations are released after the operation; the package index remains owned until Runtime stop.
+- The C ABI exposes v2 package open and decoded-range read functions. The SwiftUI probe builds a tiny two-chunk package and requests a range across the chunk boundary.
+- Unlike the older IXRP v1 path, the first v2 Runtime bridge currently does not use the LRU decoded-chunk cache. Persistent table caching and v2 cache integration are follow-up optimizations.
+- CI compilation and synthetic tests verify the bridge wiring; physical iPhone execution is still required to validate I/O performance, memory use and thermal behavior.
+
 ## Not implemented
 
 - Concrete codec implementations and format-specific decompression
 - Actual Xbox / GTA VI archive format parsing
 - Async or concurrent reads from one reader instance
+- Content-hash deduplication and production asset manifests
 - GPU upload or Metal resource residency
 - On-device memory-pressure integration
 
