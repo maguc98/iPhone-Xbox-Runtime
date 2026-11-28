@@ -44,7 +44,7 @@ native iOS Metal API independently; it is not bridged to the Rust backend.
 GitHub Actions builds this probe for the iOS Simulator. Device execution still
 requires installing/signing it on an iPhone.
 
-## Current graphics diagnostic
+## Bounded resource pipeline\n\nThe runtime can own file-backed IXRP package readers. Opening a package charges its index and a conservative estimate of retained hash-map storage to the runtime-wide memory budget. The package reader supports bounded chunk reads into a fixed decompression workspace and a caller-supplied decoder callback. Runtime shutdown drops package readers and releases their metadata reservations. The current package format is an IXR research fixture only; no GTA archive format or production game codec is implemented.\n\n## Current graphics diagnostic
 
 The iOS-only MetalBackend can render the self-authored
 crates/ixr-graphics/shaders/test_triangle.metal into an offscreen BGRA8 target.
