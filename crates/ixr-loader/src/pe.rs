@@ -42,9 +42,6 @@ pub enum PeError {
     OverlappingRawSections { first: usize, second: usize },
     InvalidDataDirectoryCount { count: u32, available: usize },
     InvalidEntryPoint { address: u32 },
-    GuestImageBaseMismatch { expected: u64, actual: u64 },
-    GuestMemoryTooSmall { required: usize, available: usize },
-    GuestMemory(GuestMemoryError),
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -416,6 +413,7 @@ fn ranges_overlap(a_start: u64, a_end: u64, b_start: u64, b_end: u64) -> bool {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use ixr_memory::MemoryBudget;
 
     const PE_OFFSET: usize = 0x80;
     const OPTIONAL_OFFSET: usize = PE_OFFSET + 4 + COFF_HEADER_SIZE;
