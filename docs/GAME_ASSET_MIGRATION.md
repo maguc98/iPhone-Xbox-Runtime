@@ -27,8 +27,8 @@ Move only the runtime-required assets into a compact, independently streamable r
 
 ## Current implementation status
 
-- **Implemented:** bounded IXRP v1 resource reads; stored/zlib chunk decoding; LRU decoded cache; shared memory accounting; standalone IXCT v1 serialized chunk-table record.
-- **Not implemented:** IXCT embedding in a package index; asset packer; content-hash deduplication; GTA VI native archive adapter; GTA-specific codecs; full game executable/process compatibility.
+- **Implemented:** bounded IXRP v1 resource reads; stored/zlib chunk decoding; LRU decoded cache; shared memory accounting; standalone IXCT v1 serialized chunk-table record; bounded host-side per-resource packer that retains Zlib only when it saves at least the configured threshold and otherwise stores raw chunk bytes.
+- **Not implemented:** IXCT embedding in a package index; multi-resource package assembler / package-v2 reader; content-hash deduplication; GTA VI native archive adapter; GTA-specific codecs; full game executable/process compatibility.
 - The repository does not currently contain GTA VI source archives or an authorized sample that establishes the game's native container semantics. Therefore no GTA VI archive parser or playable-game result is claimed.
 
-The next coding milestone is a compact host-side packer plus a versioned package index that embeds IXCT records and can be read directly by the existing file-backed streaming path.
+The next coding milestone is a multi-resource package assembler plus a versioned package index that embeds IXCT records and can be read directly by the existing file-backed streaming path. The current packer already handles one resource at a time and writes its encoded payload plus a separately serializable IXCT table.
