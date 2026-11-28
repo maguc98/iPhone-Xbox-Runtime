@@ -9,6 +9,7 @@ use std::fs::File;
 use std::io::{self, Read, Seek, SeekFrom};
 use std::path::Path;
 
+use ixr_memory::{MemoryBudget, MemoryReservation, ReserveError};
 use super::decompression::{DecodeError, DecompressionWorkspace};
 use super::{HEADER_SIZE, INDEX_ENTRY_SIZE, PACKAGE_MAGIC, PACKAGE_VERSION, ResourceEntry, ResourceId};
 
@@ -28,6 +29,8 @@ pub enum StreamError {
     DuplicateId(ResourceId),
     ResourceNotFound(ResourceId),
     RangeOutOfBounds,
+    MemoryBudget(ReserveError),
+    AllocationFailed { bytes: usize },
 }
 
 impl std::fmt::Display for StreamError {
@@ -48,6 +51,8 @@ impl std::fmt::Display for StreamError {
             Self::DuplicateId(id) => write!(f, "duplicate IXRP resource id {}", id.0),
             Self::ResourceNotFound(id) => write!(f, "IXRP resource {} was not found", id.0),
             Self::RangeOutOfBounds => f.write_str("requested range is outside the resource"),
+            Self::MemoryBudget(error) => write!(f, "package index exceeds runtime memory budget: {error}"),
+            Self::AllocationFailed { bytes } => write!(f, "could not allocate {bytes} bytes for package index"),
         }
     }
 }
@@ -75,10 +80,27 @@ pub struct PackageReader<R> {
     reader: R,
     entries: HashMap<ResourceId, ResourceEntry>,
     file_len: u64,
+    index_reservation: Option<MemoryReservation>,
 }
 
 impl<R: Read + Seek> PackageReader<R> {
-    pub fn from_reader(mut reader: R) -> Result<Self, StreamError> {
+    pub fn from_reader(reader: R) -> Result<Self, StreamError> {
+        Self::from_reader_inner(reader, None)
+    }
+
+    /// Opens a package while charging its retained metadata index to a shared runtime budget.
+    /// The reservation conservatively accounts for the raw index plus estimated hash-map storage.
+    pub fn from_reader_with_budget(
+        reader: R,
+        budget: &MemoryBudget,
+    ) -> Result<Self, StreamError> {
+        Self::from_reader_inner(reader, Some(budget))
+    }
+
+    fn from_reader_inner(
+        mut reader: R,
+        budget: Option<&MemoryBudget>,
+    ) -> Result<Self, StreamError> {
         let file_len = reader.seek(SeekFrom::End(0)).map_err(io_error)?;
         if file_len < HEADER_SIZE as u64 {
             return Err(StreamError::InvalidHeader);
@@ -110,11 +132,35 @@ impl<R: Read + Seek> PackageReader<R> {
             return Err(StreamError::IndexOutOfBounds);
         }
 
-        let mut raw_index = vec![0u8; index_bytes];
+        // Keep accounting conservative while both the raw index bytes and the
+        // retained HashMap are live. The per-entry allowance includes the
+        // key/value pair plus bucket/control overhead; it is an accounting
+        // estimate, not allocator telemetry.
+        let map_entry_estimate = std::mem::size_of::<(ResourceId, ResourceEntry)>()
+            .checked_add(16)
+            .ok_or(StreamError::ArithmeticOverflow)?;
+        let map_estimate = count
+            .checked_mul(map_entry_estimate)
+            .ok_or(StreamError::ArithmeticOverflow)?;
+        let reservation_bytes = index_bytes
+            .checked_add(map_estimate)
+            .ok_or(StreamError::ArithmeticOverflow)?;
+        let index_reservation = budget
+            .map(|budget| budget.try_reserve(reservation_bytes).map_err(StreamError::MemoryBudget))
+            .transpose()?;
+
+        let mut raw_index = Vec::new();
+        raw_index
+            .try_reserve_exact(index_bytes)
+            .map_err(|_| StreamError::AllocationFailed { bytes: index_bytes })?;
+        raw_index.resize(index_bytes, 0);
         reader.seek(SeekFrom::Start(index_offset)).map_err(io_error)?;
         reader.read_exact(&mut raw_index).map_err(io_error)?;
 
-        let mut entries = HashMap::with_capacity(count);
+        let mut entries = HashMap::new();
+        entries
+            .try_reserve(count)
+            .map_err(|_| StreamError::AllocationFailed { bytes: map_estimate })?;
         for raw in raw_index.chunks_exact(INDEX_ENTRY_SIZE) {
             let id = ResourceId(u64::from_le_bytes(raw[0..8].try_into().map_err(|_| StreamError::InvalidHeader)?));
             let offset = u64::from_le_bytes(raw[8..16].try_into().map_err(|_| StreamError::InvalidHeader)?);
@@ -132,7 +178,7 @@ impl<R: Read + Seek> PackageReader<R> {
             }
         }
 
-        Ok(Self { reader, entries, file_len })
+        Ok(Self { reader, entries, file_len, index_reservation })
     }
 
     pub fn file_len(&self) -> u64 {
@@ -142,6 +188,9 @@ impl<R: Read + Seek> PackageReader<R> {
     pub fn resource_count(&self) -> usize {
         self.entries.len()
     }
+
+    /// Bytes charged for this reader's retained/peak index representation.
+    /// Returns zero when opened without a shared MemoryBudget.
 
     pub fn entry(&self, id: ResourceId) -> Result<ResourceEntry, StreamError> {
         self.entries.get(&id).copied().ok_or(StreamError::ResourceNotFound(id))
@@ -222,6 +271,15 @@ impl PackageReader<File> {
     pub fn open(path: impl AsRef<Path>) -> Result<Self, StreamError> {
         let file = File::open(path).map_err(io_error)?;
         Self::from_reader(file)
+    }
+
+    /// Opens a package and charges its index representation to a shared budget.
+    pub fn open_with_budget(
+        path: impl AsRef<Path>,
+        budget: &MemoryBudget,
+    ) -> Result<Self, StreamError> {
+        let file = File::open(path).map_err(io_error)?;
+        Self::from_reader_with_budget(file, budget)
     }
 }
 
@@ -417,6 +475,32 @@ mod tests {
             Err(StreamDecodeError::Decode(DecodeError::Codec("corrupt encoded chunk")))
         );
         assert_eq!(budget.used_bytes(), 8);
+    }
+
+    #[test]
+    fn shared_budget_accounts_for_package_index_until_reader_is_dropped() {
+        use ixr_memory::MemoryBudget;
+
+        let bytes = package(&[(7, b"abcdefgh")]);
+        let budget = MemoryBudget::new(1024);
+        let reader = PackageReader::from_reader_with_budget(Cursor::new(bytes), &budget).unwrap();
+
+        assert!(reader.index_reserved_bytes() >= 24);
+        assert_eq!(budget.used_bytes(), reader.index_reserved_bytes());
+        drop(reader);
+        assert_eq!(budget.used_bytes(), 0);
+    }
+
+    #[test]
+    fn package_index_budget_is_reserved_before_index_allocations() {
+        use ixr_memory::MemoryBudget;
+
+        let bytes = package(&[(7, b"abcdefgh")]);
+        let budget = MemoryBudget::new(71);
+        let result = PackageReader::from_reader_with_budget(Cursor::new(bytes), &budget);
+
+        assert!(matches!(result, Err(StreamError::MemoryBudget(_))));
+        assert_eq!(budget.used_bytes(), 0);
     }
 
     #[test]
