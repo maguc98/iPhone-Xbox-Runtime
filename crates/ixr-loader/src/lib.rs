@@ -1,5 +1,7 @@
 //! Loader validation and bounded resource-streaming integration.
 
+pub mod pe;
+
 use ixr_resource::{
     codec::{decode_zlib, ZlibError},
     chunks::{ChunkTable, ResourceCodec},
