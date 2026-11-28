@@ -1,0 +1,513 @@
+//! Defensive parser for AMD64 PE32+ images.
+//!
+//! Parsing is read-only: it validates offsets and section ranges without
+//! allocating guest memory, applying relocations, resolving imports, or
+//! executing image code. Mapping is intentionally a separate later stage.
+
+const DOS_HEADER_MIN_SIZE: usize = 64;
+const COFF_HEADER_SIZE: usize = 20;
+const SECTION_HEADER_SIZE: usize = 40;
+const PE32_PLUS_MAGIC: u16 = 0x020b;
+const IMAGE_FILE_MACHINE_AMD64: u16 = 0x8664;
+const MAX_SECTIONS: usize = 96;
+const OPTIONAL_HEADER_FIXED_SIZE: usize = 112;
+const IMAGE_SCN_MEM_EXECUTE: u32 = 0x2000_0000;
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum PeError {
+    Truncated { offset: usize, required: usize },
+    OffsetOverflow,
+    InvalidDosSignature,
+    InvalidPeOffset,
+    InvalidPeSignature,
+    UnsupportedMachine { machine: u16 },
+    InvalidSectionCount { count: usize },
+    OptionalHeaderTooSmall { size: usize },
+    UnsupportedOptionalHeader { magic: u16 },
+    InvalidFileAlignment { alignment: u32 },
+    InvalidSectionAlignment { alignment: u32 },
+    InvalidImageBase { image_base: u64 },
+    InvalidSizeOfHeaders { size: u32 },
+    InvalidSizeOfImage { size: u32 },
+    SectionTableOutOfBounds,
+    InvalidSectionAlignmentForRva { index: usize, rva: u32 },
+    InvalidRawAlignment { index: usize, offset: u32 },
+    RawDataBeforeHeaders { index: usize },
+    RawDataOutOfBounds { index: usize },
+    VirtualRangeOverflow { index: usize },
+    SectionOutsideImage { index: usize },
+    OverlappingVirtualSections { first: usize, second: usize },
+    OverlappingRawSections { first: usize, second: usize },
+    InvalidDataDirectoryCount { count: u32, available: usize },
+    InvalidEntryPoint { address: u32 },
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct PeSection {
+    /// The original eight-byte PE section name. It is not assumed to be UTF-8.
+    pub raw_name: [u8; 8],
+    pub virtual_size: u32,
+    pub virtual_address: u32,
+    pub raw_size: u32,
+    pub raw_offset: u32,
+    pub characteristics: u32,
+}
+
+impl PeSection {
+    pub fn name_bytes(&self) -> &[u8] {
+        let end = self.raw_name.iter().position(|byte| *byte == 0).unwrap_or(8);
+        &self.raw_name[..end]
+    }
+
+    pub fn is_executable(&self) -> bool {
+        self.characteristics & IMAGE_SCN_MEM_EXECUTE != 0
+    }
+
+    /// The address span reserved by this section in the loaded image.
+    pub fn mapped_size(&self) -> u32 {
+        self.virtual_size.max(self.raw_size)
+    }
+
+    pub fn virtual_end(&self) -> u64 {
+        u64::from(self.virtual_address) + u64::from(self.mapped_size())
+    }
+
+    pub fn raw_end(&self) -> u64 {
+        u64::from(self.raw_offset) + u64::from(self.raw_size)
+    }
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Pe32PlusImage {
+    pub machine: u16,
+    pub characteristics: u16,
+    pub entry_point_rva: u32,
+    pub image_base: u64,
+    pub section_alignment: u32,
+    pub file_alignment: u32,
+    pub size_of_image: u32,
+    pub size_of_headers: u32,
+    pub sections: Vec<PeSection>,
+}
+
+impl Pe32PlusImage {
+    pub fn section_for_rva(&self, rva: u32) -> Option<(usize, &PeSection)> {
+        self.sections.iter().enumerate().find(|(_, section)| {
+            let start = u64::from(section.virtual_address);
+            let end = section.virtual_end();
+            u64::from(rva) >= start && u64::from(rva) < end
+        })
+    }
+
+    pub fn entry_point_section(&self) -> Option<(usize, &PeSection)> {
+        if self.entry_point_rva == 0 {
+            return None;
+        }
+        self.section_for_rva(self.entry_point_rva)
+    }
+}
+
+/// Parses an AMD64 PE32+ image and validates all header/section ranges.
+///
+/// The parser never trusts a file offset or RVA before checking arithmetic and
+/// bounds. It also rejects overlapping section ranges, misaligned mappings,
+/// truncated directory metadata, and entry points outside executable sections.
+pub fn parse_pe32_plus(bytes: &[u8]) -> Result<Pe32PlusImage, PeError> {
+    if bytes.get(0..2) != Some(b"MZ") {
+        return Err(PeError::InvalidDosSignature);
+    }
+    if bytes.len() < DOS_HEADER_MIN_SIZE {
+        return Err(PeError::Truncated {
+            offset: 0,
+            required: DOS_HEADER_MIN_SIZE,
+        });
+    }
+
+    let pe_offset = read_u32(bytes, 0x3c)? as usize;
+    if pe_offset < DOS_HEADER_MIN_SIZE {
+        return Err(PeError::InvalidPeOffset);
+    }
+    let signature = checked_slice(bytes, pe_offset, 4)?;
+    if signature != b"PE\0\0" {
+        return Err(PeError::InvalidPeSignature);
+    }
+
+    let coff_offset = pe_offset.checked_add(4).ok_or(PeError::OffsetOverflow)?;
+    let coff = checked_slice(bytes, coff_offset, COFF_HEADER_SIZE)?;
+    let machine = u16_at(coff, 0)?;
+    if machine != IMAGE_FILE_MACHINE_AMD64 {
+        return Err(PeError::UnsupportedMachine { machine });
+    }
+    let section_count = usize::from(u16_at(coff, 2)?);
+    if section_count == 0 || section_count > MAX_SECTIONS {
+        return Err(PeError::InvalidSectionCount { count: section_count });
+    }
+    let optional_size = usize::from(u16_at(coff, 16)?);
+    let optional_offset = coff_offset.checked_add(COFF_HEADER_SIZE)
+        .ok_or(PeError::OffsetOverflow)?;
+    if optional_size < OPTIONAL_HEADER_FIXED_SIZE {
+        return Err(PeError::OptionalHeaderTooSmall { size: optional_size });
+    }
+    let optional = checked_slice(bytes, optional_offset, optional_size)?;
+    let magic = u16_at(optional, 0)?;
+    if magic != PE32_PLUS_MAGIC {
+        return Err(PeError::UnsupportedOptionalHeader { magic });
+    }
+
+    let entry_point_rva = u32_at(optional, 16)?;
+    let image_base = u64_at(optional, 24)?;
+    let section_alignment = u32_at(optional, 32)?;
+    let file_alignment = u32_at(optional, 36)?;
+    let size_of_image = u32_at(optional, 56)?;
+    let size_of_headers = u32_at(optional, 60)?;
+    let directory_count = u32_at(optional, 108)?;
+
+    if !is_power_of_two(file_alignment) || file_alignment < 512 || file_alignment > 65_536 {
+        return Err(PeError::InvalidFileAlignment { alignment: file_alignment });
+    }
+    if !is_power_of_two(section_alignment) || section_alignment < file_alignment {
+        return Err(PeError::InvalidSectionAlignment { alignment: section_alignment });
+    }
+    if image_base % 65_536 != 0 {
+        return Err(PeError::InvalidImageBase { image_base });
+    }
+    if size_of_headers == 0
+        || size_of_headers as usize > bytes.len()
+        || size_of_headers % file_alignment != 0
+    {
+        return Err(PeError::InvalidSizeOfHeaders { size: size_of_headers });
+    }
+    if size_of_image == 0 || size_of_image % section_alignment != 0 {
+        return Err(PeError::InvalidSizeOfImage { size: size_of_image });
+    }
+
+    let available_directories = optional_size
+        .checked_sub(OPTIONAL_HEADER_FIXED_SIZE)
+        .ok_or(PeError::OptionalHeaderTooSmall { size: optional_size })? / 8;
+    if u64::from(directory_count) > available_directories as u64 {
+        return Err(PeError::InvalidDataDirectoryCount {
+            count: directory_count,
+            available: available_directories,
+        });
+    }
+
+    let section_table_offset = optional_offset.checked_add(optional_size)
+        .ok_or(PeError::OffsetOverflow)?;
+    let section_table_bytes = section_count.checked_mul(SECTION_HEADER_SIZE)
+        .ok_or(PeError::OffsetOverflow)?;
+    let section_table_end = section_table_offset.checked_add(section_table_bytes)
+        .ok_or(PeError::OffsetOverflow)?;
+    if section_table_end > size_of_headers as usize || section_table_end > bytes.len() {
+        return Err(PeError::SectionTableOutOfBounds);
+    }
+
+    let mut sections = Vec::with_capacity(section_count);
+    for index in 0..section_count {
+        let offset = section_table_offset
+            .checked_add(index.checked_mul(SECTION_HEADER_SIZE).ok_or(PeError::OffsetOverflow)?)
+            .ok_or(PeError::OffsetOverflow)?;
+        let header = checked_slice(bytes, offset, SECTION_HEADER_SIZE)?;
+        let mut raw_name = [0u8; 8];
+        raw_name.copy_from_slice(&header[0..8]);
+        let section = PeSection {
+            raw_name,
+            virtual_size: u32_at(header, 8)?,
+            virtual_address: u32_at(header, 12)?,
+            raw_size: u32_at(header, 16)?,
+            raw_offset: u32_at(header, 20)?,
+            characteristics: u32_at(header, 36)?,
+        };
+
+        if section.mapped_size() != 0 {
+            if section.virtual_address % section_alignment != 0 {
+                return Err(PeError::InvalidSectionAlignmentForRva {
+                    index,
+                    rva: section.virtual_address,
+                });
+            }
+            let virtual_end = section.virtual_end();
+            if virtual_end > u64::from(u32::MAX) + 1 {
+                return Err(PeError::VirtualRangeOverflow { index });
+            }
+            if virtual_end > u64::from(size_of_image)
+                || section.virtual_address < align_up(size_of_headers, section_alignment)
+            {
+                return Err(PeError::SectionOutsideImage { index });
+            }
+        }
+
+        if section.raw_size != 0 {
+            if section.raw_offset % file_alignment != 0 {
+                return Err(PeError::InvalidRawAlignment {
+                    index,
+                    offset: section.raw_offset,
+                });
+            }
+            if section.raw_offset < size_of_headers {
+                return Err(PeError::RawDataBeforeHeaders { index });
+            }
+            let raw_end = section.raw_end();
+            if raw_end > bytes.len() as u64 {
+                return Err(PeError::RawDataOutOfBounds { index });
+            }
+        }
+
+        for (previous_index, previous) in sections.iter().enumerate() {
+            if ranges_overlap(
+                u64::from(section.virtual_address),
+                section.virtual_end(),
+                u64::from(previous.virtual_address),
+                previous.virtual_end(),
+            ) {
+                return Err(PeError::OverlappingVirtualSections {
+                    first: previous_index,
+                    second: index,
+                });
+            }
+            if section.raw_size != 0 && previous.raw_size != 0
+                && ranges_overlap(
+                    u64::from(section.raw_offset),
+                    section.raw_end(),
+                    u64::from(previous.raw_offset),
+                    previous.raw_end(),
+                )
+            {
+                return Err(PeError::OverlappingRawSections {
+                    first: previous_index,
+                    second: index,
+                });
+            }
+        }
+        sections.push(section);
+    }
+
+    if entry_point_rva != 0 {
+        let executable_entry = sections.iter().any(|section| {
+            section.is_executable()
+                && u64::from(entry_point_rva) >= u64::from(section.virtual_address)
+                && u64::from(entry_point_rva) < section.virtual_end()
+        });
+        if !executable_entry {
+            return Err(PeError::InvalidEntryPoint { address: entry_point_rva });
+        }
+    }
+
+    Ok(Pe32PlusImage {
+        machine,
+        characteristics: u16_at(coff, 18)?,
+        entry_point_rva,
+        image_base,
+        section_alignment,
+        file_alignment,
+        size_of_image,
+        size_of_headers,
+        sections,
+    })
+}
+
+fn checked_slice(bytes: &[u8], offset: usize, length: usize) -> Result<&[u8], PeError> {
+    let end = offset.checked_add(length).ok_or(PeError::OffsetOverflow)?;
+    bytes.get(offset..end).ok_or(PeError::Truncated {
+        offset,
+        required: length,
+    })
+}
+
+fn u16_at(bytes: &[u8], offset: usize) -> Result<u16, PeError> {
+    let slice = checked_slice(bytes, offset, 2)?;
+    Ok(u16::from_le_bytes([slice[0], slice[1]]))
+}
+
+fn u32_at(bytes: &[u8], offset: usize) -> Result<u32, PeError> {
+    let slice = checked_slice(bytes, offset, 4)?;
+    Ok(u32::from_le_bytes([slice[0], slice[1], slice[2], slice[3]]))
+}
+
+fn u64_at(bytes: &[u8], offset: usize) -> Result<u64, PeError> {
+    let slice = checked_slice(bytes, offset, 8)?;
+    Ok(u64::from_le_bytes([
+        slice[0], slice[1], slice[2], slice[3],
+        slice[4], slice[5], slice[6], slice[7],
+    ]))
+}
+
+fn read_u32(bytes: &[u8], offset: usize) -> Result<u32, PeError> {
+    u32_at(bytes, offset)
+}
+
+fn is_power_of_two(value: u32) -> bool {
+    value != 0 && value.is_power_of_two()
+}
+
+fn align_up(value: u32, alignment: u32) -> u32 {
+    value.saturating_add(alignment - 1) & !(alignment - 1)
+}
+
+fn ranges_overlap(a_start: u64, a_end: u64, b_start: u64, b_end: u64) -> bool {
+    a_start < b_end && b_start < a_end
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    const PE_OFFSET: usize = 0x80;
+    const OPTIONAL_OFFSET: usize = PE_OFFSET + 4 + COFF_HEADER_SIZE;
+    const SECTION_TABLE_OFFSET: usize = OPTIONAL_OFFSET + 0xf0;
+    const HEADERS_SIZE: usize = 0x200;
+    const RAW_OFFSET: usize = 0x200;
+    const RAW_SIZE: usize = 0x200;
+
+    fn put_u16(bytes: &mut [u8], offset: usize, value: u16) {
+        bytes[offset..offset + 2].copy_from_slice(&value.to_le_bytes());
+    }
+    fn put_u32(bytes: &mut [u8], offset: usize, value: u32) {
+        bytes[offset..offset + 4].copy_from_slice(&value.to_le_bytes());
+    }
+    fn put_u64(bytes: &mut [u8], offset: usize, value: u64) {
+        bytes[offset..offset + 8].copy_from_slice(&value.to_le_bytes());
+    }
+
+    fn valid_fixture() -> Vec<u8> {
+        let mut bytes = vec![0u8; RAW_OFFSET + RAW_SIZE];
+        bytes[0..2].copy_from_slice(b"MZ");
+        put_u32(&mut bytes, 0x3c, PE_OFFSET as u32);
+        bytes[PE_OFFSET..PE_OFFSET + 4].copy_from_slice(b"PE\0\0");
+
+        let coff = PE_OFFSET + 4;
+        put_u16(&mut bytes, coff, IMAGE_FILE_MACHINE_AMD64);
+        put_u16(&mut bytes, coff + 2, 1);
+        put_u16(&mut bytes, coff + 16, 0xf0);
+        put_u16(&mut bytes, coff + 18, 0x0022);
+
+        put_u16(&mut bytes, OPTIONAL_OFFSET, PE32_PLUS_MAGIC);
+        put_u32(&mut bytes, OPTIONAL_OFFSET + 16, 0x1000);
+        put_u64(&mut bytes, OPTIONAL_OFFSET + 24, 0x1_4000_0000);
+        put_u32(&mut bytes, OPTIONAL_OFFSET + 32, 0x1000);
+        put_u32(&mut bytes, OPTIONAL_OFFSET + 36, 0x200);
+        put_u32(&mut bytes, OPTIONAL_OFFSET + 56, 0x2000);
+        put_u32(&mut bytes, OPTIONAL_OFFSET + 60, HEADERS_SIZE as u32);
+        put_u32(&mut bytes, OPTIONAL_OFFSET + 108, 16);
+
+        let section = SECTION_TABLE_OFFSET;
+        bytes[section..section + 8].copy_from_slice(b".text\0\0\0");
+        put_u32(&mut bytes, section + 8, 0x180);
+        put_u32(&mut bytes, section + 12, 0x1000);
+        put_u32(&mut bytes, section + 16, RAW_SIZE as u32);
+        put_u32(&mut bytes, section + 20, RAW_OFFSET as u32);
+        put_u32(&mut bytes, section + 36, IMAGE_SCN_MEM_EXECUTE | 0x4000_0000);
+        bytes
+    }
+
+    #[test]
+    fn parses_valid_amd64_pe32_plus_and_section_table() {
+        let image = parse_pe32_plus(&valid_fixture()).unwrap();
+        assert_eq!(image.machine, IMAGE_FILE_MACHINE_AMD64);
+        assert_eq!(image.entry_point_rva, 0x1000);
+        assert_eq!(image.image_base, 0x1_4000_0000);
+        assert_eq!(image.sections.len(), 1);
+        assert_eq!(image.sections[0].name_bytes(), b".text");
+        assert!(image.sections[0].is_executable());
+        assert_eq!(image.section_for_rva(0x1100).unwrap().0, 0);
+        assert_eq!(image.entry_point_section().unwrap().0, 0);
+    }
+
+    #[test]
+    fn rejects_bad_dos_and_pe_signatures() {
+        let mut bytes = valid_fixture();
+        bytes[0] = 0;
+        assert_eq!(parse_pe32_plus(&bytes), Err(PeError::InvalidDosSignature));
+
+        let mut bytes = valid_fixture();
+        bytes[PE_OFFSET] = 0;
+        assert_eq!(parse_pe32_plus(&bytes), Err(PeError::InvalidPeSignature));
+    }
+
+    #[test]
+    fn rejects_non_amd64_and_non_pe32_plus_images() {
+        let mut bytes = valid_fixture();
+        put_u16(&mut bytes, PE_OFFSET + 4, 0x014c);
+        assert_eq!(
+            parse_pe32_plus(&bytes),
+            Err(PeError::UnsupportedMachine { machine: 0x014c })
+        );
+
+        let mut bytes = valid_fixture();
+        put_u16(&mut bytes, OPTIONAL_OFFSET, 0x010b);
+        assert_eq!(
+            parse_pe32_plus(&bytes),
+            Err(PeError::UnsupportedOptionalHeader { magic: 0x010b })
+        );
+    }
+
+    #[test]
+    fn rejects_section_raw_data_outside_file() {
+        let mut bytes = valid_fixture();
+        put_u32(&mut bytes, SECTION_TABLE_OFFSET + 20, 0x400);
+        assert_eq!(
+            parse_pe32_plus(&bytes),
+            Err(PeError::RawDataOutOfBounds { index: 0 })
+        );
+    }
+
+    #[test]
+    fn rejects_section_virtual_range_outside_image() {
+        let mut bytes = valid_fixture();
+        put_u32(&mut bytes, OPTIONAL_OFFSET + 56, 0x1000);
+        put_u32(&mut bytes, SECTION_TABLE_OFFSET + 8, 0x1800);
+        assert_eq!(
+            parse_pe32_plus(&bytes),
+            Err(PeError::SectionOutsideImage { index: 0 })
+        );
+    }
+
+    #[test]
+    fn rejects_overlapping_virtual_sections() {
+        let mut bytes = valid_fixture();
+        bytes.resize(RAW_OFFSET + RAW_SIZE * 2, 0);
+        put_u16(&mut bytes, PE_OFFSET + 6, 2);
+        let second = SECTION_TABLE_OFFSET + SECTION_HEADER_SIZE;
+        bytes[second..second + 8].copy_from_slice(b".data\0\0\0");
+        put_u32(&mut bytes, second + 8, 0x100);
+        put_u32(&mut bytes, second + 12, 0x1000);
+        put_u32(&mut bytes, second + 16, RAW_SIZE as u32);
+        put_u32(&mut bytes, second + 20, 0x400);
+        put_u32(&mut bytes, second + 36, 0x4000_0000);
+        put_u32(&mut bytes, OPTIONAL_OFFSET + 56, 0x2000);
+        assert_eq!(
+            parse_pe32_plus(&bytes),
+            Err(PeError::OverlappingVirtualSections { first: 0, second: 1 })
+        );
+    }
+
+    #[test]
+    fn rejects_entry_point_outside_executable_section() {
+        let mut bytes = valid_fixture();
+        put_u32(&mut bytes, OPTIONAL_OFFSET + 16, 0x3000);
+        assert_eq!(
+            parse_pe32_plus(&bytes),
+            Err(PeError::InvalidEntryPoint { address: 0x3000 })
+        );
+    }
+
+    #[test]
+    fn rejects_optional_header_directory_count_past_header() {
+        let mut bytes = valid_fixture();
+        put_u32(&mut bytes, OPTIONAL_OFFSET + 108, 17);
+        assert_eq!(
+            parse_pe32_plus(&bytes),
+            Err(PeError::InvalidDataDirectoryCount {
+                count: 17,
+                available: 16,
+            })
+        );
+    }
+
+    #[test]
+    fn truncated_inputs_fail_without_panicking() {
+        for length in 0..valid_fixture().len() {
+            let bytes = valid_fixture();
+            assert!(parse_pe32_plus(&bytes[..length]).is_err());
+        }
+    }
+}
