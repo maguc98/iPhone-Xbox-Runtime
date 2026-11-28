@@ -11,6 +11,7 @@ struct ProbeView: View {
     @State private var runtimeStarted = false
     @State private var retainedResourceSets = 0
     @State private var cacheProbeCompleted = false
+    @State private var streamMetalProbeCompleted = false
     @State private var runtimeHandle: OpaquePointer?
 
     var body: some View {
@@ -67,6 +68,15 @@ struct ProbeView: View {
                 }
                 .buttonStyle(.bordered)
                 .disabled(running || !runtimeStarted || cacheProbeCompleted || runtimeHandle == nil)
+
+                Button {
+                    runStreamMetalProbe()
+                } label: {
+                    Label("Run Streaming → Metal Probe", systemImage: "arrow.down.to.line.compact")
+                        .frame(maxWidth: .infinity).padding()
+                }
+                .buttonStyle(.bordered)
+                .disabled(running || !runtimeStarted || streamMetalProbeCompleted || runtimeHandle == nil)
 
                 Button {
                     runGpuResourceAction(allocate: true, setCount: 1)
@@ -143,6 +153,7 @@ struct ProbeView: View {
                 runtimeStarted = false
                 retainedResourceSets = 0
                 cacheProbeCompleted = false
+                streamMetalProbeCompleted = false
                 report = "Stop status: \(status)\n\(text)\nRuntime handle destroyed; next start will create a fresh Runtime."
                 running = false
             }
@@ -235,6 +246,98 @@ struct ProbeView: View {
             DispatchQueue.main.async {
                 report = lines.joined(separator: "\n")
                 cacheProbeCompleted = successful
+                running = false
+            }
+        }
+    }
+
+    private func runStreamMetalProbe() {
+        guard let handle = runtimeHandle, runtimeStarted else {
+            report = "Start Runtime before running the streaming-to-Metal probe."
+            return
+        }
+
+        // Self-authored 16×16 BGRA8 pattern stored as one IXRP resource.
+        let width: UInt32 = 16
+        let height: UInt32 = 16
+        let resourceID: UInt64 = 8
+        let pixelBytes = (0..<Int(width * height)).flatMap { index -> [UInt8] in
+            let x = index % Int(width)
+            let y = index / Int(width)
+            return [UInt8((x * 13 + y * 7) % 256),
+                    UInt8((x * 5 + y * 17) % 256),
+                    UInt8((x * 19 + y * 3) % 256),
+                    255]
+        }
+        var package = Data()
+        package.append(contentsOf: [0x49, 0x58, 0x52, 0x50]) // IXRP magic
+        func appendLittleEndian<T: FixedWidthInteger>(_ value: T, to data: inout Data) {
+            var littleEndian = value.littleEndian
+            withUnsafeBytes(of: &littleEndian) { data.append(contentsOf: $0) }
+        }
+        appendLittleEndian(UInt16(1), to: &package)
+        appendLittleEndian(UInt16(0), to: &package)
+        appendLittleEndian(UInt32(1), to: &package)
+        appendLittleEndian(UInt32(16), to: &package)
+        appendLittleEndian(resourceID, to: &package)
+        appendLittleEndian(UInt64(40), to: &package)
+        appendLittleEndian(UInt64(pixelBytes.count), to: &package)
+        package.append(contentsOf: pixelBytes)
+
+        let packageURL = FileManager.default.temporaryDirectory
+            .appendingPathComponent("ixr-stream-metal-\\(UUID().uuidString).ixrp")
+        do {
+            try package.write(to: packageURL, options: .atomic)
+        } catch {
+            report = "Could not create streaming-to-Metal package: \\(error)"
+            return
+        }
+
+        running = true
+        report = "Opening 16×16 BGRA8 IXRP fixture; stream/upload/readback will run twice…"
+        DispatchQueue.global(qos: .userInitiated).async {
+            var packageIndex: UInt32 = UInt32.max
+            var message = [CChar](repeating: 0, count: 1024)
+            let openStatus = withUnsafeMutablePointer(to: &packageIndex) { indexPointer in
+                packageURL.path.withCString { pathPointer in
+                    message.withUnsafeMutableBufferPointer { messagePointer in
+                        ixr_runtime_open_package(
+                            handle,
+                            pathPointer,
+                            indexPointer,
+                            messagePointer.baseAddress!,
+                            messagePointer.count
+                        )
+                    }
+                }
+            }
+            var lines = ["Open status: \\(openStatus)", String(cString: message)]
+            var success = openStatus == 0
+            if success {
+                for pass in 1...2 {
+                    var readMessage = [CChar](repeating: 0, count: 1024)
+                    let status = readMessage.withUnsafeMutableBufferPointer { messagePointer in
+                        ixr_runtime_stream_resource_to_metal(
+                            handle,
+                            packageIndex,
+                            resourceID,
+                            width,
+                            height,
+                            messagePointer.baseAddress!,
+                            messagePointer.count
+                        )
+                    }
+                    let text = String(cString: readMessage)
+                    lines.append("Stream/Metal pass #\\(pass): status=\\(status) | \\(text)")
+                    if status != 0 {
+                        success = false
+                        break
+                    }
+                }
+            }
+            DispatchQueue.main.async {
+                report = lines.joined(separator: "\\n")
+                streamMetalProbeCompleted = success
                 running = false
             }
         }
