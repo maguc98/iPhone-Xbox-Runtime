@@ -1636,7 +1636,7 @@ mod tests {
         );
         assert_eq!(result.register(Register::RDX), Some(0x1234_5678));
         assert!(result.zero && result.carry && result.overflow);
-        assert!(!result.sign || result.register(Register::RDX) == Some(0x1234_5678));
+        assert!(!result.sign);
         assert!(!result.parity);
     }
 
