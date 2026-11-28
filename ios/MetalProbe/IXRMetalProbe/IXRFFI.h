@@ -11,6 +11,7 @@ typedef struct IXRRuntimeHandle IXRRuntimeHandle;
 int32_t ixr_metal_diagnostic(char *message_out, size_t message_capacity);
 int32_t ixr_runtime_metal_diagnostic(IXRRuntimeHandle *handle, char *message_out, size_t message_capacity);
 int32_t ixr_runtime_gpu_resources_allocate(IXRRuntimeHandle *handle, char *message_out, size_t message_capacity);
+int32_t ixr_runtime_gpu_resources_allocate_batch(IXRRuntimeHandle *handle, uint32_t set_count, char *message_out, size_t message_capacity);
 int32_t ixr_runtime_gpu_resources_release(IXRRuntimeHandle *handle, char *message_out, size_t message_capacity);
 int32_t ixr_runtime_smoke_test(char *message_out, size_t message_capacity);
 IXRRuntimeHandle *ixr_runtime_create(void);
