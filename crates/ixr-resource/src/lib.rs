@@ -213,6 +213,55 @@ impl ChunkCache {
         true
     }
 
+    /// Inserts a copy of a slice while reserving shared budget before allocating.
+    ///
+    /// This is intended for streaming callers that already own a caller-sized
+    /// output buffer. It avoids creating an unbudgeted temporary Vec before
+    /// cache accounting begins. A failed insertion may evict the prior entry
+    /// with the same key, but never exceeds local or shared cache limits.
+    pub fn insert_copy(&mut self, id: ResourceId, offset: u64, source: &[u8]) -> bool {
+        let size = source.len();
+        if size > self.capacity_bytes {
+            return false;
+        }
+
+        let key = (id, offset);
+        if let Some(old) = self.entries.remove(&key) {
+            self.used_bytes = self.used_bytes.saturating_sub(old.bytes.len());
+            drop(old);
+        }
+
+        while self.used_bytes.checked_add(size).is_none_or(|total| total > self.capacity_bytes) {
+            if !self.evict_lru() {
+                return false;
+            }
+        }
+
+        let reservation = loop {
+            match self.budget.try_reserve(size) {
+                Ok(reservation) => break reservation,
+                Err(_) => {
+                    if !self.evict_lru() {
+                        return false;
+                    }
+                }
+            }
+        };
+
+        let mut bytes = Vec::new();
+        if bytes.try_reserve_exact(size).is_err() {
+            drop(reservation);
+            return false;
+        }
+        bytes.extend_from_slice(source);
+
+        self.clock = self.clock.wrapping_add(1);
+        let touched = self.clock;
+        self.used_bytes += size;
+        self.entries.insert(key, CacheEntry { bytes, touched, reservation });
+        true
+    }
+
     /// Evicts least-recently-used entries until at most target_bytes remain.
     /// Returns the number of payload bytes released to the shared budget.
     pub fn evict_to(&mut self, target_bytes: usize) -> usize {
