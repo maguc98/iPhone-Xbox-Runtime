@@ -65,7 +65,7 @@
 - [ ] Add content-hash deduplication and an auditable asset manifest before creating distributable resource packs.
 - [ ] Validate actual game-source archive semantics only against a documented format specification or authorized sample files.
 - [ ] Add corrupted-input and memory-pressure coverage.
-- Note: IXRP is a research fixture format, not an adapter for actual game archives. Zlib-wrapped DEFLATE and stored chunks are generic codecs, not GTA-specific archive codecs. ChunkTable is currently in-memory metadata; a serialized chunk-table package version remains open.
+- Note: IXRP is a research fixture format, not an adapter for actual game archives. Zlib-wrapped DEFLATE and stored chunks are generic codecs, not GTA-specific archive codecs. ChunkTable now has a standalone IXCT v1 sidecar record; embedding it in a versioned IXRP package and reading it from PackageReader remain open.
 
 ## Phase 5 — Memory Budget & Device Integration
 - [x] Add cloneable atomic MemoryBudget with live/peak/available counters and RAII reservations.
