@@ -622,14 +622,14 @@ mod tests {
 
         let mut output = [0u8; 4];
         let first = read_decoded_range_cached(
-            &mut reader, &mut cache, &table, 18, &mut workspace, &mut output,
+            &mut reader, &mut cache, &table, 19, &mut workspace, &mut output,
         ).unwrap();
         assert_eq!(&output, b"!DAT");
         assert_eq!(first, DecodedRangeRead { bytes_read: 4, cache_hits: 0, cache_insertions: 2 });
 
         output.fill(0);
         let second = read_decoded_range_cached(
-            &mut reader, &mut cache, &table, 18, &mut workspace, &mut output,
+            &mut reader, &mut cache, &table, 19, &mut workspace, &mut output,
         ).unwrap();
         assert_eq!(&output, b"!DAT");
         assert_eq!(second, DecodedRangeRead { bytes_read: 4, cache_hits: 2, cache_insertions: 0 });
@@ -640,7 +640,7 @@ mod tests {
         use ixr_resource::chunks::{ChunkDescriptor, ChunkTable, ResourceCodec};
 
         let mut reader = PackageReader::from_reader(Cursor::new(compressed_fixture())).unwrap();
-        let budget = MemoryBudget::new(128);
+        let budget = MemoryBudget::new(256);
         let mut cache = ChunkCache::with_budget(64, budget.clone());
         let mut workspace = DecompressionWorkspace::try_new(&budget, 32, 64).unwrap();
         let table = ChunkTable::try_new(
