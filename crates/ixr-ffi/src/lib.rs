@@ -240,7 +240,8 @@ mod tests {
             ),
             3,
         );
-        let valid = [ixr_loader::rpf9::RPF9_MAGIC, [0u8; 60]].concat();
+        let mut valid = ixr_loader::rpf9::RPF9_MAGIC.to_vec();
+        valid.extend_from_slice(&[0u8; 60]);
         assert_eq!(
             ixr_rpf9_inspect_header(
                 valid.as_ptr(), valid.len(), raw.as_mut_ptr(), 63,
