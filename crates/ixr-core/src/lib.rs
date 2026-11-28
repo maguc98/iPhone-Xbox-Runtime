@@ -5,7 +5,10 @@
 //! platform graphics device to the iOS bridge. It is not a game loader.
 
 use ixr_memory::MemoryBudget;
+use ixr_resource::stream::{PackageReader, StreamError};
 use ixr_resource::ChunkCache;
+use std::fs::File;
+use std::path::Path;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum RuntimeState {
@@ -59,6 +62,7 @@ pub enum RuntimeError {
     InvalidConfig(&'static str),
     InvalidTransition { from: RuntimeState, to: RuntimeState },
     GraphicsNotReady,
+    ResourceStream(StreamError),
 }
 
 impl core::fmt::Display for RuntimeError {
@@ -67,6 +71,7 @@ impl core::fmt::Display for RuntimeError {
             Self::InvalidConfig(message) => write!(f, "invalid runtime config: {message}"),
             Self::InvalidTransition { from, to } => write!(f, "invalid runtime transition: {from:?} -> {to:?}"),
             Self::GraphicsNotReady => f.write_str("graphics subsystem is not ready"),
+            Self::ResourceStream(error) => write!(f, "resource package error: {error}"),
         }
     }
 }
@@ -123,6 +128,7 @@ pub struct Runtime {
     status: RuntimeStatus,
     memory_budget: Option<MemoryBudget>,
     resource_cache: Option<ChunkCache>,
+    packages: Vec<PackageReader<File>>,
 }
 
 impl Runtime {
@@ -132,6 +138,7 @@ impl Runtime {
             status: RuntimeStatus::new(),
             memory_budget: None,
             resource_cache: None,
+            packages: Vec::new(),
         }
     }
 
@@ -142,6 +149,33 @@ impl Runtime {
     pub fn memory_budget(&self) -> Option<&MemoryBudget> { self.memory_budget.as_ref() }
 
     pub fn resource_cache(&self) -> Option<&ChunkCache> { self.resource_cache.as_ref() }
+
+    /// Number of file-backed resource packages currently owned by the runtime.
+    pub fn package_count(&self) -> usize { self.packages.len() }
+
+    /// Opens a package and charges its metadata index to the runtime memory budget.
+    /// Packages are owned by Runtime and released during stop().
+    pub fn open_package(&mut self, path: impl AsRef<Path>) -> Result<usize, RuntimeError> {
+        if !matches!(self.status.state, RuntimeState::Ready | RuntimeState::Running) {
+            return Err(RuntimeError::InvalidTransition {
+                from: self.status.state,
+                to: RuntimeState::Ready,
+            });
+        }
+        let budget = self.memory_budget.as_ref().ok_or(RuntimeError::InvalidTransition {
+            from: self.status.state,
+            to: RuntimeState::Ready,
+        })?;
+        let package = PackageReader::open_with_budget(path, budget)
+            .map_err(RuntimeError::ResourceStream)?;
+        self.packages.push(package);
+        Ok(self.packages.len() - 1)
+    }
+
+    /// Mutable access to a runtime-owned package reader for bounded chunk reads.
+    pub fn package_reader_mut(&mut self, index: usize) -> Option<&mut PackageReader<File>> {
+        self.packages.get_mut(index)
+    }
 
     /// Creates bounded runtime-owned foundations. Failure leaves no partial
     /// owned subsystems and moves the runtime into Failed state.
@@ -193,6 +227,7 @@ impl Runtime {
 
     pub fn stop(&mut self) -> Result<(), RuntimeError> {
         self.status.transition(RuntimeState::Stopped)?;
+        self.packages.clear();
         self.resource_cache = None;
         self.memory_budget = None;
         self.status.memory_ready = false;
@@ -251,6 +286,72 @@ mod tests {
         assert_eq!(status.state, RuntimeState::Created);
     }
 
+    fn temporary_package_file() -> std::path::PathBuf {
+        use std::io::Write;
+        use std::sync::atomic::{AtomicU64, Ordering};
+
+        static NEXT_ID: AtomicU64 = AtomicU64::new(0);
+        let path = std::env::temp_dir().join(format!(
+            "ixr-runtime-package-{}-{}.ixrp",
+            std::process::id(),
+            NEXT_ID.fetch_add(1, Ordering::Relaxed),
+        ));
+        let mut bytes = vec![0u8; 16 + 24 + 4];
+        bytes[0..4].copy_from_slice(b"IXRP");
+        bytes[4..6].copy_from_slice(&1u16.to_le_bytes());
+        bytes[8..12].copy_from_slice(&1u32.to_le_bytes());
+        bytes[12..16].copy_from_slice(&16u32.to_le_bytes());
+        bytes[16..24].copy_from_slice(&7u64.to_le_bytes());
+        bytes[24..32].copy_from_slice(&40u64.to_le_bytes());
+        bytes[32..40].copy_from_slice(&4u64.to_le_bytes());
+        bytes[40..44].copy_from_slice(b"data");
+        let mut file = std::fs::OpenOptions::new()
+            .write(true)
+            .create_new(true)
+            .open(&path)
+            .unwrap();
+        file.write_all(&bytes).unwrap();
+        path
+    }
+
+    #[test]
+    fn runtime_owns_file_backed_packages_and_charges_the_shared_budget() {
+        let path = temporary_package_file();
+        let mut runtime = Runtime::new(RuntimeConfig {
+            memory_budget_bytes: 1024,
+            resource_cache_bytes: 128,
+        });
+        runtime.bootstrap().unwrap();
+
+        let budget = runtime.memory_budget().unwrap().clone();
+        let package_index = runtime.open_package(&path).unwrap();
+        assert_eq!(package_index, 0);
+        assert_eq!(runtime.package_count(), 1);
+        assert!(budget.used_bytes() > 0);
+
+        let entry = runtime.package_reader_mut(package_index).unwrap()
+            .entry(ixr_resource::ResourceId(7)).unwrap();
+        assert_eq!(entry.size, 4);
+
+        runtime.stop().unwrap();
+        assert_eq!(runtime.package_count(), 0);
+        assert_eq!(budget.used_bytes(), 0);
+        drop(runtime);
+        std::fs::remove_file(path).unwrap();
+    }
+
+    #[test]
+    fn runtime_rejects_package_open_before_bootstrap() {
+        let path = temporary_package_file();
+        let mut runtime = Runtime::new(RuntimeConfig::default());
+        assert!(matches!(
+            runtime.open_package(&path),
+            Err(RuntimeError::InvalidTransition { from: RuntimeState::Created, to: RuntimeState::Ready })
+        ));
+        drop(runtime);
+        std::fs::remove_file(path).unwrap();
+    }
+
     #[test]
     fn stop_releases_bootstrap_owned_subsystems() {
         let mut runtime = Runtime::new(RuntimeConfig::default());
@@ -261,5 +362,6 @@ mod tests {
         assert_eq!(runtime.status().state, RuntimeState::Stopped);
         assert!(runtime.memory_budget().is_none());
         assert!(runtime.resource_cache().is_none());
+        assert_eq!(runtime.package_count(), 0);
     }
 }
