@@ -372,3 +372,10 @@ mod tests {
         assert_eq!(budget.used_bytes(), 3);
     }
 }
+
+
+/// Seekable, file-backed package reads with bounded caller-owned buffers.
+pub mod stream;
+
+/// Budgeted input/output scratch buffers for bounded decompression.
+pub mod decompression;
