@@ -444,3 +444,52 @@ impl GraphicsBackend for MetalBackend {
         })
     }
 }
+
+
+#[cfg(all(test, target_os = "ios"))]
+mod device_tests {
+    use super::*;
+
+    #[test]
+    fn triangle_render_readback_changes_center_pixel() {
+        let backend = MetalBackend::new().expect("Metal device should be available");
+        let result = backend
+            .validate_test_triangle(128, 128)
+            .expect("offscreen triangle should render and read back");
+
+        assert_ne!(
+            result.clear_pixel_bgra8,
+            result.center_pixel_bgra8,
+            "center pixel should contain triangle output, not the clear color"
+        );
+    }
+
+    #[test]
+    fn bgra8_upload_round_trip_preserves_every_byte() {
+        let backend = MetalBackend::new().expect("Metal device should be available");
+        let descriptor = TextureDescriptor {
+            width: 16,
+            height: 8,
+            mip_levels: 1,
+            array_length: 1,
+            format: TextureFormat::Bgra8Unorm,
+            usage: TextureUsage::Sampled,
+        };
+        let texture = backend
+            .create_texture(descriptor)
+            .expect("BGRA8 texture allocation should succeed");
+
+        let expected: Vec<u8> = (0..(16 * 8 * 4))
+            .map(|index| ((index * 37 + 11) % 256) as u8)
+            .collect();
+
+        texture
+            .upload_bgra8_pixels(&expected)
+            .expect("BGRA8 upload should succeed");
+        let actual = texture
+            .read_bgra8_pixels()
+            .expect("BGRA8 readback should succeed");
+
+        assert_eq!(actual, expected);
+    }
+}
