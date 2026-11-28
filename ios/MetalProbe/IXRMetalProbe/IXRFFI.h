@@ -23,6 +23,7 @@ int32_t ixr_runtime_open_package_v2(IXRRuntimeHandle *handle, const char *path, 
 int32_t ixr_runtime_read_decoded_range_v2(IXRRuntimeHandle *handle, uint32_t package_index, uint64_t resource_id, uint64_t decoded_offset, uint8_t *output_buffer, size_t output_capacity, char *message_out, size_t message_capacity);
 int32_t ixr_runtime_read_resource_range(IXRRuntimeHandle *handle, uint32_t package_index, uint64_t resource_id, uint64_t relative_offset, uint8_t *output_buffer, size_t output_capacity, char *message_out, size_t message_capacity);
 int32_t ixr_runtime_stream_resource_to_metal(IXRRuntimeHandle *handle, uint32_t package_index, uint64_t resource_id, uint32_t width, uint32_t height, char *message_out, size_t message_capacity);
+int32_t ixr_runtime_stream_decoded_range_v2_to_metal(IXRRuntimeHandle *handle, uint32_t package_index, uint64_t resource_id, uint64_t decoded_offset, uint32_t width, uint32_t height, char *message_out, size_t message_capacity);
 void ixr_runtime_destroy(IXRRuntimeHandle *handle);
 #ifdef __cplusplus
 }

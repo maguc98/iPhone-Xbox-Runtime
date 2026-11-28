@@ -486,6 +486,30 @@ struct ProbeView: View {
                 let readText = String(cString: readMessage)
                 lines.append("Decoded range status: \(readStatus) | bytes_match=\(matches) | \(readText)")
                 success = readStatus == 0 && matches && readText.contains("chunks_decoded=2")
+                lines.append("Decoded range expected: bytes=300 | cross_chunk=true | matched=\(matches)")
+
+                if success {
+                    // The same self-authored v2 resource is also treated as a
+                    // 16x32 BGRA8 image and streamed into a budgeted Metal texture.
+                    var metalMessage = [CChar](repeating: 0, count: 1024)
+                    let metalStatus = metalMessage.withUnsafeMutableBufferPointer { messagePointer in
+                        ixr_runtime_stream_decoded_range_v2_to_metal(
+                            handle,
+                            packageIndex,
+                            resourceID,
+                            0,
+                            16,
+                            32,
+                            messagePointer.baseAddress!,
+                            messagePointer.count
+                        )
+                    }
+                    let metalText = String(cString: metalMessage)
+                    lines.append("V2 → Metal status: \(metalStatus) | \(metalText)")
+                    success = metalStatus == 0
+                        && metalText.contains("bytes_match=true")
+                        && metalText.contains("chunks_decoded=2")
+                }
             }
 
             try? FileManager.default.removeItem(at: packageURL)
