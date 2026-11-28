@@ -329,9 +329,28 @@ mod tests {
         assert_eq!(runtime.package_count(), 1);
         assert!(budget.used_bytes() > 0);
 
-        let entry = runtime.package_reader_mut(package_index).unwrap()
-            .entry(ixr_resource::ResourceId(7)).unwrap();
-        assert_eq!(entry.size, 4);
+        let mut workspace = ixr_resource::decompression::DecompressionWorkspace::try_new(
+            &budget,
+            4,
+            4,
+        ).unwrap();
+        let decoded = runtime
+            .package_reader_mut(package_index)
+            .unwrap()
+            .read_and_decode(
+                ixr_resource::ResourceId(7),
+                0,
+                4,
+                &mut workspace,
+                |input, output| {
+                    output[..input.len()].copy_from_slice(input);
+                    Ok::<usize, ()>(input.len())
+                },
+            )
+            .unwrap();
+        assert_eq!(decoded, b"data");
+        assert!(budget.used_bytes() >= 80);
+        drop(workspace);
 
         runtime.stop().unwrap();
         assert_eq!(runtime.package_count(), 0);
