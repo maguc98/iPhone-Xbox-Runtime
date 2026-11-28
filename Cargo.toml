@@ -1,0 +1,17 @@
+[workspace]
+resolver = "2"
+members = [
+    "crates/ixr-core",
+    "crates/ixr-memory",
+    "crates/ixr-resource",
+    "crates/ixr-loader",
+    "crates/ixr-graphics",
+]
+
+[workspace.package]
+version = "0.1.0"
+edition = "2024"
+license = "UNLICENSED"
+repository = "https://github.com/maguc98/iPhone-Xbox-Runtime"
+
+[workspace.dependencies]
