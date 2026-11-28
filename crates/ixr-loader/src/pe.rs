@@ -96,6 +96,38 @@ pub struct RelocationReport {
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
+pub struct PeImportModule {
+    /// Raw DLL name bytes, excluding the trailing NUL.
+    pub name: Vec<u8>,
+    pub lookup_table_rva: u32,
+    pub iat_rva: u32,
+    pub symbols: Vec<PeImportSymbol>,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum PeImportSymbol {
+    Name { hint: u16, name: Vec<u8> },
+    Ordinal { ordinal: u16 },
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum PeImportError {
+    MalformedDescriptorTable { rva: u32 },
+    MissingDescriptorTerminator,
+    InvalidModuleName { rva: u32 },
+    InvalidThunkTable { rva: u32 },
+    InvalidImportName { rva: u32 },
+    InvalidOrdinalThunk { value: u64 },
+    TooManyModules,
+    TooManySymbols { module_rva: u32 },
+}
+
+const MAX_IMPORT_MODULES: usize = 4096;
+const MAX_IMPORT_SYMBOLS: usize = 65_536;
+const MAX_IMPORT_STRING_BYTES: usize = 260;
+const IMAGE_ORDINAL_FLAG64: u64 = 1 << 63;
+
+#[derive(Debug, Clone, PartialEq, Eq)]
 pub struct Pe32PlusImage<'a> {
     file: &'a [u8],
     pub machine: u16,
@@ -207,6 +239,140 @@ impl<'a> Pe32PlusImage<'a> {
 
     pub fn base_relocation_directory(&self) -> Option<PeDataDirectory> {
         self.base_relocation_directory
+    }
+
+    /// Parses the import descriptor array and each module's 64-bit lookup table.
+    /// This returns dependency metadata only; it does not resolve or patch IATs.
+    pub fn parse_imports(&self) -> Result<Vec<PeImportModule>, PeImportError> {
+        let directory = match self.import_directory {
+            Some(directory) => directory,
+            None => return Ok(Vec::new()),
+        };
+        if directory.size < 20 || directory.size % 20 != 0 {
+            return Err(PeImportError::MalformedDescriptorTable {
+                rva: directory.virtual_address,
+            });
+        }
+        let descriptor_count = directory.size as usize / 20;
+        if descriptor_count > MAX_IMPORT_MODULES {
+            return Err(PeImportError::TooManyModules);
+        }
+
+        let mut modules = Vec::new();
+        let mut terminated = false;
+        for index in 0..descriptor_count {
+            let delta = u32::try_from(index.checked_mul(20).ok_or(
+                PeImportError::MalformedDescriptorTable { rva: directory.virtual_address }
+            )?).map_err(|_| PeImportError::MalformedDescriptorTable {
+                rva: directory.virtual_address,
+            })?;
+            let descriptor_rva = directory.virtual_address.checked_add(delta)
+                .ok_or(PeImportError::MalformedDescriptorTable {
+                    rva: directory.virtual_address,
+                })?;
+            let offset = self.rva_to_file_offset(descriptor_rva, 20)
+                .ok_or(PeImportError::MalformedDescriptorTable { rva: descriptor_rva })?;
+            let descriptor = self.file.get(offset..offset + 20)
+                .ok_or(PeImportError::MalformedDescriptorTable { rva: descriptor_rva })?;
+            let original_first_thunk = u32_at(descriptor, 0)
+                .map_err(|_| PeImportError::MalformedDescriptorTable { rva: descriptor_rva })?;
+            let time_date_stamp = u32_at(descriptor, 4)
+                .map_err(|_| PeImportError::MalformedDescriptorTable { rva: descriptor_rva })?;
+            let forwarder_chain = u32_at(descriptor, 8)
+                .map_err(|_| PeImportError::MalformedDescriptorTable { rva: descriptor_rva })?;
+            let name_rva = u32_at(descriptor, 12)
+                .map_err(|_| PeImportError::MalformedDescriptorTable { rva: descriptor_rva })?;
+            let first_thunk = u32_at(descriptor, 16)
+                .map_err(|_| PeImportError::MalformedDescriptorTable { rva: descriptor_rva })?;
+
+            if original_first_thunk == 0 && time_date_stamp == 0
+                && forwarder_chain == 0 && name_rva == 0 && first_thunk == 0
+            {
+                terminated = true;
+                break;
+            }
+            if name_rva == 0 || first_thunk == 0 {
+                return Err(PeImportError::MalformedDescriptorTable { rva: descriptor_rva });
+            }
+
+            let name = self.read_import_string(name_rva)
+                .ok_or(PeImportError::InvalidModuleName { rva: name_rva })?;
+            if name.is_empty() {
+                return Err(PeImportError::InvalidModuleName { rva: name_rva });
+            }
+            let lookup_table_rva = if original_first_thunk == 0 {
+                first_thunk
+            } else {
+                original_first_thunk
+            };
+            let symbols = self.read_import_thunks(lookup_table_rva)?;
+            modules.push(PeImportModule {
+                name,
+                lookup_table_rva,
+                iat_rva: first_thunk,
+                symbols,
+            });
+        }
+        if !terminated {
+            return Err(PeImportError::MissingDescriptorTerminator);
+        }
+        Ok(modules)
+    }
+
+    fn read_import_string(&self, rva: u32) -> Option<Vec<u8>> {
+        let mut value = Vec::new();
+        for index in 0..MAX_IMPORT_STRING_BYTES {
+            let delta = u32::try_from(index).ok()?;
+            let current_rva = rva.checked_add(delta)?;
+            let file_offset = self.rva_to_file_offset(current_rva, 1)?;
+            let byte = *self.file.get(file_offset)?;
+            if byte == 0 {
+                return Some(value);
+            }
+            value.push(byte);
+        }
+        None
+    }
+
+    fn read_import_thunks(&self, table_rva: u32) -> Result<Vec<PeImportSymbol>, PeImportError> {
+        let mut symbols = Vec::new();
+        for index in 0..MAX_IMPORT_SYMBOLS {
+            let delta = u32::try_from(index.checked_mul(8).ok_or(
+                PeImportError::InvalidThunkTable { rva: table_rva }
+            )?).map_err(|_| PeImportError::InvalidThunkTable { rva: table_rva })?;
+            let thunk_rva = table_rva.checked_add(delta)
+                .ok_or(PeImportError::InvalidThunkTable { rva: table_rva })?;
+            let offset = self.rva_to_file_offset(thunk_rva, 8)
+                .ok_or(PeImportError::InvalidThunkTable { rva: thunk_rva })?;
+            let value = u64_at(self.file, offset)
+                .map_err(|_| PeImportError::InvalidThunkTable { rva: thunk_rva })?;
+            if value == 0 {
+                return Ok(symbols);
+            }
+
+            if value & IMAGE_ORDINAL_FLAG64 != 0 {
+                if value & 0x7fff_ffff_ffff_0000 != 0 {
+                    return Err(PeImportError::InvalidOrdinalThunk { value });
+                }
+                symbols.push(PeImportSymbol::Ordinal { ordinal: value as u16 });
+            } else {
+                let name_rva = u32::try_from(value)
+                    .map_err(|_| PeImportError::InvalidImportName { rva: u32::MAX })?;
+                let hint_offset = self.rva_to_file_offset(name_rva, 2)
+                    .ok_or(PeImportError::InvalidImportName { rva: name_rva })?;
+                let hint = u16_at(self.file, hint_offset)
+                    .map_err(|_| PeImportError::InvalidImportName { rva: name_rva })?;
+                let symbol_rva = name_rva.checked_add(2)
+                    .ok_or(PeImportError::InvalidImportName { rva: name_rva })?;
+                let name = self.read_import_string(symbol_rva)
+                    .ok_or(PeImportError::InvalidImportName { rva: symbol_rva })?;
+                if name.is_empty() {
+                    return Err(PeImportError::InvalidImportName { rva: symbol_rva });
+                }
+                symbols.push(PeImportSymbol::Name { hint, name });
+            }
+        }
+        Err(PeImportError::TooManySymbols { module_rva: table_rva })
     }
 
     fn rva_to_file_offset(&self, rva: u32, length: usize) -> Option<usize> {
@@ -651,6 +817,7 @@ mod tests {
             virtual_address: 0x1040,
             size: 0x20,
         }));
+        assert_eq!(image.parse_imports().unwrap().len(), 0);
         assert_eq!(image.base_relocation_directory(), None);
         assert_eq!(image.sections[0].name_bytes(), b".text");
         assert!(image.sections[0].is_executable());
@@ -806,6 +973,60 @@ mod tests {
         put_u16(&mut bytes, 0x408, 0xA010);
         put_u16(&mut bytes, 0x40A, 0x0000);
         bytes
+    }
+
+    fn import_fixture() -> Vec<u8> {
+        let mut file = valid_fixture();
+        put_u32(&mut file, OPTIONAL_OFFSET + 112 + 12, 0x28);
+
+        // One IMAGE_IMPORT_DESCRIPTOR followed by its all-zero terminator.
+        put_u32(&mut file, 0x240, 0x1080); // OriginalFirstThunk
+        put_u32(&mut file, 0x24c, 0x10C0); // Name
+        put_u32(&mut file, 0x250, 0x10A0); // FirstThunk / IAT
+
+        // IMAGE_THUNK_DATA64: name import, ordinal import, terminator.
+        put_u64(&mut file, 0x280, 0x1100);
+        put_u64(&mut file, 0x288, IMAGE_ORDINAL_FLAG64 | 7);
+        put_u64(&mut file, 0x290, 0);
+
+        file[0x2c0..0x2c0 + 13].copy_from_slice(b"KERNEL32.dll\\0");
+        put_u16(&mut file, 0x300, 0x42);
+        file[0x302..0x307].copy_from_slice(b"Sleep\\0");
+        file
+    }
+
+    #[test]
+    fn parses_import_modules_names_and_ordinals() {
+        let file = import_fixture();
+        let image = parse_pe32_plus(&file).unwrap();
+        let imports = image.parse_imports().unwrap();
+        assert_eq!(imports.len(), 1);
+        assert_eq!(imports[0].name, b"KERNEL32.dll");
+        assert_eq!(imports[0].lookup_table_rva, 0x1080);
+        assert_eq!(imports[0].iat_rva, 0x10A0);
+        assert_eq!(imports[0].symbols, vec![
+            PeImportSymbol::Name { hint: 0x42, name: b"Sleep".to_vec() },
+            PeImportSymbol::Ordinal { ordinal: 7 },
+        ]);
+    }
+
+    #[test]
+    fn rejects_import_descriptor_table_without_terminator() {
+        let mut file = import_fixture();
+        put_u32(&mut file, OPTIONAL_OFFSET + 112 + 12, 20);
+        let image = parse_pe32_plus(&file).unwrap();
+        assert_eq!(image.parse_imports(), Err(PeImportError::MissingDescriptorTerminator));
+    }
+
+    #[test]
+    fn rejects_unbacked_import_thunk_tables() {
+        let mut file = import_fixture();
+        put_u32(&mut file, 0x240, 0x1ff0);
+        let image = parse_pe32_plus(&file).unwrap();
+        assert!(matches!(
+            image.parse_imports(),
+            Err(PeImportError::InvalidThunkTable { .. })
+        ));
     }
 
     #[test]
