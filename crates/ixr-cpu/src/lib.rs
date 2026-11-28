@@ -1703,6 +1703,49 @@ mod tests {
     }
 
     #[test]
+    fn push_memory_reads_before_stack_decrement_and_restores_rsp_after_pop() {
+        let mut state = CpuState::new();
+        assert!(state.set_register(Register::RBX, 0x3101));
+        assert!(state.write_memory(0x3101, &0x1234_5678_9ABC_DEF0_u64.to_le_bytes()));
+        let original_rsp = state.register(Register::RSP).unwrap();
+
+        // push qword ptr [rbx] ; pop rax ; ret
+        let result = execute_x86_64(&[0xFF, 0x33, 0x58, 0xC3], state, 6).unwrap();
+        assert_eq!(result.rax(), 0x1234_5678_9ABC_DEF0);
+        assert_eq!(result.register(Register::RSP), Some(original_rsp));
+    }
+
+    #[test]
+    fn pop_memory_uses_post_pop_rsp_for_rsp_based_addressing() {
+        let mut state = CpuState::new();
+        assert!(state.set_register(Register::RAX, 0xA1B2_C3D4_E5F6_0718));
+        assert!(state.set_register(Register::RSP, 0x8000));
+        let original_rsp = state.register(Register::RSP).unwrap();
+
+        // push rax ; pop qword ptr [rsp] ; ret
+        // POP increments RSP first, so the store address is the original 0x8000.
+        let result = execute_x86_64(&[0x50, 0x8F, 0x04, 0x24, 0xC3], state, 6).unwrap();
+        assert_eq!(result.register(Register::RSP), Some(original_rsp));
+        assert_eq!(
+            &result.memory()[0x8000..0x8008],
+            &0xA1B2_C3D4_E5F6_0718_u64.to_le_bytes()
+        );
+
+        let mut memory_pop = CpuState::new();
+        assert!(memory_pop.set_register(Register::RBX, 0x3201));
+        assert!(memory_pop.set_register(Register::RAX, 0x8877_6655_4433_2211));
+        // The initial stack contains this value at RSP.
+        assert!(memory_pop.set_register(Register::RSP, 0x7000));
+        assert!(memory_pop.write_memory(0x7000, &0x8877_6655_4433_2211_u64.to_le_bytes()));
+        let popped = execute_x86_64(&[0x8F, 0x03, 0xC3], memory_pop, 4).unwrap();
+        assert_eq!(
+            &popped.memory()[0x3201..0x3209],
+            &0x8877_6655_4433_2211_u64.to_le_bytes()
+        );
+        assert_eq!(popped.register(Register::RSP), Some(0x7008));
+    }
+
+    #[test]
     fn push_pop_and_call_share_the_virtual_guest_stack() {
         // call function ; ret ; function: push rcx ; add rax,2 ; pop rcx ; ret
         let code = [
