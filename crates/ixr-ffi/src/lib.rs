@@ -237,6 +237,11 @@ pub extern "C" fn ixr_runtime_start(handle: *mut IXRRuntimeHandle, message_out: 
 pub extern "C" fn ixr_runtime_stop(handle: *mut IXRRuntimeHandle, message_out: *mut c_char, message_capacity: usize) -> i32 {
     if handle.is_null() { write_message(message_out, message_capacity, "Runtime handle is null"); return 2; }
     let controller = unsafe { &mut *handle };
+    // Keep a lightweight clone of the shared counter so shutdown can report
+    // whether every Runtime-owned reservation was returned after teardown.
+    let budget_snapshot = controller.runtime.memory_budget().cloned();
+    let budget_before_stop = budget_snapshot.as_ref().map_or(0, |budget| budget.used_bytes());
+
     // Release retained GPU objects before dropping the backend and before
     // Runtime releases the shared budget.
     #[cfg(target_os = "ios")]
@@ -249,7 +254,16 @@ pub extern "C" fn ixr_runtime_stop(handle: *mut IXRRuntimeHandle, message_out: *
             write_message(message_out, message_capacity, &format!("Runtime stop failed: {error}")); return 2;
         }
     }
-    write_message(message_out, message_capacity, "Runtime STOPPED; owned bootstrap resources released");
+    let budget_after_stop = budget_snapshot.as_ref().map_or(0, |budget| budget.used_bytes());
+    write_message(
+        message_out,
+        message_capacity,
+        &format!(
+            "Runtime STOPPED | owned bootstrap resources released | budget_before_stop={} | budget_after_stop={}",
+            budget_before_stop,
+            budget_after_stop
+        ),
+    );
     0
 }
 
@@ -906,6 +920,8 @@ mod persistent_runtime_tests {
 
         let mut stop_message = [0_i8; 256];
         assert_eq!(ixr_runtime_stop(handle, stop_message.as_mut_ptr(), stop_message.len()), 0);
+        let stop_report = unsafe { CStr::from_ptr(stop_message.as_ptr()) }.to_str().unwrap();
+        assert!(stop_report.contains("budget_after_stop=0"));
         ixr_runtime_destroy(handle);
         std::fs::remove_file(path).unwrap();
     }
