@@ -8,7 +8,7 @@
 - [x] Record code-reuse and third-party attribution constraints.
 - [x] Add an independent PE32+ machine-header inspector in `crates/ixr-image`.
 - [x] Screen initial x86-64 emulator/decoder candidates and record OS-ABI and license boundaries.
-- [ ] Confirm the new PE parser and CPU probe pass host tests and iOS target compile checks in CI.
+- [x] Confirm the new PE parser and CPU probe pass host tests and iOS target compile checks in CI (run 46129581838 passed).
 - [ ] Complete a full unsafe/build-script/target-API scan before any upstream code reuse.
 
 ## Phase 1 — CPU / Runtime Feasibility (highest priority)
