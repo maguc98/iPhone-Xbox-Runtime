@@ -7,7 +7,7 @@
 use ixr_cpu::{execute_x86_64, CpuError, CpuState, DEFAULT_MEMORY_SIZE};
 use ixr_loader::{
     pe::{parse_pe32_plus, Pe32PlusImage, PeDataDirectory, PeError, PeImportError, PeMapError},
-    read_decoded_range_cached, CachedDecodeError, DecodedRangeRead,
+    read_cached_range_scoped, read_decoded_range_cached_scoped, CachedDecodeError, CachedRead, DecodedRangeRead,
 };
 use ixr_memory::{GuestMemory, GuestMemoryError, MemoryBudget, ReserveError};
 use ixr_resource::chunks::{ChunkDescriptor, ChunkTable, ChunkTableError};
@@ -346,6 +346,39 @@ impl Runtime {
         self.packages.get_mut(index)
     }
 
+    /// Reads a raw package-relative range through the Runtime-owned shared cache.
+    /// Package index is used as a stable cache namespace so equal resource IDs
+    /// and offsets in separate packages cannot return one another's bytes.
+    pub fn read_resource_range(
+        &mut self,
+        package_index: usize,
+        resource_id: ixr_resource::ResourceId,
+        relative_offset: u64,
+        output: &mut [u8],
+    ) -> Result<CachedRead, RuntimeError> {
+        if !matches!(self.status.state, RuntimeState::Ready | RuntimeState::Running) {
+            return Err(RuntimeError::InvalidTransition {
+                from: self.status.state,
+                to: RuntimeState::Ready,
+            });
+        }
+        let reader = self.packages.get_mut(package_index)
+            .ok_or(RuntimeError::PackageIndexOutOfBounds { index: package_index })?;
+        let cache = self.resource_cache.as_mut().ok_or(RuntimeError::InvalidTransition {
+            from: self.status.state,
+            to: RuntimeState::Ready,
+        })?;
+        read_cached_range_scoped(
+            reader,
+            cache,
+            package_index as u64,
+            resource_id,
+            relative_offset,
+            output,
+        )
+        .map_err(RuntimeError::ResourceStream)
+    }
+
     pub fn chunk_table_count(&self) -> usize { self.chunk_tables.len() }
 
     /// Validates and registers in-memory chunk metadata for a resource in an
@@ -407,8 +440,9 @@ impl Runtime {
         let cache = self.resource_cache.as_mut().ok_or(RuntimeError::InvalidTransition {
             from: self.status.state, to: RuntimeState::Ready,
         })?;
-        read_decoded_range_cached(
-            reader, cache, &runtime_table.table, decoded_offset, &mut workspace, output,
+        read_decoded_range_cached_scoped(
+            reader, cache, package_index as u64, &runtime_table.table,
+            decoded_offset, &mut workspace, output,
         ).map_err(RuntimeError::Loader)
     }
 
@@ -646,6 +680,49 @@ mod tests {
         bytes[SECTION_OFFSET + 36..SECTION_OFFSET + 40].copy_from_slice(&0x6000_0000u32.to_le_bytes());
         bytes[0x200..0x400].fill(0xA5);
         bytes
+    }
+
+    #[test]
+    fn runtime_raw_resource_reads_use_package_scoped_shared_cache() {
+        use ixr_resource::ResourceId;
+
+        let path_a = temporary_package_file_with_payload(b"data");
+        let path_b = temporary_package_file_with_payload(b"game");
+        let mut runtime = Runtime::new(RuntimeConfig {
+            memory_budget_bytes: 1024 * 1024,
+            resource_cache_bytes: 128,
+        });
+        runtime.bootstrap().unwrap();
+        let budget = runtime.memory_budget().unwrap().clone();
+        let package_a = runtime.open_package(&path_a).unwrap();
+        let package_b = runtime.open_package(&path_b).unwrap();
+        assert_eq!((package_a, package_b), (0, 1));
+
+        let mut output_a = [0u8; 4];
+        let first_a = runtime.read_resource_range(package_a, ResourceId(7), 0, &mut output_a).unwrap();
+        assert_eq!(&output_a, b"data");
+        assert!(!first_a.cache_hit);
+        assert!(first_a.cache_inserted);
+
+        let mut output_b = [0u8; 4];
+        let first_b = runtime.read_resource_range(package_b, ResourceId(7), 0, &mut output_b).unwrap();
+        assert_eq!(&output_b, b"game");
+        assert!(!first_b.cache_hit);
+        assert!(first_b.cache_inserted);
+        assert_eq!(runtime.resource_cache().unwrap().entry_count(), 2);
+        assert_eq!(budget.used_bytes(), 8 + budget.used_bytes().saturating_sub(8));
+
+        output_a.fill(0);
+        let second_a = runtime.read_resource_range(package_a, ResourceId(7), 0, &mut output_a).unwrap();
+        assert_eq!(&output_a, b"data");
+        assert!(second_a.cache_hit);
+        assert!(!second_a.cache_inserted);
+
+        runtime.stop().unwrap();
+        assert_eq!(budget.used_bytes(), 0);
+        drop(runtime);
+        std::fs::remove_file(path_a).unwrap();
+        std::fs::remove_file(path_b).unwrap();
     }
 
     #[test]
