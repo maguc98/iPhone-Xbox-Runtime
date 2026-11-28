@@ -979,6 +979,8 @@ mod tests {
         put_u32(&mut file, OPTIONAL_OFFSET + 112 + 12, 0x28);
 
         // One IMAGE_IMPORT_DESCRIPTOR followed by its all-zero terminator.
+        file[0x240..0x254].fill(0);
+        file[0x254..0x268].fill(0);
         put_u32(&mut file, 0x240, 0x1080); // OriginalFirstThunk
         put_u32(&mut file, 0x24c, 0x10C0); // Name
         put_u32(&mut file, 0x250, 0x10A0); // FirstThunk / IAT
