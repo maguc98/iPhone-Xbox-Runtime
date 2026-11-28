@@ -1,17 +1,19 @@
-//! Native Apple Metal backend and offscreen rendering smoke test (iOS).
+//! Native Apple Metal backend and offscreen rendering diagnostics (iOS).
 //!
-//! This backend allocates Metal buffers and textures. Its diagnostic renderer
-//! compiles a small self-authored MSL shader and draws into an offscreen texture.
+//! The diagnostic path renders into a CPU-readable BGRA8 texture so a caller
+//! can inspect pixels after the GPU command buffer has completed.
 
 use metal::{
-    Device, MTLResourceOptions, MTLTextureType, MTLTextureUsage, MTLPixelFormat,
-    TextureDescriptor as MetalTextureDescriptor,
+    Device, MTLResourceOptions, MTLStorageMode, MTLTextureType, MTLTextureUsage,
+    MTLPixelFormat, TextureDescriptor as MetalTextureDescriptor,
 };
 
 use crate::{
     BackendError, BufferDescriptor, BufferUsage, GraphicsBackend, TextureDescriptor,
     TextureFormat, TextureUsage,
 };
+
+const MAX_DIAGNOSTIC_READBACK_BYTES: usize = 16 * 1024 * 1024;
 
 #[derive(Debug)]
 pub struct MetalBackend {
@@ -53,8 +55,6 @@ impl MetalBackend {
     /// This is a diagnostic path, not a production renderer: it compiles the
     /// embedded MSL source for each call, clears the target, draws three
     /// generated vertices, submits the command buffer and waits synchronously.
-    /// The caller owns the returned texture and can use its native handle for
-    /// later presentation or readback work.
     pub fn render_test_triangle(
         &self,
         width: u32,
@@ -132,6 +132,94 @@ impl MetalBackend {
 
         Ok(target)
     }
+
+    /// Renders the triangle and copies the completed BGRA8 image into CPU memory.
+    ///
+    /// Readback is capped at 16 MiB to keep this diagnostic bounded on small
+    /// devices. The command buffer is waited before the texture is read.
+    pub fn render_test_triangle_and_readback(
+        &self,
+        width: u32,
+        height: u32,
+    ) -> Result<MetalTextureReadback, BackendError> {
+        let texture = self.render_test_triangle(width, height)?;
+        let pixels_bgra8 = texture.read_bgra8_pixels()?;
+        Ok(MetalTextureReadback {
+            width,
+            height,
+            pixels_bgra8,
+        })
+    }
+
+    /// Runs the triangle diagnostic and verifies that a center pixel differs
+    /// from the cleared corner pixel. CI target compilation alone cannot
+    /// execute this GPU operation.
+    pub fn validate_test_triangle(
+        &self,
+        width: u32,
+        height: u32,
+    ) -> Result<MetalTriangleValidation, BackendError> {
+        if width < 8 || height < 8 {
+            return Err(BackendError::new(
+                "triangle validation requires a target of at least 8x8 pixels",
+            ));
+        }
+
+        let readback = self.render_test_triangle_and_readback(width, height)?;
+        let clear_pixel_bgra8 = readback
+            .pixel_bgra8(0, 0)
+            .ok_or_else(|| BackendError::new("could not sample the clear-corner pixel"))?;
+        let center_pixel_bgra8 = readback
+            .pixel_bgra8(width / 2, height / 2)
+            .ok_or_else(|| BackendError::new("could not sample the triangle center pixel"))?;
+
+        if clear_pixel_bgra8 == center_pixel_bgra8 {
+            return Err(BackendError::new(
+                "Metal triangle validation failed: center pixel matches the cleared corner",
+            ));
+        }
+
+        Ok(MetalTriangleValidation {
+            width,
+            height,
+            clear_pixel_bgra8,
+            center_pixel_bgra8,
+        })
+    }
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct MetalTextureReadback {
+    pub width: u32,
+    pub height: u32,
+    /// Tightly packed, row-major BGRA8 pixels.
+    pub pixels_bgra8: Vec<u8>,
+}
+
+impl MetalTextureReadback {
+    /// Returns one BGRA8 pixel, or None when the coordinates are outside the image.
+    pub fn pixel_bgra8(&self, x: u32, y: u32) -> Option<[u8; 4]> {
+        if x >= self.width || y >= self.height {
+            return None;
+        }
+
+        let offset = (y as usize)
+            .checked_mul(self.width as usize)?
+            .checked_add(x as usize)?
+            .checked_mul(4)?;
+        let pixel = self.pixels_bgra8.get(offset..offset + 4)?;
+        Some([pixel[0], pixel[1], pixel[2], pixel[3]])
+    }
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct MetalTriangleValidation {
+    pub width: u32,
+    pub height: u32,
+    /// BGRA8 pixel at the top-left corner, expected to contain the clear color.
+    pub clear_pixel_bgra8: [u8; 4],
+    /// BGRA8 pixel at the center, expected to be covered by the triangle.
+    pub center_pixel_bgra8: [u8; 4],
 }
 
 pub struct MetalBuffer {
@@ -190,6 +278,89 @@ impl MetalTexture {
     pub fn native_texture(&self) -> &metal::Texture {
         &self.texture
     }
+
+    fn bgra8_layout(&self) -> Result<(usize, usize, usize), BackendError> {
+        if self.descriptor.format != TextureFormat::Bgra8Unorm {
+            return Err(BackendError::new(
+                "CPU pixel upload/readback currently supports BGRA8 textures only",
+            ));
+        }
+        if self.descriptor.array_length != 1 {
+            return Err(BackendError::new(
+                "CPU pixel upload/readback currently supports non-array 2D textures only",
+            ));
+        }
+
+        let width = usize::try_from(self.descriptor.width)
+            .map_err(|_| BackendError::new("texture width does not fit in memory address space"))?;
+        let height = usize::try_from(self.descriptor.height)
+            .map_err(|_| BackendError::new("texture height does not fit in memory address space"))?;
+        let bytes_per_row = width
+            .checked_mul(4)
+            .ok_or_else(|| BackendError::new("BGRA8 row size overflow"))?;
+        let byte_count = bytes_per_row
+            .checked_mul(height)
+            .ok_or_else(|| BackendError::new("BGRA8 pixel buffer size overflow"))?;
+
+        if byte_count > MAX_DIAGNOSTIC_READBACK_BYTES {
+            return Err(BackendError::new(format!(
+                "BGRA8 CPU pixel transfer exceeds the {} MiB diagnostic limit",
+                MAX_DIAGNOSTIC_READBACK_BYTES / (1024 * 1024)
+            )));
+        }
+
+        Ok((width, bytes_per_row, byte_count))
+    }
+
+    /// Uploads tightly packed row-major BGRA8 pixels into mip level zero.
+    ///
+    /// The texture is created in shared storage mode. The input length must
+    /// exactly match width * height * 4 bytes.
+    pub fn upload_bgra8_pixels(&self, pixels: &[u8]) -> Result<(), BackendError> {
+        let (width, bytes_per_row, byte_count) = self.bgra8_layout()?;
+        if pixels.len() != byte_count {
+            return Err(BackendError::new(format!(
+                "BGRA8 upload expected {byte_count} bytes, received {}",
+                pixels.len()
+            )));
+        }
+
+        let region = metal::MTLRegion::new_2d(
+            0,
+            0,
+            width as u64,
+            self.descriptor.height as u64,
+        );
+        self.texture.replace_region(
+            region,
+            0,
+            pixels.as_ptr() as *const _,
+            bytes_per_row as u64,
+        );
+        Ok(())
+    }
+
+    /// Reads tightly packed row-major BGRA8 pixels from mip level zero.
+    ///
+    /// Any GPU work that writes this texture must have completed before calling
+    /// this method. The triangle readback helper waits for its command buffer.
+    pub fn read_bgra8_pixels(&self) -> Result<Vec<u8>, BackendError> {
+        let (width, bytes_per_row, byte_count) = self.bgra8_layout()?;
+        let mut pixels = vec![0u8; byte_count];
+        let region = metal::MTLRegion::new_2d(
+            0,
+            0,
+            width as u64,
+            self.descriptor.height as u64,
+        );
+        self.texture.get_bytes(
+            pixels.as_mut_ptr() as *mut _,
+            bytes_per_row as u64,
+            region,
+            0,
+        );
+        Ok(pixels)
+    }
 }
 
 fn metal_pixel_format(format: TextureFormat) -> Result<MTLPixelFormat, BackendError> {
@@ -243,6 +414,9 @@ impl GraphicsBackend for MetalBackend {
         metal_descriptor.set_mipmap_level_count(u64::from(descriptor.mip_levels));
         metal_descriptor.set_pixel_format(pixel_format);
         metal_descriptor.set_usage(metal_texture_usage(descriptor.usage));
+        // The iPhone/A-series target uses an Apple GPU. Shared storage enables
+        // the diagnostic CPU upload/readback path.
+        metal_descriptor.set_storage_mode(MTLStorageMode::Shared);
 
         let texture = self.device.new_texture(&metal_descriptor);
         Ok(MetalTexture {
