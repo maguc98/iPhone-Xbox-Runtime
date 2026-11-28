@@ -18,6 +18,57 @@ pub extern "C" fn ixr_ffi_abi_version() -> u32 { 1 }
 #[unsafe(no_mangle)]
 pub extern "C" fn ixr_ffi_ping() -> u32 { 0x49585231 }
 
+/// Read-only RPF9 header inspection through the C ABI.
+///
+/// Status codes: 0 valid header, 1 truncated input, 2 invalid magic,
+/// 3 null input pointer, 4 output header buffer missing/too small.
+/// Only the fixed 64-byte header and four-byte magic are validated.
+/// Raw bytes are copied out unchanged; field semantics are not interpreted.
+#[unsafe(no_mangle)]
+pub extern "C" fn ixr_rpf9_inspect_header(
+    input: *const u8,
+    input_len: usize,
+    raw_header_out: *mut u8,
+    raw_header_capacity: usize,
+    message_out: *mut c_char,
+    message_capacity: usize,
+) -> i32 {
+    if input.is_null() {
+        write_message(message_out, message_capacity, "RPF9 header inspection failed: null input");
+        return 3;
+    }
+    if raw_header_out.is_null() || raw_header_capacity < ixr_loader::rpf9::RPF9_HEADER_SIZE {
+        write_message(message_out, message_capacity, "RPF9 header inspection failed: output buffer must be at least 64 bytes");
+        return 4;
+    }
+    let bytes = unsafe { slice::from_raw_parts(input, input_len) };
+    match ixr_loader::rpf9::Rpf9Header::parse(bytes) {
+        Ok(header) => {
+            let raw = header.as_bytes();
+            unsafe { ptr::copy_nonoverlapping(raw.as_ptr(), raw_header_out, raw.len()); }
+            let hex = raw.iter().map(|byte| format!("{byte:02X}")).collect::<Vec<_>>().join(" ");
+            write_message(message_out, message_capacity, &format!(
+                "RPF9 HEADER PASS | size=64 | magic={:02X} {:02X} {:02X} {:02X} | raw_header={hex} | fields=raw_only",
+                raw[0], raw[1], raw[2], raw[3]
+            ));
+            0
+        }
+        Err(ixr_loader::rpf9::Rpf9HeaderError::HeaderTooShort { actual }) => {
+            write_message(message_out, message_capacity, &format!(
+                "RPF9 HEADER FAIL | truncated | expected=64 | actual={actual}"
+            ));
+            1
+        }
+        Err(ixr_loader::rpf9::Rpf9HeaderError::InvalidMagic { actual }) => {
+            write_message(message_out, message_capacity, &format!(
+                "RPF9 HEADER FAIL | invalid_magic={:02X} {:02X} {:02X} {:02X}",
+                actual[0], actual[1], actual[2], actual[3]
+            ));
+            2
+        }
+    }
+}
+
 fn write_message(out: *mut c_char, capacity: usize, message: &str) {
     if out.is_null() || capacity == 0 { return; }
     let bytes = message.as_bytes();
