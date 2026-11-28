@@ -10,9 +10,10 @@ target device is the **iPhone 12 mini (A14, 4 GB RAM)**.
 > **Status:** Research prototype. The repository contains a bounded x86-64
 > interpreter subset, a file-backed IXRP research package reader, memory-budget
 > primitives, and an iOS-native Metal backend with an offscreen triangle
-> rendering diagnostic. BGRA8 CPU upload/readback and sampled-pixel validation
-> are implemented as device-side diagnostics, but they have not yet been
-> executed or pixel-verified on an iPhone. The project does not run GTA VI,
+> rendering diagnostic. The Rust Runtime → Metal triangle diagnostic has been
+> pixel-verified on an iPhone 12 mini (A14). Persistent texture/buffer
+> allocation and release controls are implemented in the current test build
+> but still require device verification. The project does not run GTA VI,
 > contain game assets, or claim compatibility with any commercial game.
 
 ## Goals
