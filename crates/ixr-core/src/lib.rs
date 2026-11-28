@@ -18,6 +18,8 @@ use ixr_resource::ChunkCache;
 use std::fs::File;
 use std::path::Path;
 
+const MAX_RUNTIME_V2_CHUNK_TABLES: usize = 32;
+
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum RuntimeState {
     Created,
@@ -199,6 +201,13 @@ struct RuntimeChunkTable {
     table: ChunkTable,
 }
 
+#[derive(Debug)]
+struct RuntimeChunkTableV2 {
+    package_index: usize,
+    resource_id: ixr_resource::ResourceId,
+    table: ChunkTable,
+}
+
 /// Bootstrap-owned state. Platform graphics ownership is added by the iOS layer.
 #[derive(Debug)]
 pub struct Runtime {
@@ -209,6 +218,7 @@ pub struct Runtime {
     packages: Vec<PackageReader<File>>,
     packages_v2: Vec<PackageReaderV2<File>>,
     chunk_tables: Vec<RuntimeChunkTable>,
+    chunk_tables_v2: Vec<RuntimeChunkTableV2>,
     guest_memory: Option<GuestMemory>,
 }
 
@@ -222,6 +232,7 @@ impl Runtime {
             packages: Vec::new(),
             packages_v2: Vec::new(),
             chunk_tables: Vec::new(),
+            chunk_tables_v2: Vec::new(),
             guest_memory: None,
         }
     }
@@ -349,6 +360,14 @@ impl Runtime {
     /// Number of embedded-index IXRP v2 asset packages owned by Runtime.
     pub fn package_v2_count(&self) -> usize { self.packages_v2.len() }
 
+    /// Number of retained IXCT tables in the bounded v2 metadata LRU.
+    pub fn cached_v2_chunk_table_count(&self) -> usize { self.chunk_tables_v2.len() }
+
+    /// Bytes reserved by the retained v2 chunk-table descriptors.
+    pub fn cached_v2_chunk_table_reserved_bytes(&self) -> usize {
+        self.chunk_tables_v2.iter().map(|entry| entry.table.reserved_bytes()).sum()
+    }
+
     /// Opens a versioned IXRP v2 asset package and charges its index to the
     /// Runtime-wide memory budget. The package is released by stop().
     pub fn open_package_v2(&mut self, path: impl AsRef<Path>) -> Result<usize, RuntimeError> {
@@ -368,9 +387,9 @@ impl Runtime {
         Ok(self.packages_v2.len() - 1)
     }
 
-    /// Reads a decoded resource range from IXRP v2. Only intersecting chunks
-    /// are read from disk. The chunk table and fixed decode workspace are
-    /// created against the shared budget and released after this operation.
+    /// Reads a decoded resource range from IXRP v2 using a bounded LRU for
+    /// parsed IXCT tables and the shared decoded-chunk cache. Temporary decode
+    /// workspace is still released after each request.
     pub fn read_decoded_resource_range_v2(
         &mut self,
         package_index: usize,
@@ -384,24 +403,62 @@ impl Runtime {
                 to: RuntimeState::Ready,
             });
         }
+        if package_index >= self.packages_v2.len() {
+            return Err(RuntimeError::PackageIndexOutOfBounds { index: package_index });
+        }
 
         let budget = self.memory_budget.as_ref().ok_or(RuntimeError::InvalidTransition {
             from: self.status.state,
             to: RuntimeState::Ready,
         })?.clone();
-        let reader = self.packages_v2.get_mut(package_index)
-            .ok_or(RuntimeError::PackageIndexOutOfBounds { index: package_index })?;
 
-        let table = reader.load_chunk_table(resource_id, &budget)
-            .map_err(RuntimeError::PackageV2)?;
+        // Keep recently used parsed tables alive so repeated range reads do not
+        // seek, allocate, and parse the serialized IXCT metadata on every call.
+        if let Some(position) = self.chunk_tables_v2.iter().position(|entry| {
+            entry.package_index == package_index && entry.resource_id == resource_id
+        }) {
+            let entry = self.chunk_tables_v2.remove(position);
+            self.chunk_tables_v2.push(entry);
+        } else {
+            let table = self.packages_v2.get_mut(package_index)
+                .ok_or(RuntimeError::PackageIndexOutOfBounds { index: package_index })?
+                .load_chunk_table(resource_id, &budget)
+                .map_err(RuntimeError::PackageV2)?;
+            if self.chunk_tables_v2.len() >= MAX_RUNTIME_V2_CHUNK_TABLES {
+                self.chunk_tables_v2.remove(0);
+            }
+            self.chunk_tables_v2.push(RuntimeChunkTableV2 {
+                package_index,
+                resource_id,
+                table,
+            });
+        }
+
+        let table = self.chunk_tables_v2.iter()
+            .find(|entry| entry.package_index == package_index && entry.resource_id == resource_id)
+            .map(|entry| &entry.table)
+            .ok_or(RuntimeError::PackageIndexOutOfBounds { index: package_index })?;
         let mut workspace = DecompressionWorkspace::try_new(
             &budget,
             table.max_compressed_chunk_size(),
             table.max_decoded_chunk_size(),
         ).map_err(RuntimeError::Workspace)?;
 
-        reader.read_decoded_range(&table, decoded_offset, output, &mut workspace)
-            .map_err(RuntimeError::PackageV2)
+        let reader = self.packages_v2.get_mut(package_index)
+            .ok_or(RuntimeError::PackageIndexOutOfBounds { index: package_index })?;
+        let cache = self.resource_cache.as_mut().ok_or(RuntimeError::InvalidTransition {
+            from: self.status.state,
+            to: RuntimeState::Ready,
+        })?;
+
+        reader.read_decoded_range_cached(
+            table,
+            decoded_offset,
+            output,
+            &mut workspace,
+            cache,
+            package_index as u64,
+        ).map_err(RuntimeError::PackageV2)
     }
 
     /// Mutable access to a runtime-owned package reader for bounded chunk reads.
@@ -620,6 +677,7 @@ impl Runtime {
         self.status.transition(RuntimeState::Stopped)?;
         self.guest_memory = None;
         self.chunk_tables.clear();
+        self.chunk_tables_v2.clear();
         self.packages.clear();
         self.packages_v2.clear();
         self.resource_cache = None;
@@ -790,7 +848,10 @@ mod tests {
         std::fs::remove_file(path_b).unwrap();
     }
 
-    fn temporary_package_v2_file_with_payload(payload: &[u8]) -> std::path::PathBuf {
+    fn temporary_package_v2_file_with_resources(
+        resources: &[(ixr_resource::ResourceId, Vec<u8>)],
+        chunk_size: usize,
+    ) -> std::path::PathBuf {
         use ixr_resource::package_v2::PackageWriterV2;
         use ixr_resource::packer::PackOptions;
         use std::io::Cursor;
@@ -810,15 +871,24 @@ mod tests {
             .unwrap();
         let budget = MemoryBudget::new(8 * 1024 * 1024);
         let mut writer = PackageWriterV2::new(file).unwrap();
-        writer.add_resource(
-            ixr_resource::ResourceId(91),
-            &mut Cursor::new(payload),
-            payload.len() as u64,
-            PackOptions { chunk_size: 1024, ..PackOptions::default() },
-            &budget,
-        ).unwrap();
+        for (resource_id, payload) in resources {
+            writer.add_resource(
+                *resource_id,
+                &mut Cursor::new(payload.as_slice()),
+                payload.len() as u64,
+                PackOptions { chunk_size, ..PackOptions::default() },
+                &budget,
+            ).unwrap();
+        }
         writer.finish().unwrap();
         path
+    }
+
+    fn temporary_package_v2_file_with_payload(payload: &[u8]) -> std::path::PathBuf {
+        temporary_package_v2_file_with_resources(
+            &[(ixr_resource::ResourceId(91), payload.to_vec())],
+            1024,
+        )
     }
 
     #[test]
@@ -848,12 +918,112 @@ mod tests {
         assert_eq!(output, payload[768..2304]);
         assert_eq!(stats.bytes_written, output.len());
         assert_eq!(stats.chunks_decoded, 3);
-        // The per-read chunk table and workspace are temporary. Only the
-        // Runtime-owned package index remains charged until stop().
-        assert_eq!(budget.used_bytes(), package_index_bytes);
+        assert_eq!(stats.cache_hits, 0);
+        assert_eq!(stats.cache_insertions, 3);
+        assert_eq!(runtime.cached_v2_chunk_table_count(), 1);
+        let retained_table_bytes = runtime.cached_v2_chunk_table_reserved_bytes();
+        let retained_cache_bytes = runtime.resource_cache().unwrap().used_bytes();
+        assert!(retained_table_bytes > 0);
+        assert_eq!(retained_cache_bytes, 3 * 1024);
+        assert_eq!(budget.used_bytes(), package_index_bytes + retained_table_bytes + retained_cache_bytes);
+
+        // Repeating the same range should use both cached chunks without
+        // growing metadata or decoded-payload reservations.
+        let before_repeat = budget.used_bytes();
+        let mut repeated = [0u8; 1536];
+        let repeated_stats = runtime.read_decoded_resource_range_v2(
+            package_index,
+            ixr_resource::ResourceId(91),
+            768,
+            &mut repeated,
+        ).unwrap();
+        assert_eq!(repeated, payload[768..2304]);
+        assert_eq!(repeated_stats.chunks_decoded, 0);
+        assert_eq!(repeated_stats.cache_hits, 3);
+        assert_eq!(repeated_stats.cache_insertions, 0);
+        assert_eq!(budget.used_bytes(), before_repeat);
 
         runtime.stop().unwrap();
         assert_eq!(runtime.package_v2_count(), 0);
+        assert_eq!(budget.used_bytes(), 0);
+        drop(runtime);
+        std::fs::remove_file(path).unwrap();
+    }
+
+    #[test]
+    fn runtime_streams_multiple_v2_resources_and_evicts_decoded_chunks_under_cache_pressure() {
+        let resource_bytes = 32 * 1024;
+        let resources = vec![
+            (ixr_resource::ResourceId(101), vec![0x11; resource_bytes]),
+            (ixr_resource::ResourceId(202), vec![0x22; resource_bytes]),
+            (ixr_resource::ResourceId(303), vec![0x33; resource_bytes]),
+        ];
+        let path = temporary_package_v2_file_with_resources(&resources, 4096);
+        let mut runtime = Runtime::new(RuntimeConfig {
+            memory_budget_bytes: 2 * 1024 * 1024,
+            resource_cache_bytes: 64 * 1024,
+        });
+        runtime.bootstrap().unwrap();
+
+        let budget = runtime.memory_budget().unwrap().clone();
+        let package_index = runtime.open_package_v2(&path).unwrap();
+        let index_bytes = budget.used_bytes();
+
+        for (resource_id, expected) in &resources {
+            let mut output = vec![0u8; expected.len()];
+            let stats = runtime.read_decoded_resource_range_v2(
+                package_index,
+                *resource_id,
+                0,
+                &mut output,
+            ).unwrap();
+            assert_eq!(output, *expected);
+            assert_eq!(stats.bytes_written, expected.len());
+            assert_eq!(stats.chunks_decoded, expected.len() / 4096);
+            assert_eq!(stats.cache_hits, 0);
+            assert_eq!(stats.cache_insertions, expected.len() / 4096);
+            assert!(runtime.resource_cache().unwrap().used_bytes() <= 64 * 1024);
+        }
+
+        // Three resources exceed the 64 KiB decoded cache, so the oldest
+        // decoded chunks must be evicted while all three compact tables remain
+        // within the bounded metadata LRU.
+        assert_eq!(runtime.cached_v2_chunk_table_count(), 3);
+        assert!(runtime.cached_v2_chunk_table_reserved_bytes() > 0);
+        assert_eq!(runtime.resource_cache().unwrap().used_bytes(), 64 * 1024);
+
+        let before_hit = budget.used_bytes();
+        let mut cached_output = vec![0u8; resource_bytes];
+        let cached = runtime.read_decoded_resource_range_v2(
+            package_index,
+            ixr_resource::ResourceId(303),
+            0,
+            &mut cached_output,
+        ).unwrap();
+        assert_eq!(cached_output, resources[2].1);
+        assert_eq!(cached.chunks_decoded, 0);
+        assert_eq!(cached.cache_hits, resource_bytes / 4096);
+        assert_eq!(cached.cache_insertions, 0);
+        assert_eq!(budget.used_bytes(), before_hit);
+
+        // The first resource was displaced by the cache's LRU pressure and
+        // must be read and decoded again, without corrupting other resources.
+        let mut evicted_output = vec![0u8; resource_bytes];
+        let evicted = runtime.read_decoded_resource_range_v2(
+            package_index,
+            ixr_resource::ResourceId(101),
+            0,
+            &mut evicted_output,
+        ).unwrap();
+        assert_eq!(evicted_output, resources[0].1);
+        assert_eq!(evicted.chunks_decoded, resource_bytes / 4096);
+        assert_eq!(evicted.cache_hits, 0);
+        assert_eq!(runtime.cached_v2_chunk_table_count(), 3);
+        assert!(budget.used_bytes() <= budget.limit_bytes());
+        assert!(budget.used_bytes() > index_bytes);
+
+        runtime.stop().unwrap();
+        assert_eq!(runtime.cached_v2_chunk_table_count(), 0);
         assert_eq!(budget.used_bytes(), 0);
         drop(runtime);
         std::fs::remove_file(path).unwrap();
