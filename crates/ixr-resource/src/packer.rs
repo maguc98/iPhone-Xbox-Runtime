@@ -117,6 +117,20 @@ pub fn pack_resource<R: Read, W: Write>(
         });
     }
 
+    if decoded_size == 0 {
+        let table = ChunkTable::try_new(budget, resource_id, 0, 0, &[])
+            .map_err(PackError::ChunkTable)?;
+        return Ok(PackedResource {
+            table,
+            stats: PackStats {
+                decoded_bytes: 0,
+                encoded_bytes: 0,
+                compressed_chunks: 0,
+                stored_chunks: 0,
+            },
+        });
+    }
+
     // zlib's deflateBound growth is small; this extra margin keeps the fixed
     // output slice conservative while remaining bounded.
     let compression_capacity = options.chunk_size
