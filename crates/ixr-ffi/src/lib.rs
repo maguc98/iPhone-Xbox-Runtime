@@ -487,6 +487,34 @@ mod persistent_runtime_tests {
     }
 
     #[test]
+    fn gpu_resource_ffi_is_null_safe_and_platform_gated_on_host() {
+        let mut buffer = [0_i8; 128];
+        assert_eq!(
+            ixr_runtime_gpu_resources_allocate(ptr::null_mut(), buffer.as_mut_ptr(), buffer.len()),
+            2
+        );
+        assert_eq!(
+            ixr_runtime_gpu_resources_release(ptr::null_mut(), buffer.as_mut_ptr(), buffer.len()),
+            2
+        );
+
+        let handle = ixr_runtime_create();
+        assert!(!handle.is_null());
+        let allocate_status = ixr_runtime_gpu_resources_allocate(handle, buffer.as_mut_ptr(), buffer.len());
+        assert_eq!(allocate_status, 3);
+        let allocate_message = unsafe { core::ffi::CStr::from_ptr(buffer.as_ptr()) }
+            .to_str().unwrap();
+        assert!(allocate_message.contains("iOS-only"));
+
+        let release_status = ixr_runtime_gpu_resources_release(handle, buffer.as_mut_ptr(), buffer.len());
+        assert_eq!(release_status, 3);
+        let release_message = unsafe { core::ffi::CStr::from_ptr(buffer.as_ptr()) }
+            .to_str().unwrap();
+        assert!(release_message.contains("iOS-only"));
+        ixr_runtime_destroy(handle);
+    }
+
+    #[test]
     fn persistent_runtime_functions_reject_null_handles() {
         let mut buffer = [0_i8; 64];
         assert_eq!(ixr_runtime_start(ptr::null_mut(), buffer.as_mut_ptr(), buffer.len()), 2);
