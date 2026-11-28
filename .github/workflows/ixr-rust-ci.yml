@@ -20,7 +20,7 @@ jobs:
       - name: Install Rust toolchain
         uses: dtolnay/rust-toolchain@stable
         with:
-          targets: aarch64-apple-ios,aarch64-apple-ios-sim
+          targets: aarch64-apple-ios,aarch64-apple-ios-sim,x86_64-apple-ios
 
       - name: Show toolchain
         run: |
@@ -37,17 +37,35 @@ jobs:
       - name: Build iOS ARM64 Rust static library
         run: cargo build -p ixr-ffi --target aarch64-apple-ios --release
 
-      - name: iOS simulator compile check
+      - name: iOS simulator ARM64 compile check
         run: cargo check --workspace --target aarch64-apple-ios-sim
 
-      - name: Build iOS simulator Rust static library
+      - name: Build iOS simulator ARM64 Rust static library
         run: cargo build -p ixr-ffi --target aarch64-apple-ios-sim --release
+
+      - name: iOS simulator x86_64 compile check
+        run: cargo check --workspace --target x86_64-apple-ios
+
+      - name: Build iOS simulator x86_64 Rust static library
+        run: cargo build -p ixr-ffi --target x86_64-apple-ios --release
+
+      - name: Create universal iOS simulator Rust static library
+        run: |
+          mkdir -p target/ios-simulator-universal/release
+          lipo -create \
+            target/aarch64-apple-ios-sim/release/libixr_ffi.a \
+            target/x86_64-apple-ios/release/libixr_ffi.a \
+            -output target/ios-simulator-universal/release/libixr_ffi.a
+          lipo -info target/ios-simulator-universal/release/libixr_ffi.a
 
       - name: iOS ARM64 test code compile check
         run: cargo check --workspace --tests --target aarch64-apple-ios
 
-      - name: iOS simulator test code compile check
+      - name: iOS simulator ARM64 test code compile check
         run: cargo check --workspace --tests --target aarch64-apple-ios-sim
+
+      - name: iOS simulator x86_64 test code compile check
+        run: cargo check --workspace --tests --target x86_64-apple-ios
 
       - name: Build SwiftUI Metal probe for iOS Simulator
         run: xcodebuild -project ios/MetalProbe/IXRMetalProbe.xcodeproj -scheme IXRMetalProbe -sdk iphonesimulator -destination 'generic/platform=iOS Simulator' CODE_SIGNING_ALLOWED=NO build
@@ -56,4 +74,5 @@ jobs:
         if: always()
         run: |
           echo "Host tests and iOS target compile checks are run on macOS."
-          echo "A successful cargo check is compile verification only, not an IPA or device test."
+          echo "The simulator static library is universal (arm64 + x86_64)."
+          echo "A successful build is compile/link verification only, not an IPA or device test."
