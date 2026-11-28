@@ -909,6 +909,50 @@ pub fn execute_x86_64(
                 store_xmm_memory(&mut state, ip, address, &value)?;
                 state.rip = next_ip;
             }
+            Mnemonic::Pcmpeqb | Mnemonic::Pcmpeqw | Mnemonic::Pcmpeqd
+                if instruction.op0_kind() == OpKind::Register =>
+            {
+                let Some(dst) = xmm_index(instruction.op0_register()) else {
+                    return Err(CpuError::UnsupportedInstruction { ip, mnemonic });
+                };
+                let rhs = read_xmm_operand(&state, &instruction, ip)?;
+                let lane_width: usize = match mnemonic {
+                    Mnemonic::Pcmpeqb => 1,
+                    Mnemonic::Pcmpeqw => 2,
+                    Mnemonic::Pcmpeqd => 4,
+                    _ => unreachable!(),
+                };
+                for start in (0..16).step_by(lane_width) {
+                    let equal = state.xmm[dst][start..start + lane_width]
+                        == rhs[start..start + lane_width];
+                    state.xmm[dst][start..start + lane_width]
+                        .fill(if equal { 0xFF } else { 0x00 });
+                }
+                state.rip = next_ip;
+            }
+            Mnemonic::Pmovmskb
+                if instruction.op0_kind() == OpKind::Register
+                    && instruction.op1_kind() == OpKind::Register =>
+            {
+                let destination = instruction.op0_register();
+                let Some(dst) = gpr_slice(destination) else {
+                    return Err(CpuError::UnsupportedInstruction { ip, mnemonic });
+                };
+                let Some(src) = xmm_index(instruction.op1_register()) else {
+                    return Err(CpuError::UnsupportedInstruction { ip, mnemonic });
+                };
+                if dst.width != 32 {
+                    return Err(CpuError::UnsupportedInstruction { ip, mnemonic });
+                }
+                let mut mask = 0_u32;
+                for byte_index in 0..16 {
+                    if (state.xmm[src][byte_index] & 0x80) != 0 {
+                        mask |= 1_u32 << byte_index;
+                    }
+                }
+                write_gpr_register(&mut state, destination, u64::from(mask));
+                state.rip = next_ip;
+            }
             Mnemonic::Pxor | Mnemonic::Pand | Mnemonic::Pandn | Mnemonic::Por
             | Mnemonic::Paddb | Mnemonic::Paddw | Mnemonic::Paddd | Mnemonic::Paddq
             | Mnemonic::Psubb | Mnemonic::Psubw | Mnemonic::Psubd | Mnemonic::Psubq
