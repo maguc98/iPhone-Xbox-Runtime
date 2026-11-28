@@ -12,3 +12,4 @@ ixr-core = { path = "../ixr-core" }
 ixr-memory = { path = "../ixr-memory" }
 ixr-graphics = { path = "../ixr-graphics" }
 ixr-resource = { path = "../ixr-resource" }
+ixr-loader = { path = "../ixr-loader" }
