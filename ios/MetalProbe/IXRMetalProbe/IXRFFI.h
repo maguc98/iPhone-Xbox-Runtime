@@ -10,6 +10,8 @@ uint32_t ixr_ffi_ping(void);
 typedef struct IXRRuntimeHandle IXRRuntimeHandle;
 int32_t ixr_metal_diagnostic(char *message_out, size_t message_capacity);
 int32_t ixr_runtime_metal_diagnostic(IXRRuntimeHandle *handle, char *message_out, size_t message_capacity);
+int32_t ixr_runtime_gpu_resources_allocate(IXRRuntimeHandle *handle, char *message_out, size_t message_capacity);
+int32_t ixr_runtime_gpu_resources_release(IXRRuntimeHandle *handle, char *message_out, size_t message_capacity);
 int32_t ixr_runtime_smoke_test(char *message_out, size_t message_capacity);
 IXRRuntimeHandle *ixr_runtime_create(void);
 int32_t ixr_runtime_start(IXRRuntimeHandle *handle, char *message_out, size_t message_capacity);
