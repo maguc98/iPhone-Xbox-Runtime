@@ -2672,6 +2672,77 @@ mod tests {
     }
 
     #[test]
+    fn pshuflw_and_pshufhw_reorder_only_the_selected_word_half() {
+        let source_words = [0_u16, 1, 2, 3, 4, 5, 6, 7];
+        let mut source = [0_u8; 16];
+        for (lane, value) in source_words.into_iter().enumerate() {
+            source[lane * 2..lane * 2 + 2].copy_from_slice(&value.to_le_bytes());
+        }
+
+        let mut low_state = CpuState::new();
+        assert!(low_state.set_xmm_register(Register::XMM1, source));
+        // pshuflw xmm0,xmm1,0x1B reverses low words; high words are copied.
+        let low = execute_x86_64(
+            &[0xF2, 0x0F, 0x70, 0xC1, 0x1B, 0xC3],
+            low_state,
+            4,
+        )
+        .unwrap();
+        let low_bytes = low.xmm_register(Register::XMM0).unwrap();
+        let low_words: Vec<u16> = low_bytes
+            .chunks_exact(2)
+            .map(|pair| u16::from_le_bytes([pair[0], pair[1]]))
+            .collect();
+        assert_eq!(low_words, vec![3, 2, 1, 0, 4, 5, 6, 7]);
+
+        let mut high_state = CpuState::new();
+        assert!(high_state.set_xmm_register(Register::XMM1, source));
+        // pshufhw xmm0,xmm1,0x1B reverses high words; low words are copied.
+        let high = execute_x86_64(
+            &[0xF3, 0x0F, 0x70, 0xC1, 0x1B, 0xC3],
+            high_state,
+            4,
+        )
+        .unwrap();
+        let high_bytes = high.xmm_register(Register::XMM0).unwrap();
+        let high_words: Vec<u16> = high_bytes
+            .chunks_exact(2)
+            .map(|pair| u16::from_le_bytes([pair[0], pair[1]]))
+            .collect();
+        assert_eq!(high_words, vec![0, 1, 2, 3, 7, 6, 5, 4]);
+    }
+
+    #[test]
+    fn pshuflw_accepts_a_bounded_memory_source() {
+        let mut state = CpuState::new();
+        assert!(state.set_register(Register::RBX, 0x4501));
+        let source_words = [0x1111_u16, 0x2222, 0x3333, 0x4444, 0xAAAA, 0xBBBB, 0xCCCC, 0xDDDD];
+        let source: [u8; 16] = source_words
+            .into_iter()
+            .flat_map(u16::to_le_bytes)
+            .collect::<Vec<_>>()
+            .try_into()
+            .unwrap();
+        assert!(state.write_memory(0x4501, &source));
+        // pshuflw xmm0,[rbx],0x00 broadcasts the first low word.
+        let result = execute_x86_64(
+            &[0xF2, 0x0F, 0x70, 0x03, 0x00, 0xC3],
+            state,
+            4,
+        )
+        .unwrap();
+        let bytes = result.xmm_register(Register::XMM0).unwrap();
+        let words: Vec<u16> = bytes
+            .chunks_exact(2)
+            .map(|pair| u16::from_le_bytes([pair[0], pair[1]]))
+            .collect();
+        assert_eq!(words, vec![
+            0x1111, 0x1111, 0x1111, 0x1111,
+            0xAAAA, 0xBBBB, 0xCCCC, 0xDDDD
+        ]);
+    }
+
+    #[test]
     fn pshufd_selects_and_repeats_source_dword_lanes() {
         let mut state = CpuState::new();
         let mut source = [0_u8; 16];
