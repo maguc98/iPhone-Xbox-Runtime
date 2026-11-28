@@ -60,7 +60,7 @@
 - [x] Add loader dispatch for stored and zlib chunks, decoded LRU caching, and multi-chunk decoded-range scheduling.
 - [x] Let Runtime register memory-budgeted chunk tables and load arbitrary decoded ranges through its owned PackageReader, workspace, and LRU cache.
 - [x] Define a stable IXCT v1 per-resource chunk-table sidecar record with budget-first parsing and caller-buffer serialization.
-- [ ] Embed IXCT records in a versioned IXRP package index and teach PackageReader to stream decoded resource ranges directly from it.
+- [x] Add IXRP v2 multi-resource writer and file-backed reader with embedded IXCT tables and selective decoded-range reads.
 - [x] Add a bounded host-side per-resource packer that independently compresses chunks and retains Zlib only when it saves at least the configured threshold; otherwise chunks are stored unchanged.
 - [ ] Add a multi-resource IXRP package assembler and a versioned index that embeds IXCT records for PackageReader.
 - [ ] Add content-hash deduplication and an auditable asset manifest before creating distributable resource packs.
