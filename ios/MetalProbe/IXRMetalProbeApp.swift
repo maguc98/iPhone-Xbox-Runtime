@@ -285,11 +285,11 @@ struct ProbeView: View {
         package.append(contentsOf: pixelBytes)
 
         let packageURL = FileManager.default.temporaryDirectory
-            .appendingPathComponent("ixr-stream-metal-\\(UUID().uuidString).ixrp")
+            .appendingPathComponent("ixr-stream-metal-\(UUID().uuidString).ixrp")
         do {
             try package.write(to: packageURL, options: .atomic)
         } catch {
-            report = "Could not create streaming-to-Metal package: \\(error)"
+            report = "Could not create streaming-to-Metal package: \(error)"
             return
         }
 
@@ -311,7 +311,7 @@ struct ProbeView: View {
                     }
                 }
             }
-            var lines = ["Open status: \\(openStatus)", String(cString: message)]
+            var lines = ["Open status: \(openStatus)", String(cString: message)]
             var success = openStatus == 0
             if success {
                 for pass in 1...2 {
@@ -328,7 +328,7 @@ struct ProbeView: View {
                         )
                     }
                     let text = String(cString: readMessage)
-                    lines.append("Stream/Metal pass #\\(pass): status=\\(status) | \\(text)")
+                    lines.append("Stream/Metal pass #\(pass): status=\(status) | \(text)")
                     if status != 0 {
                         success = false
                         break
@@ -336,7 +336,7 @@ struct ProbeView: View {
                 }
             }
             DispatchQueue.main.async {
-                report = lines.joined(separator: "\\n")
+                report = lines.joined(separator: "\n")
                 streamMetalProbeCompleted = success
                 running = false
             }
