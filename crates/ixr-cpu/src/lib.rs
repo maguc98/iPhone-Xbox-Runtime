@@ -2449,6 +2449,53 @@ mod tests {
     }
 
     #[test]
+    fn movd_transfers_low_32bits_between_gpr_xmm_and_memory() {
+        let mut state = CpuState::new();
+        assert!(state.set_register(Register::RAX, 0x1122_3344_5566_7788));
+        assert!(state.set_register(Register::RBX, 0x4301));
+        assert!(state.set_xmm_register(Register::XMM0, [0xFF; 16]));
+        // movd xmm0,eax ; movd ecx,xmm0 ; movd [rbx],xmm0
+        let code = [
+            0x66, 0x0F, 0x6E, 0xC0,
+            0x66, 0x0F, 0x7E, 0xC1,
+            0x66, 0x0F, 0x7E, 0x03,
+            0xC3,
+        ];
+        let result = execute_x86_64(&code, state, 8).unwrap();
+        assert_eq!(
+            result.xmm_register(Register::XMM0),
+            Some([0x88, 0x77, 0x66, 0x55, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0])
+        );
+        assert_eq!(result.register(Register::RCX), Some(0x5566_7788));
+        assert_eq!(&result.memory()[0x4301..0x4305], &[0x88, 0x77, 0x66, 0x55]);
+    }
+
+    #[test]
+    fn movq_transfers_low_64bits_between_memory_gpr_and_xmm() {
+        let mut state = CpuState::new();
+        assert!(state.set_register(Register::RBX, 0x4401));
+        assert!(state.write_memory(0x4401, &0x1122_3344_5566_7788_u64.to_le_bytes()));
+        assert!(state.set_xmm_register(Register::XMM0, [0xFF; 16]));
+        // movq xmm0,[rbx] ; movq rcx,xmm0 ; movq [rbx+8],xmm0
+        let code = [
+            0x66, 0x48, 0x0F, 0x6E, 0x03,
+            0x66, 0x48, 0x0F, 0x7E, 0xC1,
+            0x66, 0x48, 0x0F, 0x7E, 0x43, 0x08,
+            0xC3,
+        ];
+        let result = execute_x86_64(&code, state, 8).unwrap();
+        assert_eq!(
+            result.xmm_register(Register::XMM0),
+            Some([0x88, 0x77, 0x66, 0x55, 0x44, 0x33, 0x22, 0x11, 0, 0, 0, 0, 0, 0, 0, 0])
+        );
+        assert_eq!(result.register(Register::RCX), Some(0x1122_3344_5566_7788));
+        assert_eq!(
+            &result.memory()[0x4409..0x4411],
+            &0x1122_3344_5566_7788_u64.to_le_bytes()
+        );
+    }
+
+    #[test]
     fn movdqa_supports_register_and_aligned_memory_transfers() {
         let expected: [u8; 16] = core::array::from_fn(|index| (0xA0 + index) as u8);
         let mut state = CpuState::new();
