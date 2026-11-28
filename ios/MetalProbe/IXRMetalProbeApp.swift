@@ -112,8 +112,11 @@ struct ProbeView: View {
             }
 
             var pixels = [UInt8](repeating: 0, count: size * size * 4)
-            target.getBytes(&pixels, bytesPerRow: size * 4,
-                           from: MTLRegionMake2D(0, 0, size, size), mipmapLevel: 0)
+            pixels.withUnsafeMutableBytes { buffer in
+                guard let baseAddress = buffer.baseAddress else { return }
+                target.getBytes(baseAddress, bytesPerRow: size * 4,
+                               from: MTLRegionMake2D(0, 0, size, size), mipmapLevel: 0)
+            }
             func pixel(_ x: Int, _ y: Int) -> [UInt8] {
                 let i = (y * size + x) * 4
                 return Array(pixels[i..<(i + 4)])
