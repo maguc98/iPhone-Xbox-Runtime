@@ -1,0 +1,44 @@
+name: IXR Rust CI
+
+on:
+  push:
+    branches: [main]
+  pull_request:
+    branches: [main]
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+jobs:
+  rust-check:
+    runs-on: macos-15
+    steps:
+      - name: Checkout
+        uses: actions/checkout@v4
+
+      - name: Install Rust toolchain
+        uses: dtolnay/rust-toolchain@stable
+        with:
+          targets: aarch64-apple-ios
+
+      - name: Show toolchain
+        run: |
+          rustc --version
+          cargo --version
+          rustup target list --installed
+
+      - name: Host tests
+        run: cargo test --workspace
+
+      - name: iOS ARM64 compile check
+        run: cargo check --workspace --target aarch64-apple-ios
+
+      - name: iOS simulator compile check
+        run: cargo check --workspace --target aarch64-apple-ios-sim
+
+      - name: Upload test/build summary
+        if: always()
+        run: |
+          echo "Host tests and iOS target compile checks are run on macOS."
+          echo "A successful cargo check is compile verification only, not an IPA or device test.
