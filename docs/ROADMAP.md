@@ -12,17 +12,18 @@
 - [ ] Verify iOS ARM64 compilation feasibility with a reproducible portable-crate experiment.
 
 ## Phase 1 — Native Foundation
-- [x] Establish Rust workspace and module boundaries (scaffold only).
-- [ ] Add portable unit tests and CI.
+- [x] Establish Rust workspace and module boundaries (scaffold).
+- [x] Add portable unit tests and CI.
 - [ ] Design Swift-to-Rust bridge.
 - [ ] Add iOS app shell and runtime diagnostics.
 
 ## Phase 2 — Resource Pipeline
-- [ ] Define versioned resource package format.
-- [ ] Build resource index.
-- [ ] Implement chunk reads and decompression.
-- [ ] Add cache and eviction policy.
-- [ ] Test random access and corrupted inputs.
+- [x] Define initial versioned resource package format.
+- [x] Build bounded resource index parser.
+- [x] Implement caller-buffer range reads.
+- [x] Add basic LRU chunk cache.
+- [ ] Add file-backed streaming, chunk table and decompression.
+- [ ] Test random access and corrupted-input coverage.
 
 ## Phase 3 — Memory Budget
 - [ ] Define configurable budget.
