@@ -234,3 +234,45 @@ pub extern "C" fn ixr_runtime_destroy(handle: *mut IXRRuntimeHandle) {
     if handle.is_null() { return; }
     unsafe { drop(Box::from_raw(handle)); }
 }
+
+#[cfg(all(test, not(target_os = "ios")))]
+mod persistent_runtime_tests {
+    use super::*;
+
+    #[test]
+    fn persistent_handle_bootstraps_reports_platform_limit_and_stops_cleanly() {
+        let handle = ixr_runtime_create();
+        assert!(!handle.is_null());
+
+        let mut start_buffer = [0_i8; 256];
+        let start_status = ixr_runtime_start(handle, start_buffer.as_mut_ptr(), start_buffer.len());
+        assert_eq!(start_status, 3);
+        let start_message = unsafe { core::ffi::CStr::from_ptr(start_buffer.as_ptr()) }
+            .to_str().unwrap();
+        assert!(start_message.contains("bootstrap completed"));
+
+        let mut status_buffer = [0_i8; 256];
+        assert_eq!(ixr_runtime_status(handle, status_buffer.as_mut_ptr(), status_buffer.len()), 0);
+        let status_message = unsafe { core::ffi::CStr::from_ptr(status_buffer.as_ptr()) }
+            .to_str().unwrap();
+        assert!(status_message.contains("state=Ready"));
+        assert!(status_message.contains("memory=true"));
+
+        let mut stop_buffer = [0_i8; 256];
+        assert_eq!(ixr_runtime_stop(handle, stop_buffer.as_mut_ptr(), stop_buffer.len()), 0);
+        let stop_message = unsafe { core::ffi::CStr::from_ptr(stop_buffer.as_ptr()) }
+            .to_str().unwrap();
+        assert!(stop_message.contains("STOPPED"));
+
+        ixr_runtime_destroy(handle);
+    }
+
+    #[test]
+    fn persistent_runtime_functions_reject_null_handles() {
+        let mut buffer = [0_i8; 64];
+        assert_eq!(ixr_runtime_start(ptr::null_mut(), buffer.as_mut_ptr(), buffer.len()), 2);
+        assert_eq!(ixr_runtime_stop(ptr::null_mut(), buffer.as_mut_ptr(), buffer.len()), 2);
+        assert_eq!(ixr_runtime_status(ptr::null(), buffer.as_mut_ptr(), buffer.len()), 2);
+        ixr_runtime_destroy(ptr::null_mut());
+    }
+}
