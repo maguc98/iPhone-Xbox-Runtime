@@ -2560,6 +2560,46 @@ mod tests {
     }
 
     #[test]
+    fn xadd_register_form_returns_old_destination_and_updates_add_flags() {
+        let mut state = CpuState::new();
+        assert!(state.set_register(Register::EAX, 7));
+        assert!(state.set_register(Register::ECX, 5));
+        // xadd eax,ecx => EAX=12, ECX=7.
+        let result = execute_x86_64(&[0x0F, 0xC1, 0xC8, 0xC3], state, 4).unwrap();
+        assert_eq!(result.register(Register::RAX), Some(12));
+        assert_eq!(result.register(Register::RCX), Some(7));
+        assert!(!result.zero && !result.carry && !result.overflow && !result.sign);
+    }
+
+    #[test]
+    fn xadd_memory_form_supports_dword_overflow_and_byte_wraparound() {
+        let mut dword_state = CpuState::new();
+        assert!(dword_state.set_register(Register::RBX, 0x2F01));
+        assert!(dword_state.set_register(Register::EAX, 1));
+        assert!(dword_state.write_memory(0x2F01, &0x7FFF_FFFF_u32.to_le_bytes()));
+        // xadd dword ptr [rbx],eax
+        let dword = execute_x86_64(&[0x0F, 0xC1, 0x03, 0xC3], dword_state, 4).unwrap();
+        assert_eq!(
+            &dword.memory()[0x2F01..0x2F05],
+            &0x8000_0000_u32.to_le_bytes()
+        );
+        assert_eq!(dword.register(Register::RAX), Some(0x7FFF_FFFF));
+        assert!(dword.sign && dword.overflow);
+        assert!(!dword.carry);
+
+        let mut byte_state = CpuState::new();
+        assert!(byte_state.set_register(Register::RBX, 0x3001));
+        assert!(byte_state.set_register(Register::AL, 1));
+        assert!(byte_state.write_memory(0x3001, &[0xFF]));
+        // xadd byte ptr [rbx],al => memory=0, AL=0xFF.
+        let byte = execute_x86_64(&[0x0F, 0xC0, 0x03, 0xC3], byte_state, 4).unwrap();
+        assert_eq!(byte.memory()[0x3001], 0);
+        assert_eq!(byte.register(Register::AL), Some(0xFF));
+        assert!(byte.zero && byte.carry);
+        assert!(!byte.overflow);
+    }
+
+    #[test]
     fn xchg_register_operands_apply_width_alias_semantics_and_preserve_flags() {
         let mut state = CpuState::new();
         assert!(state.set_register(Register::RAX, 0x1122_3344_5566_7788));
