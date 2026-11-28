@@ -9,7 +9,7 @@ struct ProbeView: View {
     @State private var report = "Runtime 尚未创建。"
     @State private var running = false
     @State private var runtimeStarted = false
-    @State private var gpuResourcesAllocated = false
+    @State private var retainedResourceSets = 0
     @State private var runtimeHandle: OpaquePointer?
 
     var body: some View {
@@ -59,22 +59,31 @@ struct ProbeView: View {
                 .disabled(running || !runtimeStarted || runtimeHandle == nil)
 
                 Button {
-                    runGpuResourceAction(allocate: true)
+                    runGpuResourceAction(allocate: true, setCount: 1)
                 } label: {
-                    Label("Allocate GPU Resources", systemImage: "memorychip")
+                    Label("Allocate 1 GPU Resource Set", systemImage: "memorychip")
                         .frame(maxWidth: .infinity).padding()
                 }
                 .buttonStyle(.bordered)
-                .disabled(running || !runtimeStarted || gpuResourcesAllocated || runtimeHandle == nil)
+                .disabled(running || !runtimeStarted || retainedResourceSets >= 8 || runtimeHandle == nil)
+
+                Button {
+                    runGpuResourceAction(allocate: true, setCount: 4)
+                } label: {
+                    Label("Allocate Batch (×4)", systemImage: "square.stack.3d.up")
+                        .frame(maxWidth: .infinity).padding()
+                }
+                .buttonStyle(.bordered)
+                .disabled(running || !runtimeStarted || retainedResourceSets > 4 || runtimeHandle == nil)
 
                 Button {
                     runGpuResourceAction(allocate: false)
                 } label: {
-                    Label("Release GPU Resources", systemImage: "arrow.uturn.backward")
+                    Label("Release All GPU Resources", systemImage: "arrow.uturn.backward")
                         .frame(maxWidth: .infinity).padding()
                 }
                 .buttonStyle(.bordered)
-                .disabled(running || !runtimeStarted || !gpuResourcesAllocated || runtimeHandle == nil)
+                .disabled(running || !runtimeStarted || retainedResourceSets == 0 || runtimeHandle == nil)
             }
         }
         .padding()
@@ -122,25 +131,29 @@ struct ProbeView: View {
             DispatchQueue.main.async {
                 runtimeHandle = nil
                 runtimeStarted = false
-                gpuResourcesAllocated = false
+                retainedResourceSets = 0
                 report = "Stop status: \(status)\n\(text)\nRuntime handle destroyed; next start will create a fresh Runtime."
                 running = false
             }
         }
     }
 
-    private func runGpuResourceAction(allocate: Bool) {
+    private func runGpuResourceAction(allocate: Bool, setCount: UInt32 = 1) {
         guard let handle = runtimeHandle, runtimeStarted else {
             report = "Start Runtime before managing GPU resources."
             return
         }
         running = true
-        report = allocate ? "Allocating retained Metal texture and buffer…" : "Releasing retained Metal resources…"
+        report = allocate ? "Allocating \(setCount) retained Metal texture/buffer set(s)…" : "Releasing all retained Metal resources…"
         DispatchQueue.global(qos: .userInitiated).async {
             var buffer = [CChar](repeating: 0, count: 1024)
             let status = buffer.withUnsafeMutableBufferPointer { ptr in
                 if allocate {
-                    ixr_runtime_gpu_resources_allocate(handle, ptr.baseAddress!, ptr.count)
+                    if setCount == 1 {
+                        ixr_runtime_gpu_resources_allocate(handle, ptr.baseAddress!, ptr.count)
+                    } else {
+                        ixr_runtime_gpu_resources_allocate_batch(handle, setCount, ptr.baseAddress!, ptr.count)
+                    }
                 } else {
                     ixr_runtime_gpu_resources_release(handle, ptr.baseAddress!, ptr.count)
                 }
@@ -148,7 +161,7 @@ struct ProbeView: View {
             let text = String(cString: buffer)
             DispatchQueue.main.async {
                 if status == 0 {
-                    gpuResourcesAllocated = allocate
+                    if allocate { retainedResourceSets += Int(setCount) } else { retainedResourceSets = 0 }
                 }
                 report = "GPU resource status: \(status)\n\(text)"
                 running = false
