@@ -1556,6 +1556,82 @@ mod tests {
     }
 
     #[test]
+    fn unary_register_operations_follow_width_and_flag_preservation_rules() {
+        // INC EAX wraps the signed maximum to the signed minimum while
+        // preserving the incoming carry flag.
+        let mut inc_state = CpuState::new();
+        assert!(inc_state.set_register(Register::EAX, 0x7FFF_FFFF));
+        inc_state.carry = true;
+        let inc = execute_x86_64(&[0xFF, 0xC0, 0xC3], inc_state, 4).unwrap();
+        assert_eq!(inc.register(Register::RAX), Some(0x8000_0000));
+        assert!(inc.sign);
+        assert!(inc.overflow);
+        assert!(inc.carry);
+
+        // DEC AX also preserves the high 48 bits and CF.
+        let mut dec_state = CpuState::new();
+        assert!(dec_state.set_register(Register::RAX, 0x1122_3344_5566_8000));
+        dec_state.carry = true;
+        let dec = execute_x86_64(&[0x66, 0xFF, 0xC8, 0xC3], dec_state, 4).unwrap();
+        assert_eq!(dec.rax(), 0x1122_3344_5566_7FFF);
+        assert!(dec.overflow);
+        assert!(dec.carry);
+
+        // NEG of the most-negative signed byte keeps 0x80 and sets CF/OF.
+        let mut neg_state = CpuState::new();
+        assert!(neg_state.set_register(Register::AL, 0x80));
+        let neg = execute_x86_64(&[0xF6, 0xD8, 0xC3], neg_state, 4).unwrap();
+        assert_eq!(neg.register(Register::AL), Some(0x80));
+        assert!(neg.carry);
+        assert!(neg.overflow);
+        assert!(neg.sign);
+
+        // NOT changes only the selected byte and leaves all arithmetic flags.
+        let mut not_state = CpuState::new();
+        assert!(not_state.set_register(Register::R8, 0x1234_5678));
+        not_state.zero = true;
+        not_state.carry = true;
+        not_state.sign = false;
+        not_state.overflow = true;
+        not_state.parity = true;
+        let not = execute_x86_64(&[0x41, 0xF6, 0xD0, 0xC3], not_state, 4).unwrap();
+        assert_eq!(not.register(Register::R8), Some(0x1234_5687));
+        assert!(not.zero && not.carry && not.overflow && not.parity);
+        assert!(!not.sign);
+    }
+
+    #[test]
+    fn unary_memory_operations_use_bounded_guest_memory() {
+        let mut state = CpuState::new();
+        assert!(state.set_register(Register::RBX, 0x2401));
+        assert!(state.write_memory(0x2401, &0x7FFF_FFFF_u32.to_le_bytes()));
+        state.carry = true;
+
+        // inc dword ptr [rbx] ; ret
+        let inc = execute_x86_64(&[0xFF, 0x03, 0xC3], state, 4).unwrap();
+        assert_eq!(
+            &inc.memory()[0x2401..0x2405],
+            &0x8000_0000_u32.to_le_bytes()
+        );
+        assert!(inc.carry);
+        assert!(inc.overflow);
+        assert!(inc.sign);
+
+        let mut neg_state = CpuState::new();
+        assert!(neg_state.set_register(Register::RBX, 0x2501));
+        assert!(neg_state.write_memory(0x2501, &0x8000_0000_0000_0000_u64.to_le_bytes()));
+        // neg qword ptr [rbx] ; ret
+        let neg = execute_x86_64(&[0x48, 0xF7, 0x1B, 0xC3], neg_state, 4).unwrap();
+        assert_eq!(
+            &neg.memory()[0x2501..0x2509],
+            &0x8000_0000_0000_0000_u64.to_le_bytes()
+        );
+        assert!(neg.carry);
+        assert!(neg.overflow);
+        assert!(neg.sign);
+    }
+
+    #[test]
     fn scalar_guest_memory_mov_supports_all_gpr_widths_at_unaligned_addresses() {
         let mut state = CpuState::new();
         assert!(state.set_register(Register::RBX, 0x1001));
