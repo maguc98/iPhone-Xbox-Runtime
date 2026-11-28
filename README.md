@@ -2,17 +2,27 @@
 
 **Experimental native iOS ARM64 runtime and compatibility research project.**
 
-IXR explores a native iOS runtime architecture for studying compatibility, resource streaming, memory budgeting, and graphics translation. The initial target device is the **iPhone 12 mini (A14, 4 GB RAM)**.
+IXR explores a native iOS runtime architecture for studying x86-64 execution,
+resource streaming, memory budgeting, and graphics translation. The loader now
+connects bounded file-backed reads with the budgeted LRU cache. The initial
+target device is the **iPhone 12 mini (A14, 4 GB RAM)**.
 
-> **Status:** Phase 0 — Architecture & Compatibility Audit. This repository is research scaffolding. It does not run GTA VI, contain game assets, or claim compatibility with any commercial game.
+> **Status:** Research prototype. The repository contains a bounded x86-64
+> interpreter subset, a file-backed IXRP research package reader, memory-budget
+> primitives, and an iOS-native Metal backend with an offscreen triangle
+> rendering diagnostic. The Rust Runtime → Metal triangle diagnostic has been
+> pixel-verified on an iPhone 12 mini (A14). Persistent texture/buffer
+> allocation and release controls are implemented in the current test build
+> but still require device verification. The project does not run GTA VI,
+> contain game assets, or claim compatibility with any commercial game.
 
 ## Goals
 
 - Build a native ARM64 runtime foundation for iOS.
 - Audit the open-source VIctory project for reusable, platform-independent components.
 - Separate portable core logic from Windows-specific APIs and graphics backends.
-- Explore a Metal-based rendering backend.
-- Design compressed, chunked resource packages with on-demand loading/decompression.
+- Explore a Metal-based rendering backend, beginning with self-authored test shaders.
+- Design bounded resource packages with on-demand loading and decompression.
 - Establish conservative, measurable memory budgets for small iOS devices.
 - Use self-authored test assets and test programs for early validation.
 
@@ -27,6 +37,53 @@ IXR explores a native iOS runtime architecture for studying compatibility, resou
 - **IXR Platform iOS:** iOS integration and app-facing bridge.
 - **IXR App:** Swift/SwiftUI test shell.
 
+## Bounded resource streaming
+
+The loader exposes a cache-aware range-read helper over the file-backed IXRP
+reader. Reads use caller-owned output buffers, report cache hits, and remain
+successful when cache pressure prevents retaining the requested chunk. Cache
+copy insertion reserves shared MemoryBudget capacity before allocating the
+cache-owned copy. This integration uses the self-authored IXRP research format;
+it is not a commercial game archive parser.
+
+## iOS Metal hardware probe
+
+A standalone SwiftUI app is present at `ios/MetalProbe` and is bridged through
+C ABI to the persistent Rust Runtime and its Runtime-owned `GraphicsDevice<MetalBackend>`.
+The app can start/stop Runtime, run an offscreen Metal triangle diagnostic,
+and retain/release a GPU texture and storage buffer through shared-budget RAII
+reservations.
+
+The 64×64 Rust-to-Metal triangle diagnostic has been reported pixel-verified on
+an iPhone 12 mini (Apple A14 GPU): clear pixel BGRA8 `[23, 14, 9, 255]`,
+center pixel `[228, 196, 91, 255]`. Its temporary 16 KiB budget reservation
+returned to zero after readback. This validates that diagnostic path on that
+device; it does not establish sustained rendering performance or game
+compatibility.
+
+The next retained-resource probe allocates a 256×256 RGBA8 sampled texture
+(262,144 estimated payload bytes) and a 64 KiB storage buffer (65,536 bytes),
+then exposes an explicit release action. This new allocate/release path still
+requires a fresh signed build and on-device verification. Budget numbers are
+logical payload estimates; Metal row padding, metadata, and driver-private
+allocations are not measured.
+
+## Bounded resource pipeline
+
+The runtime can own file-backed IXRP package readers and charge index metadata to its shared memory budget. A pure-Rust zlib-wrapped DEFLATE decoder and stored-chunk path decode into fixed budgeted workspaces. Validated in-memory chunk tables describe contiguous encoded and decoded ranges; the loader schedules only chunks intersecting a requested decoded range and caches decoded chunks in the budgeted LRU. Runtime shutdown releases package readers and their metadata reservations. The serialized package format is still IXRP v1 without an on-disk chunk-table representation, and no GTA archive format or GTA-specific codec is implemented.
+
+The CPU probe can also execute a small raw x86-64 program stored as one IXRP resource while Runtime is running. It caps code at 64 KiB, reserves code and guest-memory bytes before allocation, and returns a compact register report. This is an interpreter fixture path, not a Windows process loader or commercial-game runtime.
+
+## Current graphics diagnostic
+
+The iOS-only MetalBackend can render the self-authored
+crates/ixr-graphics/shaders/test_triangle.metal into an offscreen BGRA8 target.
+It can upload tightly packed BGRA8 pixels, read pixels back to CPU memory, and
+run validate_test_triangle to compare a center pixel with the cleared corner.
+The readback path is capped at 16 MiB. The GPU command buffer is completed
+before the renderer reads its output. This is not an on-screen demo and is not
+considered device-validated until executed on Apple GPU hardware.
+
 ## Roadmap
 
 1. **Phase 0 — Audit:** inspect VIctory architecture, dependencies, target/platform assumptions, and license.
@@ -35,19 +92,6 @@ IXR explores a native iOS runtime architecture for studying compatibility, resou
 4. **Phase 3 — Memory:** budgets, telemetry, cache policies, and pressure tests.
 5. **Phase 4 — Graphics:** minimal native Metal rendering and backend abstraction.
 6. **Phase 5 — Integration:** run a self-authored test scene and resource workload on device.
-
-## Repository structure (planned)
-
-```
-docs/        Architecture, audit, roadmap, memory budget
-crates/      Rust workspace modules
-ios/         iOS app shell and integration
-tests/       Unit, integration, resource, memory, rendering tests
-```
-
-## Build and development
-
-The initial work is architecture and compatibility research. Device builds require an Apple toolchain and appropriate signing. CI/build automation will be added after the first workspace skeleton is established.
 
 ## Safety and scope
 

@@ -62,54 +62,432 @@ pub fn read_range(package: &[u8], entry: ResourceEntry, relative_offset: u64, ou
 }
 
 #[derive(Debug)]
-pub struct ChunkCache { capacity_bytes: usize, used_bytes: usize, clock: u64, entries: HashMap<(ResourceId, u64), CacheEntry> }
+pub struct ChunkCache {
+    capacity_bytes: usize,
+    used_bytes: usize,
+    clock: u64,
+    entries: HashMap<(u64, ResourceId, u64), CacheEntry>,
+    budget: ixr_memory::MemoryBudget,
+}
+
 #[derive(Debug)]
-struct CacheEntry { bytes: Vec<u8>, touched: u64 }
+struct CacheEntry {
+    bytes: Vec<u8>,
+    touched: u64,
+    reservation: ixr_memory::MemoryReservation,
+}
+
 impl ChunkCache {
-    pub fn new(capacity_bytes: usize) -> Self { Self { capacity_bytes, used_bytes: 0, clock: 0, entries: HashMap::new() } }
-    pub fn used_bytes(&self) -> usize { self.used_bytes }
-    pub fn capacity_bytes(&self) -> usize { self.capacity_bytes }
-    pub fn get(&mut self, id: ResourceId, offset: u64) -> Option<&[u8]> {
-        self.clock = self.clock.wrapping_add(1); let now = self.clock;
-        self.entries.get_mut(&(id, offset)).map(|e| { e.touched = now; e.bytes.as_slice() })
+    /// Creates a cache with a private budget equal to its local capacity.
+    pub fn new(capacity_bytes: usize) -> Self {
+        Self::with_budget(capacity_bytes, ixr_memory::MemoryBudget::new(capacity_bytes))
     }
-    pub fn insert(&mut self, id: ResourceId, offset: u64, bytes: Vec<u8>) -> bool {
-        if bytes.len() > self.capacity_bytes { return false; }
-        let key = (id, offset);
-        if let Some(old) = self.entries.remove(&key) { self.used_bytes -= old.bytes.len(); }
-        while self.used_bytes + bytes.len() > self.capacity_bytes {
-            let Some(victim) = self.entries.iter().min_by_key(|(_, e)| e.touched).map(|(k, _)| *k) else { break; };
-            if let Some(old) = self.entries.remove(&victim) { self.used_bytes -= old.bytes.len(); }
+
+    /// Creates a cache whose payload bytes count against a runtime-wide budget.
+    ///
+    /// Cloning the same MemoryBudget into other subsystems makes their live
+    /// reservations compete atomically for one shared limit.
+    pub fn with_budget(capacity_bytes: usize, budget: ixr_memory::MemoryBudget) -> Self {
+        Self {
+            capacity_bytes,
+            used_bytes: 0,
+            clock: 0,
+            entries: HashMap::new(),
+            budget,
         }
-        self.clock = self.clock.wrapping_add(1); self.used_bytes += bytes.len();
-        self.entries.insert(key, CacheEntry { bytes, touched: self.clock }); true
+    }
+
+    pub fn used_bytes(&self) -> usize {
+        self.used_bytes
+    }
+
+    pub fn capacity_bytes(&self) -> usize {
+        self.capacity_bytes
+    }
+
+    pub fn entry_count(&self) -> usize {
+        self.entries.len()
+    }
+
+    /// Looks up a chunk in the default namespace (0).
+    pub fn get(&mut self, id: ResourceId, offset: u64) -> Option<&[u8]> {
+        self.get_scoped(0, id, offset)
+    }
+
+    /// Looks up a chunk using a caller-supplied package/cache namespace.
+    /// Namespaces prevent different packages with the same resource ID and
+    /// offset from accidentally sharing decoded bytes.
+    pub fn get_scoped(&mut self, namespace: u64, id: ResourceId, offset: u64) -> Option<&[u8]> {
+        self.clock = self.clock.wrapping_add(1);
+        let now = self.clock;
+        self.entries
+            .get_mut(&(namespace, id, offset))
+            .map(|entry| {
+                entry.touched = now;
+                entry.bytes.as_slice()
+            })
+    }
+
+    /// Inserts a chunk if both local capacity and the shared runtime budget allow it.
+    ///
+    /// Least-recently-used entries in this cache are evicted to make room. If
+    /// another subsystem owns the remaining budget and no local entry can be
+    /// evicted, insertion fails without exceeding the shared limit.
+    pub fn insert(&mut self, id: ResourceId, offset: u64, bytes: Vec<u8>) -> bool {
+        self.insert_scoped(0, id, offset, bytes)
+    }
+
+    /// Inserts a chunk in the supplied namespace while respecting local and shared budgets.
+    pub fn insert_scoped(&mut self, namespace: u64, id: ResourceId, offset: u64, bytes: Vec<u8>) -> bool {
+        let new_size = bytes.len();
+        if new_size > self.capacity_bytes {
+            return false;
+        }
+
+        self.clock = self.clock.wrapping_add(1);
+        let now = self.clock;
+        let key = (namespace, id, offset);
+
+        if let Some(mut existing) = self.entries.remove(&key) {
+            let old_size = existing.bytes.len();
+
+            if new_size <= old_size {
+                // Shrinking cannot fail and returns the difference immediately.
+                let _ = existing.reservation.resize(new_size);
+                self.used_bytes -= old_size - new_size;
+                existing.bytes = bytes;
+                existing.touched = now;
+                self.entries.insert(key, existing);
+                return true;
+            }
+
+            // Keep the old value reserved until the replacement can be
+            // committed. The old entry is restored if the shared budget
+            // cannot grow even after every other local cache entry is evicted.
+            while self
+                .used_bytes
+                .saturating_sub(old_size)
+                .checked_add(new_size)
+                .is_none_or(|total| total > self.capacity_bytes)
+            {
+                if !self.evict_lru() {
+                    self.entries.insert(key, existing);
+                    return false;
+                }
+            }
+
+            loop {
+                if existing.reservation.resize(new_size).is_ok() {
+                    break;
+                }
+                if !self.evict_lru() {
+                    self.entries.insert(key, existing);
+                    return false;
+                }
+            }
+
+            self.used_bytes = self.used_bytes - old_size + new_size;
+            existing.bytes = bytes;
+            existing.touched = now;
+            self.entries.insert(key, existing);
+            return true;
+        }
+
+        while self
+            .used_bytes
+            .checked_add(new_size)
+            .is_none_or(|total| total > self.capacity_bytes)
+        {
+            if !self.evict_lru() {
+                return false;
+            }
+        }
+
+        let reservation = loop {
+            match self.budget.try_reserve(new_size) {
+                Ok(reservation) => break reservation,
+                Err(_) => {
+                    if !self.evict_lru() {
+                        return false;
+                    }
+                }
+            }
+        };
+
+        self.used_bytes += new_size;
+        self.entries.insert(
+            key,
+            CacheEntry {
+                bytes,
+                touched: now,
+                reservation,
+            },
+        );
+        true
+    }
+
+    /// Inserts a copy of a slice while reserving shared budget before allocating.
+    ///
+    /// This is intended for streaming callers that already own a caller-sized
+    /// output buffer. It avoids creating an unbudgeted temporary Vec before
+    /// cache accounting begins. A failed insertion may evict the prior entry
+    /// with the same key, but never exceeds local or shared cache limits.
+    pub fn insert_copy(&mut self, id: ResourceId, offset: u64, source: &[u8]) -> bool {
+        self.insert_copy_scoped(0, id, offset, source)
+    }
+
+    /// Inserts a copied chunk in a package/cache namespace, reserving budget before allocation.
+    pub fn insert_copy_scoped(&mut self, namespace: u64, id: ResourceId, offset: u64, source: &[u8]) -> bool {
+        let size = source.len();
+        if size > self.capacity_bytes {
+            return false;
+        }
+
+        let key = (namespace, id, offset);
+        if let Some(old) = self.entries.remove(&key) {
+            self.used_bytes = self.used_bytes.saturating_sub(old.bytes.len());
+            drop(old);
+        }
+
+        while self.used_bytes.checked_add(size).is_none_or(|total| total > self.capacity_bytes) {
+            if !self.evict_lru() {
+                return false;
+            }
+        }
+
+        let reservation = loop {
+            match self.budget.try_reserve(size) {
+                Ok(reservation) => break reservation,
+                Err(_) => {
+                    if !self.evict_lru() {
+                        return false;
+                    }
+                }
+            }
+        };
+
+        let mut bytes = Vec::new();
+        if bytes.try_reserve_exact(size).is_err() {
+            drop(reservation);
+            return false;
+        }
+        bytes.extend_from_slice(source);
+
+        self.clock = self.clock.wrapping_add(1);
+        let touched = self.clock;
+        self.used_bytes += size;
+        self.entries.insert(key, CacheEntry { bytes, touched, reservation });
+        true
+    }
+
+    /// Evicts least-recently-used entries until at most target_bytes remain.
+    /// Returns the number of payload bytes released to the shared budget.
+    pub fn evict_to(&mut self, target_bytes: usize) -> usize {
+        let before = self.used_bytes;
+        while self.used_bytes > target_bytes && self.evict_lru() {}
+        before - self.used_bytes
+    }
+
+    /// Drops every cached chunk and releases all of this cache's reservations.
+    pub fn clear(&mut self) {
+        self.entries.clear();
+        self.used_bytes = 0;
+    }
+
+    fn evict_lru(&mut self) -> bool {
+        let Some(victim) = self
+            .entries
+            .iter()
+            .min_by_key(|(_, entry)| entry.touched)
+            .map(|(key, _)| *key)
+        else {
+            return false;
+        };
+
+        if let Some(entry) = self.entries.remove(&victim) {
+            self.used_bytes -= entry.bytes.len();
+            // Dropping CacheEntry also drops its MemoryReservation.
+            drop(entry);
+            true
+        } else {
+            false
+        }
     }
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+    use ixr_memory::MemoryBudget;
+
     fn package() -> Vec<u8> {
-        let data = b"abcdefgh"; let idx = HEADER_SIZE; let payload = HEADER_SIZE + INDEX_ENTRY_SIZE;
-        let mut p = vec![0; payload + data.len()]; p[..4].copy_from_slice(&PACKAGE_MAGIC);
-        p[4..6].copy_from_slice(&PACKAGE_VERSION.to_le_bytes()); p[8..12].copy_from_slice(&1u32.to_le_bytes());
-        p[12..16].copy_from_slice(&(idx as u32).to_le_bytes()); p[16..24].copy_from_slice(&7u64.to_le_bytes());
-        p[24..32].copy_from_slice(&(payload as u64).to_le_bytes()); p[32..40].copy_from_slice(&(data.len() as u64).to_le_bytes());
-        p[payload..].copy_from_slice(data); p
+        let data = b"abcdefgh";
+        let index = HEADER_SIZE;
+        let payload = HEADER_SIZE + INDEX_ENTRY_SIZE;
+        let mut bytes = vec![0; payload + data.len()];
+        bytes[..4].copy_from_slice(&PACKAGE_MAGIC);
+        bytes[4..6].copy_from_slice(&PACKAGE_VERSION.to_le_bytes());
+        bytes[8..12].copy_from_slice(&1u32.to_le_bytes());
+        bytes[12..16].copy_from_slice(&(index as u32).to_le_bytes());
+        bytes[16..24].copy_from_slice(&7u64.to_le_bytes());
+        bytes[24..32].copy_from_slice(&(payload as u64).to_le_bytes());
+        bytes[32..40].copy_from_slice(&(data.len() as u64).to_le_bytes());
+        bytes[payload..].copy_from_slice(data);
+        bytes
     }
-    #[test] fn parses_and_reads_range() {
-        let p=package(); let e=ResourceIndex::parse(&p).unwrap().get(ResourceId(7)).unwrap(); let mut b=[0;3];
-        assert_eq!(read_range(&p,e,2,&mut b).unwrap(),3); assert_eq!(&b,b"cde");
+
+    #[test]
+    fn parses_and_reads_range() {
+        let bytes = package();
+        let entry = ResourceIndex::parse(&bytes).unwrap().get(ResourceId(7)).unwrap();
+        let mut output = [0; 3];
+        assert_eq!(read_range(&bytes, entry, 2, &mut output).unwrap(), 3);
+        assert_eq!(&output, b"cde");
     }
-    #[test] fn rejects_invalid_header_and_range() {
-        let mut p=package(); p[0]=0; assert_eq!(ResourceIndex::parse(&p).unwrap_err(),ResourceError::InvalidHeader);
-        let p=package(); let e=ResourceIndex::parse(&p).unwrap().get(ResourceId(7)).unwrap(); let mut b=[0;2];
-        assert_eq!(read_range(&p,e,7,&mut b),Err(ResourceError::RangeOutOfBounds));
+
+    #[test]
+    fn rejects_invalid_header_and_range() {
+        let mut bytes = package();
+        bytes[0] = 0;
+        assert_eq!(ResourceIndex::parse(&bytes).unwrap_err(), ResourceError::InvalidHeader);
+
+        let bytes = package();
+        let entry = ResourceIndex::parse(&bytes).unwrap().get(ResourceId(7)).unwrap();
+        let mut output = [0; 2];
+        assert_eq!(
+            read_range(&bytes, entry, 7, &mut output),
+            Err(ResourceError::RangeOutOfBounds)
+        );
     }
-    #[test] fn lru_cache_evicts_and_bounds_memory() {
-        let mut c=ChunkCache::new(6); assert!(c.insert(ResourceId(1),0,b"abc".to_vec()));
-        assert!(c.insert(ResourceId(2),0,b"def".to_vec())); assert_eq!(c.get(ResourceId(1),0),Some(&b"abc"[..]));
-        assert!(c.insert(ResourceId(3),0,b"ghi".to_vec())); assert_eq!(c.get(ResourceId(2),0),None);
-        assert_eq!(c.used_bytes(),6); assert!(!c.insert(ResourceId(4),0,b"1234567".to_vec()));
+
+    #[test]
+    fn lru_cache_evicts_and_bounds_memory() {
+        let budget = MemoryBudget::new(6);
+        let mut cache = ChunkCache::with_budget(6, budget.clone());
+        assert!(cache.insert(ResourceId(1), 0, b"abc".to_vec()));
+        assert!(cache.insert(ResourceId(2), 0, b"def".to_vec()));
+        assert_eq!(cache.get(ResourceId(1), 0), Some(&b"abc"[..]));
+        assert!(cache.insert(ResourceId(3), 0, b"ghi".to_vec()));
+        assert_eq!(cache.get(ResourceId(2), 0), None);
+        assert_eq!(cache.used_bytes(), 6);
+        assert_eq!(budget.used_bytes(), 6);
+        assert!(!cache.insert(ResourceId(4), 0, b"1234567".to_vec()));
+    }
+
+    #[test]
+    fn scoped_cache_entries_do_not_cross_contaminate_packages() {
+        let mut cache = ChunkCache::new(32);
+        assert!(cache.insert_copy_scoped(10, ResourceId(7), 0, b"package-A"));
+        assert!(cache.insert_copy_scoped(20, ResourceId(7), 0, b"package-B"));
+        assert_eq!(cache.get_scoped(10, ResourceId(7), 0), Some(&b"package-A"[..]));
+        assert_eq!(cache.get_scoped(20, ResourceId(7), 0), Some(&b"package-B"[..]));
+        assert_eq!(cache.get_scoped(30, ResourceId(7), 0), None);
+        assert_eq!(cache.entry_count(), 2);
+    }
+
+    #[test]
+    fn cache_reservations_compete_with_other_runtime_subsystems() {
+        let budget = MemoryBudget::new(10);
+        let external = budget.try_reserve(7).unwrap();
+        let mut cache = ChunkCache::with_budget(10, budget.clone());
+
+        assert!(!cache.insert(ResourceId(1), 0, b"four".to_vec()));
+        assert_eq!(cache.used_bytes(), 0);
+        assert_eq!(budget.used_bytes(), 7);
+
+        drop(external);
+        assert!(cache.insert(ResourceId(1), 0, b"four".to_vec()));
+        assert_eq!(budget.used_bytes(), 4);
+    }
+
+    #[test]
+    fn eviction_and_clear_release_shared_budget() {
+        let budget = MemoryBudget::new(8);
+        let mut cache = ChunkCache::with_budget(8, budget.clone());
+
+        assert!(cache.insert(ResourceId(1), 0, b"1234".to_vec()));
+        assert!(cache.insert(ResourceId(2), 0, b"5678".to_vec()));
+        assert_eq!(budget.used_bytes(), 8);
+
+        assert!(cache.insert(ResourceId(3), 0, b"abcd".to_vec()));
+        assert_eq!(budget.used_bytes(), 8);
+        assert_eq!(cache.evict_to(4), 4);
+        assert_eq!(cache.used_bytes(), 4);
+        assert_eq!(budget.used_bytes(), 4);
+
+        cache.clear();
+        assert_eq!(cache.entry_count(), 0);
+        assert_eq!(cache.used_bytes(), 0);
+        assert_eq!(budget.used_bytes(), 0);
+    }
+
+    #[test]
+    fn failed_replacement_preserves_the_existing_chunk() {
+        let budget = MemoryBudget::new(8);
+        let mut cache = ChunkCache::with_budget(8, budget.clone());
+        assert!(cache.insert(ResourceId(1), 0, b"old!".to_vec()));
+        let external = budget.try_reserve(3).unwrap();
+
+        assert!(!cache.insert(ResourceId(1), 0, b"newval!!".to_vec()));
+        assert_eq!(cache.get(ResourceId(1), 0), Some(&b"old!"[..]));
+        assert_eq!(budget.used_bytes(), 7);
+
+        drop(external);
+        assert!(cache.insert(ResourceId(1), 0, b"newval!!".to_vec()));
+        assert_eq!(cache.get(ResourceId(1), 0), Some(&b"newval!!"[..]));
+        assert_eq!(budget.used_bytes(), 8);
+    }
+
+    #[test]
+    fn replacing_a_chunk_shrinks_its_reservation() {
+        let budget = MemoryBudget::new(16);
+        let mut cache = ChunkCache::with_budget(16, budget.clone());
+        assert!(cache.insert(ResourceId(1), 0, b"12345678".to_vec()));
+        assert_eq!(budget.used_bytes(), 8);
+
+        assert!(cache.insert(ResourceId(1), 0, b"abc".to_vec()));
+        assert_eq!(cache.used_bytes(), 3);
+        assert_eq!(budget.used_bytes(), 3);
+    }
+}
+
+
+/// Seekable, file-backed package reads with bounded caller-owned buffers.
+pub mod stream;
+
+/// Budgeted input/output scratch buffers for bounded decompression.
+pub mod decompression;
+
+/// Bounded standards-based codecs.
+pub mod codec;
+
+/// Validated, budgeted tables for compressed resource chunks.
+pub mod chunks;
+
+#[cfg(test)]
+mod budget_first_copy_tests {
+    use super::*;
+    use ixr_memory::MemoryBudget;
+
+    #[test]
+    fn copy_insert_reserves_budget_and_stores_slice() {
+        let budget = MemoryBudget::new(8);
+        let mut cache = ChunkCache::with_budget(8, budget.clone());
+        assert!(cache.insert_copy(ResourceId(1), 12, b"chunk"));
+        assert_eq!(budget.used_bytes(), 5);
+        assert_eq!(cache.get(ResourceId(1), 12), Some(&b"chunk"[..]));
+    }
+
+    #[test]
+    fn copy_insert_refuses_shared_budget_without_cache_growth() {
+        let budget = MemoryBudget::new(8);
+        let external = budget.try_reserve(6).unwrap();
+        let mut cache = ChunkCache::with_budget(8, budget.clone());
+        assert!(!cache.insert_copy(ResourceId(1), 0, b"chunk"));
+        assert_eq!(cache.used_bytes(), 0);
+        assert_eq!(budget.used_bytes(), 6);
+        drop(external);
+        assert!(cache.insert_copy(ResourceId(1), 0, b"chunk"));
+        assert_eq!(budget.used_bytes(), 5);
     }
 }

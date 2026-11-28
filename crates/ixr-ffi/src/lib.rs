@@ -1,0 +1,957 @@
+//! Minimal C ABI boundary for the iOS IXR runtime.
+//! Diagnostics validate bootstrap and platform graphics; no game code is executed.
+
+use core::ffi::{c_char, CStr};
+use core::{ptr, slice};
+use ixr_core::{Runtime, RuntimeConfig};
+
+#[cfg(target_os = "ios")]
+use ixr_graphics::{
+    BufferDescriptor, BufferUsage, BudgetedBuffer, BudgetedTexture, GraphicsDevice,
+    MetalBackend, MetalBuffer, MetalTexture, TextureDescriptor, TextureFormat,
+    TextureUsage,
+};
+
+#[unsafe(no_mangle)]
+pub extern "C" fn ixr_ffi_abi_version() -> u32 { 1 }
+
+#[unsafe(no_mangle)]
+pub extern "C" fn ixr_ffi_ping() -> u32 { 0x49585231 }
+
+fn write_message(out: *mut c_char, capacity: usize, message: &str) {
+    if out.is_null() || capacity == 0 { return; }
+    let bytes = message.as_bytes();
+    let copy_len = bytes.len().min(capacity.saturating_sub(1));
+    // Caller guarantees a writable buffer of the stated capacity.
+    unsafe {
+        ptr::copy_nonoverlapping(bytes.as_ptr(), out.cast::<u8>(), copy_len);
+        *out.add(copy_len) = 0;
+    }
+}
+
+/// Runs a complete bootstrap-to-start smoke test.
+/// Returns 0 success, 1 graphics unavailable, 2 bootstrap/runtime error, 3 non-iOS.
+#[unsafe(no_mangle)]
+pub extern "C" fn ixr_runtime_smoke_test(message_out: *mut c_char, message_capacity: usize) -> i32 {
+    let mut runtime = Runtime::new(RuntimeConfig::conservative_mobile());
+    if let Err(error) = runtime.bootstrap() {
+        write_message(message_out, message_capacity, &format!("Runtime bootstrap FAILED: {error}"));
+        return 2;
+    }
+
+    let bootstrap_status = runtime.status();
+    let bootstrap_report = format!(
+        "Bootstrap: PASS | state={:?} | memory={} | resources={} | cpu={} | graphics={}",
+        bootstrap_status.state, bootstrap_status.memory_ready, bootstrap_status.resources_ready,
+        bootstrap_status.cpu_ready, bootstrap_status.graphics_ready
+    );
+
+    #[cfg(target_os = "ios")]
+    {
+        let backend = match MetalBackend::new() {
+            Ok(backend) => backend,
+            Err(error) => {
+                write_message(message_out, message_capacity, &format!("{bootstrap_report}\nMetal: FAILED | {error}"));
+                let _ = runtime.stop();
+                return 1;
+            }
+        };
+        if let Err(error) = runtime.mark_graphics_ready().and_then(|_| runtime.start()) {
+            write_message(message_out, message_capacity, &format!("{bootstrap_report}\nMetal: READY | device={}\nRuntime start: FAILED | {error}", backend.name()));
+            let _ = runtime.stop();
+            return 2;
+        }
+        let status = runtime.status();
+        let report = format!(
+            "{bootstrap_report}\nMetal: READY | device={}\nRuntime start: PASS | state={:?}\nGame execution: NOT IMPLEMENTED",
+            backend.name(), status.state
+        );
+        let _ = runtime.stop();
+        write_message(message_out, message_capacity, &report);
+        0
+    }
+
+    #[cfg(not(target_os = "ios"))]
+    {
+        write_message(message_out, message_capacity, &format!("{bootstrap_report}\nGraphics: iOS-only smoke test\nRuntime start: NOT RUN"));
+        let _ = runtime.stop();
+        3
+    }
+}
+
+/// Rust-owned Metal render/readback validation. Call from a background thread.
+#[unsafe(no_mangle)]
+pub extern "C" fn ixr_metal_diagnostic(message_out: *mut c_char, message_capacity: usize) -> i32 {
+    #[cfg(target_os = "ios")]
+    {
+        let backend = match MetalBackend::new() {
+            Ok(backend) => backend,
+            Err(error) => {
+                let message = error.to_string();
+                if message.contains("Metal is unavailable on this device") {
+                    write_message(message_out, message_capacity, &message);
+                    return 1;
+                }
+                write_message(message_out, message_capacity, &message);
+                return 2;
+            }
+        };
+
+        match backend.validate_test_triangle(64, 64) {
+            Ok(validation) => {
+                let message = format!(
+                    "Rust Metal PASS | device={} | size={}x{} | clear={:?} | center={:?}",
+                    backend.name(), validation.width, validation.height,
+                    validation.clear_pixel_bgra8, validation.center_pixel_bgra8
+                );
+                write_message(message_out, message_capacity, &message);
+                0
+            }
+            Err(error) => {
+                write_message(message_out, message_capacity, &error.to_string());
+                2
+            }
+        }
+    }
+
+    #[cfg(not(target_os = "ios"))]
+    {
+        write_message(message_out, message_capacity, "Rust Metal diagnostic is iOS-only");
+        3
+    }
+}
+
+#[cfg(all(test, not(target_os = "ios")))]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn non_ios_diagnostic_reports_platform_status_and_message() {
+        let mut buffer = [0_i8; 64];
+        let status = ixr_metal_diagnostic(buffer.as_mut_ptr(), buffer.len());
+        assert_eq!(status, 3);
+        let message = unsafe { core::ffi::CStr::from_ptr(buffer.as_ptr()) };
+        assert_eq!(message.to_str().unwrap(), "Rust Metal diagnostic is iOS-only");
+    }
+
+    #[test]
+    fn diagnostic_handles_null_and_zero_capacity_output_buffers() {
+        assert_eq!(ixr_metal_diagnostic(ptr::null_mut(), 0), 3);
+        let mut zero_capacity = [0_i8; 1];
+        assert_eq!(ixr_metal_diagnostic(zero_capacity.as_mut_ptr(), 0), 3);
+        assert_eq!(zero_capacity[0], 0);
+    }
+
+    #[test]
+    fn runtime_smoke_test_bootstraps_on_non_ios_and_reports_platform_limit() {
+        let mut buffer = [0_i8; 256];
+        let status = ixr_runtime_smoke_test(buffer.as_mut_ptr(), buffer.len());
+        assert_eq!(status, 3);
+        let message = unsafe { core::ffi::CStr::from_ptr(buffer.as_ptr()) }.to_str().unwrap();
+        assert!(message.contains("Bootstrap: PASS"));
+        assert!(message.contains("memory=true"));
+        assert!(message.contains("resources=true"));
+        assert!(message.contains("cpu=true"));
+        assert!(message.contains("iOS-only"));
+    }
+}
+
+/// Retained diagnostic allocations used to prove persistent GPU resource
+/// accounting and explicit release. Payload sizes are estimates, not driver metrics.
+#[cfg(target_os = "ios")]
+struct RuntimeGpuProbeResources {
+    texture: BudgetedTexture<MetalTexture>,
+    buffer: BudgetedBuffer<MetalBuffer>,
+}
+
+/// Persistent controller handle used by the iOS UI. This is a lifecycle shell,
+/// not a game execution engine.
+pub struct IXRRuntimeHandle {
+    runtime: Runtime,
+    #[cfg(target_os = "ios")]
+    graphics: Option<GraphicsDevice<MetalBackend>>,
+    #[cfg(target_os = "ios")]
+    gpu_probe_resources: Vec<RuntimeGpuProbeResources>,
+}
+
+#[unsafe(no_mangle)]
+pub extern "C" fn ixr_runtime_create() -> *mut IXRRuntimeHandle {
+    Box::into_raw(Box::new(IXRRuntimeHandle {
+        runtime: Runtime::new(RuntimeConfig::conservative_mobile()),
+        #[cfg(target_os = "ios")]
+        graphics: None,
+        #[cfg(target_os = "ios")]
+        gpu_probe_resources: Vec::new(),
+    }))
+}
+
+#[unsafe(no_mangle)]
+pub extern "C" fn ixr_runtime_start(handle: *mut IXRRuntimeHandle, message_out: *mut c_char, message_capacity: usize) -> i32 {
+    if handle.is_null() { write_message(message_out, message_capacity, "Runtime handle is null"); return 2; }
+    let controller = unsafe { &mut *handle };
+    if controller.runtime.status().state == ixr_core::RuntimeState::Created {
+        if let Err(error) = controller.runtime.bootstrap() {
+            write_message(message_out, message_capacity, &format!("Bootstrap failed: {error}")); return 2;
+        }
+    }
+    #[cfg(target_os = "ios")]
+    {
+        let budget = match controller.runtime.memory_budget() {
+            Some(budget) => budget.clone(),
+            None => {
+                write_message(message_out, message_capacity, "Runtime memory budget is unavailable after bootstrap");
+                return 2;
+            }
+        };
+        if controller.graphics.is_none() {
+            match MetalBackend::new() {
+                Ok(backend) => controller.graphics = Some(GraphicsDevice::new(backend, budget)),
+                Err(error) => { write_message(message_out, message_capacity, &format!("Metal initialization failed: {error}")); return 1; }
+            }
+        }
+        if !controller.runtime.status().graphics_ready {
+            if let Err(error) = controller.runtime.mark_graphics_ready() {
+                controller.graphics = None;
+                write_message(message_out, message_capacity, &format!("Graphics-ready transition failed: {error}")); return 2;
+            }
+        }
+        if let Err(error) = controller.runtime.start() {
+            controller.graphics = None;
+            write_message(message_out, message_capacity, &format!("Runtime start failed: {error}")); return 2;
+        }
+        let graphics = controller.graphics.as_ref().expect("Metal device initialized above");
+        write_message(message_out, message_capacity, &format!(
+            "Runtime RUNNING | Metal device={} | shared budget={} bytes | game execution not implemented",
+            graphics.backend().name(), graphics.budget().limit_bytes()
+        ));
+        0
+    }
+    #[cfg(not(target_os = "ios"))]
+    {
+        write_message(message_out, message_capacity, "Runtime bootstrap completed; graphics startup is iOS-only");
+        3
+    }
+}
+
+#[unsafe(no_mangle)]
+pub extern "C" fn ixr_runtime_stop(handle: *mut IXRRuntimeHandle, message_out: *mut c_char, message_capacity: usize) -> i32 {
+    if handle.is_null() { write_message(message_out, message_capacity, "Runtime handle is null"); return 2; }
+    let controller = unsafe { &mut *handle };
+    // Keep a lightweight clone of the shared counter so shutdown can report
+    // whether every Runtime-owned reservation was returned after teardown.
+    let budget_snapshot = controller.runtime.memory_budget().cloned();
+    let budget_before_stop = budget_snapshot.as_ref().map_or(0, |budget| budget.used_bytes());
+
+    // Release retained GPU objects before dropping the backend and before
+    // Runtime releases the shared budget.
+    #[cfg(target_os = "ios")]
+    {
+        controller.gpu_probe_resources.clear();
+        controller.graphics = None;
+    }
+    if matches!(controller.runtime.status().state, ixr_core::RuntimeState::Running | ixr_core::RuntimeState::Ready) {
+        if let Err(error) = controller.runtime.stop() {
+            write_message(message_out, message_capacity, &format!("Runtime stop failed: {error}")); return 2;
+        }
+    }
+    let budget_after_stop = budget_snapshot.as_ref().map_or(0, |budget| budget.used_bytes());
+    write_message(
+        message_out,
+        message_capacity,
+        &format!(
+            "Runtime STOPPED | owned bootstrap resources released | budget_before_stop={} | budget_after_stop={}",
+            budget_before_stop,
+            budget_after_stop
+        ),
+    );
+    0
+}
+
+#[unsafe(no_mangle)]
+pub extern "C" fn ixr_runtime_status(handle: *const IXRRuntimeHandle, message_out: *mut c_char, message_capacity: usize) -> i32 {
+    if handle.is_null() { write_message(message_out, message_capacity, "Runtime handle is null"); return 2; }
+    let controller = unsafe { &*handle };
+    let status = controller.runtime.status();
+    let report = format!("state={:?} | memory={} | resources={} | cpu={} | graphics={}", status.state, status.memory_ready, status.resources_ready, status.cpu_ready, status.graphics_ready);
+    write_message(message_out, message_capacity, &report);
+    0
+}
+
+/// Opens a file-backed IXRP package through the persistent Runtime.
+/// path must be a valid NUL-terminated UTF-8 path and package_index_out writable.
+#[unsafe(no_mangle)]
+pub extern "C" fn ixr_runtime_open_package(
+    handle: *mut IXRRuntimeHandle,
+    path: *const c_char,
+    package_index_out: *mut u32,
+    message_out: *mut c_char,
+    message_capacity: usize,
+) -> i32 {
+    if handle.is_null() || path.is_null() || package_index_out.is_null() {
+        write_message(message_out, message_capacity, "Runtime handle, package path, and package index output are required");
+        return 2;
+    }
+    let path = match unsafe { CStr::from_ptr(path) }.to_str() {
+        Ok(path) => path,
+        Err(_) => {
+            write_message(message_out, message_capacity, "Package path is not valid UTF-8");
+            return 2;
+        }
+    };
+    let controller = unsafe { &mut *handle };
+    match controller.runtime.open_package(path) {
+        Ok(index) => {
+            let Ok(index_u32) = u32::try_from(index) else {
+                write_message(message_out, message_capacity, "Package index exceeds C ABI range");
+                return 2;
+            };
+            unsafe { *package_index_out = index_u32; }
+            write_message(
+                message_out,
+                message_capacity,
+                &format!("PACKAGE OPENED | index={} | packages={}", index, controller.runtime.package_count()),
+            );
+            0
+        }
+        Err(error) => {
+            write_message(message_out, message_capacity, &format!("Package open failed: {error}"));
+            2
+        }
+    }
+}
+
+/// Reads a raw file-backed resource range through the Runtime's package-scoped cache.
+/// output_buffer must address output_capacity writable bytes when output_capacity > 0.
+#[unsafe(no_mangle)]
+pub extern "C" fn ixr_runtime_read_resource_range(
+    handle: *mut IXRRuntimeHandle,
+    package_index: u32,
+    resource_id: u64,
+    relative_offset: u64,
+    output_buffer: *mut u8,
+    output_capacity: usize,
+    message_out: *mut c_char,
+    message_capacity: usize,
+) -> i32 {
+    if handle.is_null() {
+        write_message(message_out, message_capacity, "Runtime handle is null");
+        return 2;
+    }
+    let output: &mut [u8] = if output_capacity == 0 {
+        &mut []
+    } else {
+        if output_buffer.is_null() {
+            write_message(message_out, message_capacity, "Output buffer is null");
+            return 2;
+        }
+        unsafe { slice::from_raw_parts_mut(output_buffer, output_capacity) }
+    };
+
+    let controller = unsafe { &mut *handle };
+    let result = match controller.runtime.read_resource_range(
+        package_index as usize,
+        ixr_resource::ResourceId(resource_id),
+        relative_offset,
+        output,
+    ) {
+        Ok(result) => result,
+        Err(error) => {
+            write_message(message_out, message_capacity, &format!("Resource range read failed: {error}"));
+            return 2;
+        }
+    };
+
+    let cache_bytes = controller.runtime.resource_cache().map_or(0, |cache| cache.used_bytes());
+    let cache_entries = controller.runtime.resource_cache().map_or(0, |cache| cache.entry_count());
+    let budget_bytes = controller.runtime.memory_budget().map_or(0, |budget| budget.used_bytes());
+    write_message(
+        message_out,
+        message_capacity,
+        &format!(
+            "RESOURCE READ PASS | package={} | resource={} | bytes_read={} | cache_hit={} | cache_inserted={} | cache_bytes={} | cache_entries={} | runtime_budget_used={}",
+            package_index,
+            resource_id,
+            result.bytes_read,
+            result.cache_hit,
+            result.cache_inserted,
+            cache_bytes,
+            cache_entries,
+            budget_bytes
+        ),
+    );
+    0
+}
+
+#[unsafe(no_mangle)]
+pub extern "C" fn ixr_runtime_destroy(handle: *mut IXRRuntimeHandle) {
+    if handle.is_null() { return; }
+    unsafe { drop(Box::from_raw(handle)); }
+}
+
+/// Runs the Metal triangle diagnostic through the persistent Runtime-owned
+/// graphics device, charging the render target to the same shared memory budget.
+#[unsafe(no_mangle)]
+pub extern "C" fn ixr_runtime_metal_diagnostic(
+    handle: *mut IXRRuntimeHandle,
+    message_out: *mut c_char,
+    message_capacity: usize,
+) -> i32 {
+    if handle.is_null() {
+        write_message(message_out, message_capacity, "Runtime handle is null");
+        return 2;
+    }
+    let controller = unsafe { &mut *handle };
+
+    #[cfg(target_os = "ios")]
+    {
+        let Some(graphics) = controller.graphics.as_ref() else {
+            write_message(message_out, message_capacity, "Metal backend is not attached; start Runtime first");
+            return 1;
+        };
+        let budget = graphics.budget();
+        let used_before = budget.used_bytes();
+        match graphics.backend().validate_test_triangle_with_budget(64, 64, budget) {
+            Ok(validation) => {
+                let message = format!(
+                    "Rust Metal PASS | device={} | size={}x{} | clear={:?} | center={:?} | shared_budget={} | used_before={} | peak={} | used_after={}",
+                    graphics.backend().name(), validation.width, validation.height,
+                    validation.clear_pixel_bgra8, validation.center_pixel_bgra8,
+                    budget.limit_bytes(), used_before, budget.peak_bytes(), budget.used_bytes()
+                );
+                write_message(message_out, message_capacity, &message);
+                0
+            }
+            Err(error) => {
+                write_message(message_out, message_capacity, &error.to_string());
+                2
+            }
+        }
+    }
+
+    #[cfg(not(target_os = "ios"))]
+    {
+        write_message(message_out, message_capacity, "Runtime-owned Metal diagnostic is iOS-only");
+        3
+    }
+}
+
+const MAX_GPU_PROBE_RESOURCE_SETS: usize = 8;
+
+/// Allocates one retained GPU texture/buffer pair.
+#[unsafe(no_mangle)]
+pub extern "C" fn ixr_runtime_gpu_resources_allocate(
+    handle: *mut IXRRuntimeHandle,
+    message_out: *mut c_char,
+    message_capacity: usize,
+) -> i32 {
+    ixr_runtime_gpu_resources_allocate_batch(handle, 1, message_out, message_capacity)
+}
+
+/// Allocates a bounded batch of retained Metal texture/buffer pairs.
+/// Each set owns a 256x256 RGBA8 texture and a 64 KiB storage buffer.
+/// All new reservations are transactional: if any allocation fails, every
+/// resource created by this call is dropped and the existing retained sets stay intact.
+/// The total number of retained sets is capped at 8 to keep this diagnostic bounded.
+#[unsafe(no_mangle)]
+pub extern "C" fn ixr_runtime_gpu_resources_allocate_batch(
+    handle: *mut IXRRuntimeHandle,
+    set_count: u32,
+    message_out: *mut c_char,
+    message_capacity: usize,
+) -> i32 {
+    if handle.is_null() {
+        write_message(message_out, message_capacity, "Runtime handle is null");
+        return 2;
+    }
+    let requested = set_count as usize;
+    if requested == 0 || requested > MAX_GPU_PROBE_RESOURCE_SETS {
+        write_message(
+            message_out,
+            message_capacity,
+            "GPU resource batch count must be between 1 and 8",
+        );
+        return 2;
+    }
+    let controller = unsafe { &mut *handle };
+
+    #[cfg(target_os = "ios")]
+    {
+        let Some(graphics) = controller.graphics.as_ref() else {
+            write_message(message_out, message_capacity, "Metal backend is not attached; start Runtime first");
+            return 1;
+        };
+        let retained_before = controller.gpu_probe_resources.len();
+        if retained_before.checked_add(requested).is_none_or(|total| total > MAX_GPU_PROBE_RESOURCE_SETS) {
+            write_message(
+                message_out,
+                message_capacity,
+                &format!(
+                    "GPU resource set limit reached | retained={} | requested={} | maximum={}",
+                    retained_before, requested, MAX_GPU_PROBE_RESOURCE_SETS
+                ),
+            );
+            return 2;
+        }
+
+        let (mut new_resources, used_before, used_after, peak, limit, payload_bytes) = {
+            let budget = graphics.budget();
+            let used_before = budget.used_bytes();
+            let mut resources = Vec::new();
+            if resources.try_reserve_exact(requested).is_err() {
+                write_message(message_out, message_capacity, "Could not reserve host storage for GPU resource batch");
+                return 2;
+            }
+
+            for index in 0..requested {
+                let texture = match graphics.create_texture(TextureDescriptor {
+                    width: 256,
+                    height: 256,
+                    mip_levels: 1,
+                    array_length: 1,
+                    format: TextureFormat::Rgba8Unorm,
+                    usage: TextureUsage::Sampled,
+                }) {
+                    Ok(resource) => resource,
+                    Err(error) => {
+                        write_message(
+                            message_out,
+                            message_capacity,
+                            &format!(
+                                "GPU batch allocation rolled back at set {} texture: {}",
+                                index + 1,
+                                error
+                            ),
+                        );
+                        return 2;
+                    }
+                };
+                let buffer = match graphics.create_buffer(BufferDescriptor {
+                    length: 64 * 1024,
+                    usage: BufferUsage::Storage,
+                }) {
+                    Ok(resource) => resource,
+                    Err(error) => {
+                        // The current texture and all earlier sets are dropped on return.
+                        write_message(
+                            message_out,
+                            message_capacity,
+                            &format!(
+                                "GPU batch allocation rolled back at set {} buffer: {}",
+                                index + 1,
+                                error
+                            ),
+                        );
+                        return 2;
+                    }
+                };
+                resources.push(RuntimeGpuProbeResources { texture, buffer });
+            }
+
+            let payload_bytes = resources
+                .iter()
+                .map(|set| set.texture.size_bytes() + set.buffer.size_bytes())
+                .sum::<usize>();
+            (
+                resources,
+                used_before,
+                budget.used_bytes(),
+                budget.peak_bytes(),
+                budget.limit_bytes(),
+                payload_bytes,
+            )
+        };
+
+        let added_sets = new_resources.len();
+        controller.gpu_probe_resources.append(&mut new_resources);
+        write_message(
+            message_out,
+            message_capacity,
+            &format!(
+                "GPU resource batch RETAINED | added_sets={} | retained_sets={} | texture_each=262144 bytes | buffer_each=65536 bytes | payload_added={} | budget_limit={} | used_before={} | used_after={} | peak={} | driver_private_overhead=not_measured",
+                added_sets,
+                controller.gpu_probe_resources.len(),
+                payload_bytes,
+                limit,
+                used_before,
+                used_after,
+                peak
+            ),
+        );
+        0
+    }
+
+    #[cfg(not(target_os = "ios"))]
+    {
+        let _ = controller;
+        write_message(message_out, message_capacity, "Persistent Metal GPU resources are iOS-only");
+        3
+    }
+}
+
+/// Streams a raw BGRA8 resource range from an opened IXRP package into a
+/// budgeted Metal texture, then reads it back and verifies byte-for-byte equality.
+/// Dimensions are intentionally capped for this diagnostic path.
+#[unsafe(no_mangle)]
+pub extern "C" fn ixr_runtime_stream_resource_to_metal(
+    handle: *mut IXRRuntimeHandle,
+    package_index: u32,
+    resource_id: u64,
+    width: u32,
+    height: u32,
+    message_out: *mut c_char,
+    message_capacity: usize,
+) -> i32 {
+    if handle.is_null() {
+        write_message(message_out, message_capacity, "Runtime handle is null");
+        return 2;
+    }
+    if width == 0 || height == 0 || width > 512 || height > 512 {
+        write_message(message_out, message_capacity, "Streaming probe dimensions must be 1..512");
+        return 2;
+    }
+    let byte_count = match (width as usize).checked_mul(height as usize).and_then(|px| px.checked_mul(4)) {
+        Some(bytes) if bytes <= 1024 * 1024 => bytes,
+        _ => {
+            write_message(message_out, message_capacity, "Streaming probe payload exceeds 1 MiB");
+            return 2;
+        }
+    };
+    let staging_bytes = match byte_count.checked_mul(2) {
+        Some(bytes) => bytes,
+        None => {
+            write_message(message_out, message_capacity, "CPU staging byte count overflowed");
+            return 2;
+        }
+    };
+    let controller = unsafe { &mut *handle };
+    #[cfg(target_os = "ios")]
+    {
+        let Some(graphics) = controller.graphics.as_ref() else {
+            write_message(message_out, message_capacity, "Metal backend is not attached; start Runtime first");
+            return 1;
+        };
+        let Some(shared_budget) = controller.runtime.memory_budget().cloned() else {
+            write_message(message_out, message_capacity, "Runtime shared memory budget is unavailable");
+            return 2;
+        };
+        let budget_before_staging = shared_budget.used_bytes();
+        let staging_reservation = match shared_budget.try_reserve(staging_bytes) {
+            Ok(reservation) => reservation,
+            Err(error) => {
+                write_message(
+                    message_out,
+                    message_capacity,
+                    &format!("CPU staging buffers exceed Runtime memory budget: {error}"),
+                );
+                return 2;
+            }
+        };
+
+        // Both input and readback buffers are caller-owned and accounted before allocation.
+        let mut pixels = Vec::new();
+        if pixels.try_reserve_exact(byte_count).is_err() {
+            write_message(message_out, message_capacity, "Could not allocate bounded CPU upload buffer");
+            return 2;
+        }
+        pixels.resize(byte_count, 0);
+        let mut readback_pixels = Vec::new();
+        if readback_pixels.try_reserve_exact(byte_count).is_err() {
+            write_message(message_out, message_capacity, "Could not allocate bounded CPU readback buffer");
+            return 2;
+        }
+        readback_pixels.resize(byte_count, 0);
+
+        let read = match controller.runtime.read_resource_range(
+            package_index as usize,
+            ixr_resource::ResourceId(resource_id),
+            0,
+            &mut pixels,
+        ) {
+            Ok(read) => read,
+            Err(error) => {
+                write_message(message_out, message_capacity, &format!("File-backed resource read failed: {error}"));
+                return 2;
+            }
+        };
+        let texture = match graphics.create_texture(TextureDescriptor {
+            width,
+            height,
+            mip_levels: 1,
+            array_length: 1,
+            format: TextureFormat::Bgra8Unorm,
+            usage: TextureUsage::Sampled,
+        }) {
+            Ok(texture) => texture,
+            Err(error) => {
+                write_message(message_out, message_capacity, &format!("Budgeted Metal texture allocation failed: {error}"));
+                return 2;
+            }
+        };
+        if let Err(error) = texture.resource().upload_bgra8_pixels(&pixels) {
+            write_message(message_out, message_capacity, &format!("Metal upload failed: {error}"));
+            return 2;
+        }
+        if let Err(error) = texture.resource().read_bgra8_pixels_into(&mut readback_pixels) {
+            write_message(message_out, message_capacity, &format!("Metal texture readback failed: {error}"));
+            return 2;
+        }
+        let exact_match = readback_pixels == pixels;
+        let cache_bytes = controller.runtime.resource_cache().map_or(0, |cache| cache.used_bytes());
+        let cache_entries = controller.runtime.resource_cache().map_or(0, |cache| cache.entry_count());
+        let shared_budget_during = shared_budget.used_bytes();
+        let texture_bytes = texture.size_bytes();
+
+        drop(texture);
+        drop(readback_pixels);
+        drop(pixels);
+        drop(staging_reservation);
+        let shared_budget_after_drop = shared_budget.used_bytes();
+
+        if !exact_match {
+            write_message(message_out, message_capacity, "STREAM→METAL FAIL | uploaded/readback bytes differ");
+            return 2;
+        }
+        write_message(
+            message_out,
+            message_capacity,
+            &format!(
+                "STREAM→METAL PASS | package={} | resource={} | bytes={} | cache_hit={} | cache_inserted={} | texture={}x{} | texture_bytes={} | cpu_staging_reserved={} | cache_bytes={} | cache_entries={} | shared_budget_before={} | shared_budget_during={} | shared_budget_after_drop={}",
+                package_index,
+                resource_id,
+                read.bytes_read,
+                read.cache_hit,
+                read.cache_inserted,
+                width,
+                height,
+                texture_bytes,
+                staging_bytes,
+                cache_bytes,
+                cache_entries,
+                budget_before_staging,
+                shared_budget_during,
+                shared_budget_after_drop
+            ),
+        );
+        0
+    }
+    #[cfg(not(target_os = "ios"))]
+    {
+        let _ = controller;
+        write_message(message_out, message_capacity, "Streaming to Metal is iOS-only");
+        3
+    }
+}
+
+/// Releases the retained Metal probe resources and returns their reservations
+/// to the Runtime-wide memory budget. Call from a background thread.
+#[unsafe(no_mangle)]
+pub extern "C" fn ixr_runtime_gpu_resources_release(
+    handle: *mut IXRRuntimeHandle,
+    message_out: *mut c_char,
+    message_capacity: usize,
+) -> i32 {
+    if handle.is_null() {
+        write_message(message_out, message_capacity, "Runtime handle is null");
+        return 2;
+    }
+    let controller = unsafe { &mut *handle };
+
+    #[cfg(target_os = "ios")]
+    {
+        let released_sets = std::mem::take(&mut controller.gpu_probe_resources);
+        let released_count = released_sets.len();
+        let released_bytes = released_sets
+            .iter()
+            .map(|resources| resources.texture.size_bytes() + resources.buffer.size_bytes())
+            .sum::<usize>();
+        drop(released_sets);
+        let budget = controller.graphics.as_ref().map(|graphics| graphics.budget());
+        let used_after = budget.map(|value| value.used_bytes()).unwrap_or(0);
+        let peak = budget.map(|value| value.peak_bytes()).unwrap_or(0);
+        write_message(
+            message_out,
+            message_capacity,
+            &format!(
+                "GPU resources RELEASED | released_sets={} | payload_released={} | budget_used_after={} | peak={}",
+                released_count, released_bytes, used_after, peak
+            ),
+        );
+        0
+    }
+
+    #[cfg(not(target_os = "ios"))]
+    {
+        let _ = controller;
+        write_message(message_out, message_capacity, "Persistent Metal GPU resources are iOS-only");
+        3
+    }
+}
+
+#[cfg(all(test, not(target_os = "ios")))]
+mod persistent_runtime_tests {
+    use super::*;
+
+    #[test]
+    fn persistent_handle_bootstraps_reports_platform_limit_and_stops_cleanly() {
+        let handle = ixr_runtime_create();
+        assert!(!handle.is_null());
+
+        let mut start_buffer = [0_i8; 256];
+        let start_status = ixr_runtime_start(handle, start_buffer.as_mut_ptr(), start_buffer.len());
+        assert_eq!(start_status, 3);
+        let start_message = unsafe { core::ffi::CStr::from_ptr(start_buffer.as_ptr()) }
+            .to_str().unwrap();
+        assert!(start_message.contains("bootstrap completed"));
+
+        let mut status_buffer = [0_i8; 256];
+        assert_eq!(ixr_runtime_status(handle, status_buffer.as_mut_ptr(), status_buffer.len()), 0);
+        let status_message = unsafe { core::ffi::CStr::from_ptr(status_buffer.as_ptr()) }
+            .to_str().unwrap();
+        assert!(status_message.contains("state=Ready"));
+        assert!(status_message.contains("memory=true"));
+
+        let mut stop_buffer = [0_i8; 256];
+        assert_eq!(ixr_runtime_stop(handle, stop_buffer.as_mut_ptr(), stop_buffer.len()), 0);
+        let stop_message = unsafe { core::ffi::CStr::from_ptr(stop_buffer.as_ptr()) }
+            .to_str().unwrap();
+        assert!(stop_message.contains("STOPPED"));
+
+        ixr_runtime_destroy(handle);
+    }
+
+    #[test]
+    fn gpu_resource_ffi_is_null_safe_and_platform_gated_on_host() {
+        let mut buffer = [0_i8; 128];
+        assert_eq!(
+            ixr_runtime_gpu_resources_allocate(ptr::null_mut(), buffer.as_mut_ptr(), buffer.len()),
+            2
+        );
+        assert_eq!(
+            ixr_runtime_gpu_resources_release(ptr::null_mut(), buffer.as_mut_ptr(), buffer.len()),
+            2
+        );
+
+        let handle = ixr_runtime_create();
+        assert!(!handle.is_null());
+        let allocate_status = ixr_runtime_gpu_resources_allocate(handle, buffer.as_mut_ptr(), buffer.len());
+        assert_eq!(allocate_status, 3);
+        let allocate_message = unsafe { core::ffi::CStr::from_ptr(buffer.as_ptr()) }
+            .to_str().unwrap();
+        assert!(allocate_message.contains("iOS-only"));
+
+        let release_status = ixr_runtime_gpu_resources_release(handle, buffer.as_mut_ptr(), buffer.len());
+        assert_eq!(release_status, 3);
+        let release_message = unsafe { core::ffi::CStr::from_ptr(buffer.as_ptr()) }
+            .to_str().unwrap();
+        assert!(release_message.contains("iOS-only"));
+        ixr_runtime_destroy(handle);
+    }
+
+    #[test]
+    fn persistent_runtime_file_range_api_reports_cache_miss_then_hit() {
+        use std::ffi::CString;
+        use std::io::Write;
+        use std::sync::atomic::{AtomicU64, Ordering};
+
+        static NEXT_ID: AtomicU64 = AtomicU64::new(0);
+        let path = std::env::temp_dir().join(format!(
+            "ixr-ffi-resource-cache-{}-{}.ixrp",
+            std::process::id(),
+            NEXT_ID.fetch_add(1, Ordering::Relaxed),
+        ));
+        let payload = b"data";
+        let payload_offset = 16 + 24;
+        let mut package = vec![0u8; payload_offset + payload.len()];
+        package[0..4].copy_from_slice(b"IXRP");
+        package[4..6].copy_from_slice(&1u16.to_le_bytes());
+        package[8..12].copy_from_slice(&1u32.to_le_bytes());
+        package[12..16].copy_from_slice(&16u32.to_le_bytes());
+        package[16..24].copy_from_slice(&7u64.to_le_bytes());
+        package[24..32].copy_from_slice(&(payload_offset as u64).to_le_bytes());
+        package[32..40].copy_from_slice(&(payload.len() as u64).to_le_bytes());
+        package[payload_offset..].copy_from_slice(payload);
+        let mut file = std::fs::OpenOptions::new()
+            .write(true)
+            .create_new(true)
+            .open(&path)
+            .unwrap();
+        file.write_all(&package).unwrap();
+        drop(file);
+
+        let handle = ixr_runtime_create();
+        let mut start_message = [0_i8; 256];
+        let start_status = ixr_runtime_start(handle, start_message.as_mut_ptr(), start_message.len());
+        assert_eq!(start_status, 3, "host starts Runtime bootstrap but has no iOS Metal device");
+
+        let path_c = CString::new(path.to_str().unwrap()).unwrap();
+        let mut package_index = u32::MAX;
+        let mut message = [0_i8; 512];
+        let open_status = ixr_runtime_open_package(
+            handle,
+            path_c.as_ptr(),
+            &mut package_index,
+            message.as_mut_ptr(),
+            message.len(),
+        );
+        assert_eq!(open_status, 0);
+        assert_eq!(package_index, 0);
+
+        let mut output = [0u8; 4];
+        let first_status = ixr_runtime_read_resource_range(
+            handle, package_index, 7, 0, output.as_mut_ptr(), output.len(),
+            message.as_mut_ptr(), message.len(),
+        );
+        assert_eq!(first_status, 0);
+        assert_eq!(&output, b"data");
+        let first_message = unsafe { CStr::from_ptr(message.as_ptr()) }.to_str().unwrap();
+        assert!(first_message.contains("cache_hit=false"));
+        assert!(first_message.contains("cache_inserted=true"));
+
+        output.fill(0);
+        let second_status = ixr_runtime_read_resource_range(
+            handle, package_index, 7, 0, output.as_mut_ptr(), output.len(),
+            message.as_mut_ptr(), message.len(),
+        );
+        assert_eq!(second_status, 0);
+        assert_eq!(&output, b"data");
+        let second_message = unsafe { CStr::from_ptr(message.as_ptr()) }.to_str().unwrap();
+        assert!(second_message.contains("cache_hit=true"));
+        assert!(second_message.contains("cache_inserted=false"));
+
+        let mut stop_message = [0_i8; 256];
+        assert_eq!(ixr_runtime_stop(handle, stop_message.as_mut_ptr(), stop_message.len()), 0);
+        let stop_report = unsafe { CStr::from_ptr(stop_message.as_ptr()) }.to_str().unwrap();
+        assert!(stop_report.contains("budget_after_stop=0"));
+        ixr_runtime_destroy(handle);
+        std::fs::remove_file(path).unwrap();
+    }
+
+    #[test]
+    fn gpu_resource_batch_rejects_zero_and_oversized_counts() {
+        let handle = ixr_runtime_create();
+        assert!(!handle.is_null());
+        let mut buffer = [0_i8; 128];
+
+        assert_eq!(
+            ixr_runtime_gpu_resources_allocate_batch(handle, 0, buffer.as_mut_ptr(), buffer.len()),
+            2
+        );
+        assert_eq!(
+            ixr_runtime_gpu_resources_allocate_batch(handle, 9, buffer.as_mut_ptr(), buffer.len()),
+            2
+        );
+
+        let message = unsafe { core::ffi::CStr::from_ptr(buffer.as_ptr()) }.to_str().unwrap();
+        assert!(message.contains("between 1 and 8"));
+        ixr_runtime_destroy(handle);
+    }
+
+    #[test]
+    fn persistent_runtime_functions_reject_null_handles() {
+        let mut buffer = [0_i8; 64];
+        assert_eq!(ixr_runtime_start(ptr::null_mut(), buffer.as_mut_ptr(), buffer.len()), 2);
+        assert_eq!(ixr_runtime_stop(ptr::null_mut(), buffer.as_mut_ptr(), buffer.len()), 2);
+        assert_eq!(ixr_runtime_status(ptr::null(), buffer.as_mut_ptr(), buffer.len()), 2);
+        ixr_runtime_destroy(ptr::null_mut());
+    }
+}

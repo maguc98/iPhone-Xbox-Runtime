@@ -1,28 +1,35 @@
-# IXR Memory Budget (Draft)
+# IXR Memory Budget
 
-The target device for early experiments is iPhone 12 mini (A14, approximately 4 GB physical RAM). iOS does not provide a stable app-wide promise of a fixed usable RAM amount; actual limits and pressure behavior vary by OS, device state, and workload. The budget must therefore be conservative, configurable, and validated on-device.
+The first hardware target is iPhone 12 mini (A14, approximately 4 GB physical RAM). iOS does not promise a stable amount of memory to an individual app; available headroom changes with OS version, device state and workload. All limits therefore remain configurable and must be validated on the device.
 
-## Principles
+## Implemented accounting primitives
 
-- Do not preload or decompress an entire resource package.
-- Load only required chunks and release transient buffers promptly.
-- Account for renderer/Metal allocations as well as CPU-side memory.
-- Keep a safety reserve for app UI, runtime overhead, and OS pressure.
-- Make cache size adjustable and pressure-aware.
-- Measure peak resident memory, not only estimates.
+- `ixr-memory::MemoryBudget` is a cloneable, thread-safe budget. Clones share one atomic live counter and peak counter.
+- `try_reserve(bytes)` returns an RAII reservation. Dropping the reservation releases its bytes.
+- Reservations can be resized. Growth is atomic and fails without changing the old reservation; shrinking releases the difference immediately.
+- The budget reports limit, currently reserved bytes, peak reserved bytes and remaining bytes.
+- `ChunkCache::with_budget` makes cached payload bytes consume the same shared budget as other runtime subsystems.
+- Cache insertion evicts least-recently-used local entries to satisfy both its own capacity and the shared budget. Failed replacement preserves the previous chunk.
+- `clear` and `evict_to` explicitly release cache reservations.
+- `ixr-resource::DecompressionWorkspace` reserves compressed-input and decoded-output capacities together before allocating either buffer. It uses fallible reserve calls and releases the complete reservation when the workspace is dropped.
+- A decoder receives an immutable input slice and a fixed-size mutable output slice. Input lengths larger than the input capacity and reported output lengths larger than the output capacity are rejected.
 
-## Categories to track
+Accounting covers requested buffer sizes represented by live reservations, not all process memory, allocator metadata, any allocator capacity slack, framework allocations or OS memory. The codec callback must not allocate hidden scratch/output buffers outside this workspace if those allocations are to be accounted for. Components must reserve before allocating large transient buffers if those allocations are to be included.
 
-| Category | Planned tracking |
+## Categories to account for
+
+| Category | Planned owner |
 |---|---|
-| Runtime/core | baseline and subsystem overhead |
-| Resource cache | cached decoded chunks |
-| Decompression | temporary input/output buffers |
-| Graphics | textures, buffers, command resources |
-| Scene/test data | active data and transient allocations |
-| UI/diagnostics | app shell and telemetry |
-| Safety reserve | budget intentionally left unused |
+| Runtime/core | Runtime subsystem reservations |
+| Resource cache | `ixr-resource::ChunkCache` shared budget |
+| Decompression | `DecompressionWorkspace` input/output reservation |
+| Graphics | Metal texture/buffer reservations |
+| Scene/test data | Active workload reservations |
+| UI/diagnostics | App-side telemetry and safety allowance |
+| Safety reserve | Kept outside the runtime's allocatable budget |
 
-## Initial policy
+## Policy
 
-No hard numerical allocation target is finalized yet. First collect baseline measurements from a minimal native app and test workloads; then set device-specific ceilings and verify them under memory pressure.
+Do not set the final A14 byte ceiling from the device's advertised RAM alone. First measure the app's idle baseline and its peak resident size on-device, then set a conservative runtime budget below observed termination pressure. Keep a configurable safety reserve for SwiftUI, framework overhead and the OS.
+
+The shared counter is an accounting mechanism, not a guarantee against iOS memory termination. Device telemetry and pressure callbacks remain necessary.

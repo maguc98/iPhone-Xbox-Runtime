@@ -8,6 +8,7 @@ members = [
     "crates/ixr-cpu",
     "crates/ixr-loader",
     "crates/ixr-graphics",
+    "crates/ixr-ffi",
 ]
 
 [workspace.package]

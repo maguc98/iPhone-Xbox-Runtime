@@ -7,6 +7,10 @@ on:
     branches: [main]
   workflow_dispatch:
 
+concurrency:
+  group: ixr-rust-ci-${{ github.event.pull_request.head.ref || github.ref_name }}
+  cancel-in-progress: true
+
 permissions:
   contents: read
 
@@ -20,7 +24,7 @@ jobs:
       - name: Install Rust toolchain
         uses: dtolnay/rust-toolchain@stable
         with:
-          targets: aarch64-apple-ios,aarch64-apple-ios-sim
+          targets: aarch64-apple-ios,aarch64-apple-ios-sim,x86_64-apple-ios
 
       - name: Show toolchain
         run: |
@@ -34,11 +38,67 @@ jobs:
       - name: iOS ARM64 compile check
         run: cargo check --workspace --target aarch64-apple-ios
 
-      - name: iOS simulator compile check
+      - name: Build iOS ARM64 Rust static library
+        run: cargo build -p ixr-ffi --target aarch64-apple-ios --release
+
+      - name: iOS simulator ARM64 compile check
         run: cargo check --workspace --target aarch64-apple-ios-sim
+
+      - name: Build iOS simulator ARM64 Rust static library
+        run: cargo build -p ixr-ffi --target aarch64-apple-ios-sim --release
+
+      - name: iOS simulator x86_64 compile check
+        run: cargo check --workspace --target x86_64-apple-ios
+
+      - name: Build iOS simulator x86_64 Rust static library
+        run: cargo build -p ixr-ffi --target x86_64-apple-ios --release
+
+      - name: Create universal iOS simulator Rust static library
+        run: |
+          mkdir -p target/ios-simulator-universal/release
+          lipo -create \
+            target/aarch64-apple-ios-sim/release/libixr_ffi.a \
+            target/x86_64-apple-ios/release/libixr_ffi.a \
+            -output target/ios-simulator-universal/release/libixr_ffi.a
+          lipo -info target/ios-simulator-universal/release/libixr_ffi.a
+
+      - name: iOS ARM64 test code compile check
+        run: cargo check --workspace --tests --target aarch64-apple-ios
+
+      - name: iOS simulator ARM64 test code compile check
+        run: cargo check --workspace --tests --target aarch64-apple-ios-sim
+
+      - name: iOS simulator x86_64 test code compile check
+        run: cargo check --workspace --tests --target x86_64-apple-ios
+
+      - name: Build SwiftUI Metal probe for iOS Simulator
+        run: xcodebuild -project ios/MetalProbe/IXRMetalProbe.xcodeproj -scheme IXRMetalProbe -sdk iphonesimulator -destination 'generic/platform=iOS Simulator' CODE_SIGNING_ALLOWED=NO build
+
+      - name: Build SwiftUI Metal probe for physical iOS devices
+        run: xcodebuild -project ios/MetalProbe/IXRMetalProbe.xcodeproj -scheme IXRMetalProbe -configuration Debug -sdk iphoneos -destination 'generic/platform=iOS' -derivedDataPath build/DerivedData CODE_SIGNING_ALLOWED=NO build
+
+      - name: Package unsigned iOS device IPA
+        run: |
+          APP_PATH="build/DerivedData/Build/Products/Debug-iphoneos/IXRMetalProbe.app"
+          test -d "$APP_PATH"
+          mkdir -p build/ipa/Payload
+          ditto "$APP_PATH" build/ipa/Payload/IXRMetalProbe.app
+          (cd build/ipa && /usr/bin/zip -qry "$GITHUB_WORKSPACE/build/IXRMetalProbe-unsigned.ipa" Payload)
+          ls -lh build/IXRMetalProbe-unsigned.ipa
+          shasum -a 256 build/IXRMetalProbe-unsigned.ipa
+
+      - name: Upload unsigned iOS device IPA
+        uses: actions/upload-artifact@v4
+        with:
+          name: ixr-metal-probe-unsigned-ipa
+          path: build/IXRMetalProbe-unsigned.ipa
+          if-no-files-found: error
+          retention-days: 7
 
       - name: Upload test/build summary
         if: always()
         run: |
           echo "Host tests and iOS target compile checks are run on macOS."
-          echo "A successful cargo check is compile verification only, not an IPA or device test."
+          echo "The simulator static library is universal (arm64 + x86_64)."
+          echo "The device build is unsigned; it requires signing before installation."
+          echo "A successful build is compile/link verification only, not an on-device Metal test or GTA VI compatibility result."

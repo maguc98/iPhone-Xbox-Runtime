@@ -6,7 +6,7 @@
 - [x] Inspect representative PE, loader, formats, pipeline, shader, GPU and HLE source entry points.
 - [x] Record portable candidates, Windows-only boundaries, DXIL/D3D12 coupling and iOS gaps.
 - [x] Record code-reuse and third-party attribution constraints.
-- [x] Add an independent PE32+ machine-header inspector in `crates/ixr-image`.
+- [x] Add an independent PE32+ machine-header inspector in crates/ixr-image.
 - [x] Screen initial x86-64 emulator/decoder candidates and record OS-ABI and license boundaries.
 - [x] Confirm the new PE parser and CPU probe pass host tests and iOS target compile checks in CI (run 46129581838 passed).
 - [ ] Complete a full unsafe/build-script/target-API scan before any upstream code reuse.
@@ -16,49 +16,29 @@
 - [x] Add 64-bit GPR arithmetic/logical operations, CF/ZF/SF/OF/PF flags, conditional branches and bounded scalar guest memory.
 - [x] Add LEA, RBP stack frames, LOOP/LOOPE/LOOPNE/JRCXZ, RSP-backed CALL/RET/PUSH/POP/LEAVE.
 - [x] Add bounded SSE2 subset: 16 XMM registers; aligned MOVDQA and unaligned MOVDQU; MOVD/MOVQ transfers; PINSRW (r32/m16) and PEXTRW (zero-extended r32); packed integer logic/arithmetic/compare/interleave/shuffle/shift operations; and single-precision packed/scalar ADD/SUB/MUL/DIV/SQRT/MIN/MAX. MXCSR exception flags and AVX/AVX2 are not implemented.
-- [x] Audit and regression-test GPR aliases, operation-width flags, bounded memory, arithmetic/logic, shifts, stack, control flow, multiply/divide, conditional operations and SSE2 integer/float operations: 85 CPU tests plus iOS ARM64 and Simulator compile checks passed (run 46140930336, commit 0519019).
+- [x] Audit and regression-test GPR aliases, operation-width flags, bounded memory, arithmetic/logic, shifts, stack, control flow, multiply/divide, conditional operations and SSE2 integer/float operations: 85 CPU tests plus iOS ARM64 and Simulator compile checks passed (run 46140930336).
 - [ ] Audit larger x86-64 interpreter/translator candidates for ISA coverage, OS assumptions and licenses.
 - [ ] Define the minimum guest ISA, Windows x64 ABI, exception, TLS and unwind requirements.
 - [x] Add self-authored fixtures for 8/16/32/64-bit GPR alias reads/writes, EAX zero-extension, high-byte registers and width-specific arithmetic/logic flags.
-- [x] Add bounded unaligned guest-memory MOV tests for 8/16/32/64-bit loads/stores and partial-width out-of-bounds rejection.
-- [x] Add self-authored register/memory fixtures for MOVZX/MOVSX/MOVSXD zero/sign-extension behavior.
-- [x] Add self-authored fixtures for memory arithmetic/logic, INC/DEC/NEG/NOT and register/memory XCHG including flag-preservation semantics.
-- [x] Add self-authored fixtures for SHL/SHR/SAR with immediate and CL counts, memory destinations, zero-count behavior, exact-width and over-width results, and deterministic handling of undefined flags.
-- [x] Add two/three-operand signed IMUL fixtures for register, memory and immediate sources, signed overflow and undefined-flag preservation.
-- [x] Add fixtures for immediate stores, sign-extended immediate pushes/stack restoration, and 16/32-bit LEA destination semantics.
-- [x] Add 8/16/32/64-bit DIV/IDIV fixtures for register/memory divisors, result pairs, divide-by-zero and quotient overflow.
-- [x] Add ADC/SBB fixtures for register and memory destinations, carry-in/borrow-in, wraparound and signed overflow.
-- [x] Add CMOVcc/SETcc fixtures for taken/not-taken data movement, register/memory byte stores and flag preservation.
-- [x] Add BSWAP/BSF/BSR fixtures for 32/64-bit byte swapping, bit indices, zero-source behavior and bounded memory sources.
-- [x] Add XADD register/memory fixtures for old-value exchange, arithmetic writeback and flag behavior.
-- [x] Add memory PUSH/POP fixtures for bounded source/destination access, stack restoration and POP [RSP] post-increment addressing.
-- [x] Add CMPXCHG register/memory success and failure fixtures with accumulator results and comparison flags.
-- [x] Add one-operand MUL/IMUL fixtures for accumulator register pairs, high/low products, signed/unsigned overflow and memory sources.
-- [x] Add packed SSE2 fixtures for PADD/PSUB at all integer lane widths, lane-local wraparound and PAND/PANDN/POR/PXOR memory/register sources.
-- [x] Add PCMPEQB/W/D compare-mask and PMOVMSKB bit-extraction fixtures for XMM operands.
-- [x] Add all eight PUNPCKL/H byte/word/dword/qword interleave fixtures and a bounded memory-source case.
-- [x] Add PSHUFD immediate lane-selection/reversal/broadcast fixtures for register and unaligned memory sources.
-- [x] Add PSRL/PSLL/PSRA lane-shift and PSRLDQ/PSLLDQ byte-shift fixtures for sign fill, lane overflow and full-register clearing.
-- [x] Add MOVDQA aligned transfer and misalignment-rejection fixtures, contrasted with MOVDQU unaligned access.
-- [x] Add MOVD/MOVQ low 32/64-bit GPR, memory and XMM transfer fixtures, including XMM upper-byte clearing.
-- [x] Add PSHUFLW/PSHUFHW fixtures for low/high word permutations, preserved opposite halves and bounded memory sources.
-- [x] Add PINSRW/PEXTRW fixtures for the architecturally distinct ModRM operand directions, r32/m16 insertion sources, and zero-extended register extraction.
-- [x] Add packed/scalar single-precision SSE2 ADD/SUB/MUL/DIV/SQRT/MIN/MAX fixtures, including memory scalar sources, NaN source-selection behavior and scalar upper-lane preservation (85 CPU tests; run 46140930336).
+- [x] Add self-authored bounded memory and instruction semantic regression fixtures across the implemented subset.
 - [ ] Expand self-authored fixtures for wider SIMD, additional memory corner cases and Windows x64 calling conventions.
 - [ ] Verify executable-memory/JIT feasibility under supported iOS signing and entitlement rules.
 - [ ] Measure correctness, speed, memory and thermal behavior on an actual A14 device.
+- [x] Connect the bounded interpreter to raw x86-64 program resources owned by Runtime; reserve code and guest-memory bytes before allocation and report final RAX/RIP.
 - [ ] Make a documented go/no-go decision before implementing the full loader.
 
 ## Phase 2 — Native iOS Foundation
 - [x] Establish Rust workspace and module boundaries (scaffold).
 - [x] Add portable unit tests and iOS-target compile CI.
 - [x] Add safe PE architecture detection.
-- [ ] Design Swift-to-Rust bridge.
-- [ ] Add iOS app shell and runtime diagnostics.
+- [x] Add Swift-to-Rust C ABI diagnostic boundary and true iOS ARM64 unsigned IPA packaging in CI.
+- [ ] Execute the Rust→Metal diagnostic on physical iPhone 12 mini and capture sampled-pixel report.
 
 ## Phase 3 — Graphics Feasibility
-- [ ] Define backend-neutral console GPU abstractions.
-- [ ] Build a minimal Metal renderer and test scene.
+- [x] Define backend-neutral GPU resource abstractions with shared-budget ownership wrappers.
+- [x] Add iOS-native Metal backend and command-queue smoke test.
+- [x] Add offscreen self-authored triangle diagnostic scene with runtime-compiled MSL.
+- [x] Add bounded BGRA8 upload/readback and sampled-pixel validation (device execution pending).
 - [ ] Prototype a shader IR-to-MSL/Metal path with self-authored shaders.
 - [ ] Map A14 GPU features and identify missing hardware capabilities.
 - [ ] Measure frame time, memory and sustained thermal behavior.
@@ -68,15 +48,50 @@
 - [x] Build bounded resource index parser.
 - [x] Implement caller-buffer range reads.
 - [x] Add basic LRU chunk cache.
+- [x] Add bounded file-backed IXRP streaming via Read + Seek; payload reads are caller-buffer bounded and metadata index capped at 16 MiB.
+- [x] Integrate streaming range reads with LRU cache through the loader crate, with cache-hit reporting and cache-pressure fallback.
+- [x] Add budget-first cache copy insertion so streaming cache copies reserve shared memory before allocation.
+- [x] Add bounded stream-to-decode helper using fixed workspace buffers and caller-supplied decoder callback.
+- [x] Reserve package-index memory against shared MemoryBudget before index allocations, and release it with reader lifetime.
 - [ ] Validate upstream format semantics against public specifications and synthetic fixtures.
-- [ ] Add file-backed streaming, chunk tables and decompression.
+- [x] Add a codec-neutral bounded stream-to-decode API that reads one chunk into a budgeted workspace and invokes a caller-supplied decoder.
+- [x] Add a bounded zlib-wrapped DEFLATE codec using flate2's pure-Rust backend; validate invalid, truncated, trailing-input, and undersized-output cases.
+- [x] Add memory-budgeted chunk descriptors with contiguous compressed/decoded range validation and stored/zlib codec tags.
+- [x] Add loader dispatch for stored and zlib chunks, decoded LRU caching, and multi-chunk decoded-range scheduling.
+- [x] Let Runtime register memory-budgeted chunk tables and load arbitrary decoded ranges through its owned PackageReader, workspace, and LRU cache.
+- [ ] Define and implement a serialized chunk-table package version; current ChunkTable is validated in-memory metadata only.
 - [ ] Add corrupted-input and memory-pressure coverage.
-- Note: the current IXRP prototype is not an adapter for the upstream game's actual archive formats.
+- Note: IXRP is a research fixture format, not an adapter for actual game archives. Zlib-wrapped DEFLATE and stored chunks are generic codecs, not GTA-specific archive codecs. ChunkTable is currently in-memory metadata; a serialized chunk-table package version remains open.
 
 ## Phase 5 — Memory Budget & Device Integration
-- [ ] Define a configurable device memory budget with an iOS-safe ceiling.
-- [ ] Track runtime, resource, graphics and transient allocations.
-- [ ] Add cache-pressure response, eviction and telemetry.
-- [ ] Build/install a native iOS app shell on iPhone 12 mini.
-- [ ] Run CPU, graphics, resource and memory stress tests on-device.
-- [ ] Record crashes, thermal behavior and frame pacing; set realistic next-device targets.
+- [x] Add cloneable atomic MemoryBudget with live/peak/available counters and RAII reservations.
+- [x] Connect ChunkCache to shared budget accounting and eviction.
+- [x] Add bounded decompression workspace with reservations, fixed buffers and checks.
+- [x] Add backend-neutral GPU allocation budget contract.
+- [x] Connect PackageReader chunk reads to the fixed decompression workspace through a bounded decoder callback.
+- [x] Charge package index bytes plus a conservative HashMap-storage estimate to the shared MemoryBudget.
+- [x] Integrate zlib and stored chunk decoding from PackageReader into fixed DecompressionWorkspace buffers.
+- [x] Cache decoded chunks through the shared LRU cache, with cache-pressure fallback.
+- [x] Runtime creates per-load fixed workspaces from validated table maxima; workspace, table, package index, and cached payload reservations share one budget.
+- [ ] Add further codecs only when required by a documented container specification.
+- [x] Attach the Runtime-owned Metal GraphicsDevice to the shared MemoryBudget and reserve the diagnostic render target during GPU execution.
+- [x] Add a device-callable persistent Metal resource probe: retain a 256×256 RGBA8 texture and 64 KiB storage buffer through budgeted RAII wrappers, then explicitly release both through the SwiftUI/C ABI controls.
+- [ ] Extend accounting to every production GPU allocation and transient staging/readback buffer; measure backend-private allocation overhead (the current probe reports estimated payload only).
+- [ ] Add iOS memory-pressure callbacks and runtime telemetry.
+- [x] Reserve raw guest program bytes and default interpreter guest-memory bytes during Runtime CPU execution.
+- [ ] Measure a device-specific ceiling and safety reserve on iPhone 12 mini (not yet measured).
+- [ ] Install/run native iOS app and stress test on-device.
+
+## Phase 6 — Runtime Bootstrap
+- [x] Add validated lifecycle transitions (Created → Initializing → Ready → Running → Stopped; failure path to Failed).
+- [x] Bootstrap shared memory budget and resource cache.
+- [x] Add subsystem readiness flags for memory, resource, CPU and graphics.
+- [x] Gate runtime start on graphics-ready notification from the platform bridge.
+- [x] Add invalid-config, illegal-transition, start-gate and shutdown-release tests.
+- [x] Connect file-backed PackageReader ownership to Runtime; package indexes share the runtime budget and are released on stop.
+- [x] Make Runtime own registered chunk tables and expose decoded-range reads; stop releases chunk tables, readers, and the LRU cache.
+- [x] Connect the bootstrap coordinator to the Swift/iOS FFI entrypoint.
+- [x] Execute a bounded raw x86-64 validation program loaded from a Runtime-owned resource; interpreter guest memory is fallibly allocated and budget-reserved during execution.
+- [ ] Implement a persistent guest address space, decoded/chunked executable resource mapping, and Windows x64 ABI/process semantics.
+- [x] Attach the Metal backend lifetime to the persistent Runtime handle and share its MemoryBudget.
+- [ ] Add recoverable initialization errors, structured logs and diagnostics.

@@ -1,0 +1,13 @@
+[package]
+name = "ixr-ffi"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+
+[lib]
+crate-type = ["staticlib", "rlib"]
+
+[dependencies]
+ixr-core = { path = "../ixr-core" }
+ixr-graphics = { path = "../ixr-graphics" }
+ixr-resource = { path = "../ixr-resource" }
