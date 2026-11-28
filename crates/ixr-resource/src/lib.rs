@@ -429,6 +429,9 @@ pub mod stream;
 /// Budgeted input/output scratch buffers for bounded decompression.
 pub mod decompression;
 
+/// Bounded standards-based codecs.
+pub mod codec;
+
 #[cfg(test)]
 mod budget_first_copy_tests {
     use super::*;
