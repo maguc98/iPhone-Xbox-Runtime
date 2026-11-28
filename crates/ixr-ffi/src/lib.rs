@@ -1,8 +1,8 @@
 //! Minimal C ABI boundary for the iOS IXR runtime.
 //! Diagnostics validate bootstrap and platform graphics; no game code is executed.
 
-use core::ffi::c_char;
-use core::ptr;
+use core::ffi::{c_char, CStr};
+use core::{ptr, slice};
 use ixr_core::{Runtime, RuntimeConfig};
 
 #[cfg(target_os = "ios")]
@@ -260,6 +260,111 @@ pub extern "C" fn ixr_runtime_status(handle: *const IXRRuntimeHandle, message_ou
     let status = controller.runtime.status();
     let report = format!("state={:?} | memory={} | resources={} | cpu={} | graphics={}", status.state, status.memory_ready, status.resources_ready, status.cpu_ready, status.graphics_ready);
     write_message(message_out, message_capacity, &report);
+    0
+}
+
+/// Opens a file-backed IXRP package through the persistent Runtime.
+/// path must be a valid NUL-terminated UTF-8 path and package_index_out writable.
+#[unsafe(no_mangle)]
+pub extern "C" fn ixr_runtime_open_package(
+    handle: *mut IXRRuntimeHandle,
+    path: *const c_char,
+    package_index_out: *mut u32,
+    message_out: *mut c_char,
+    message_capacity: usize,
+) -> i32 {
+    if handle.is_null() || path.is_null() || package_index_out.is_null() {
+        write_message(message_out, message_capacity, "Runtime handle, package path, and package index output are required");
+        return 2;
+    }
+    let path = match unsafe { CStr::from_ptr(path) }.to_str() {
+        Ok(path) => path,
+        Err(_) => {
+            write_message(message_out, message_capacity, "Package path is not valid UTF-8");
+            return 2;
+        }
+    };
+    let controller = unsafe { &mut *handle };
+    match controller.runtime.open_package(path) {
+        Ok(index) => {
+            let Ok(index_u32) = u32::try_from(index) else {
+                write_message(message_out, message_capacity, "Package index exceeds C ABI range");
+                return 2;
+            };
+            unsafe { *package_index_out = index_u32; }
+            write_message(
+                message_out,
+                message_capacity,
+                &format!("PACKAGE OPENED | index={} | packages={}", index, controller.runtime.package_count()),
+            );
+            0
+        }
+        Err(error) => {
+            write_message(message_out, message_capacity, &format!("Package open failed: {error}"));
+            2
+        }
+    }
+}
+
+/// Reads a raw file-backed resource range through the Runtime's package-scoped cache.
+/// output_buffer must address output_capacity writable bytes when output_capacity > 0.
+#[unsafe(no_mangle)]
+pub extern "C" fn ixr_runtime_read_resource_range(
+    handle: *mut IXRRuntimeHandle,
+    package_index: u32,
+    resource_id: u64,
+    relative_offset: u64,
+    output_buffer: *mut u8,
+    output_capacity: usize,
+    message_out: *mut c_char,
+    message_capacity: usize,
+) -> i32 {
+    if handle.is_null() {
+        write_message(message_out, message_capacity, "Runtime handle is null");
+        return 2;
+    }
+    let output: &mut [u8] = if output_capacity == 0 {
+        &mut []
+    } else {
+        if output_buffer.is_null() {
+            write_message(message_out, message_capacity, "Output buffer is null");
+            return 2;
+        }
+        unsafe { slice::from_raw_parts_mut(output_buffer, output_capacity) }
+    };
+
+    let controller = unsafe { &mut *handle };
+    let result = match controller.runtime.read_resource_range(
+        package_index as usize,
+        ixr_resource::ResourceId(resource_id),
+        relative_offset,
+        output,
+    ) {
+        Ok(result) => result,
+        Err(error) => {
+            write_message(message_out, message_capacity, &format!("Resource range read failed: {error}"));
+            return 2;
+        }
+    };
+
+    let cache_bytes = controller.runtime.resource_cache().map_or(0, |cache| cache.used_bytes());
+    let cache_entries = controller.runtime.resource_cache().map_or(0, |cache| cache.entry_count());
+    let budget_bytes = controller.runtime.memory_budget().map_or(0, |budget| budget.used_bytes());
+    write_message(
+        message_out,
+        message_capacity,
+        &format!(
+            "RESOURCE READ PASS | package={} | resource={} | bytes_read={} | cache_hit={} | cache_inserted={} | cache_bytes={} | cache_entries={} | runtime_budget_used={}",
+            package_index,
+            resource_id,
+            result.bytes_read,
+            result.cache_hit,
+            result.cache_inserted,
+            cache_bytes,
+            cache_entries,
+            budget_bytes
+        ),
+    );
     0
 }
 
@@ -572,6 +677,83 @@ mod persistent_runtime_tests {
             .to_str().unwrap();
         assert!(release_message.contains("iOS-only"));
         ixr_runtime_destroy(handle);
+    }
+
+    #[test]
+    fn persistent_runtime_file_range_api_reports_cache_miss_then_hit() {
+        use std::ffi::CString;
+        use std::io::Write;
+        use std::sync::atomic::{AtomicU64, Ordering};
+
+        static NEXT_ID: AtomicU64 = AtomicU64::new(0);
+        let path = std::env::temp_dir().join(format!(
+            "ixr-ffi-resource-cache-{}-{}.ixrp",
+            std::process::id(),
+            NEXT_ID.fetch_add(1, Ordering::Relaxed),
+        ));
+        let payload = b"data";
+        let payload_offset = 16 + 24;
+        let mut package = vec![0u8; payload_offset + payload.len()];
+        package[0..4].copy_from_slice(b"IXRP");
+        package[4..6].copy_from_slice(&1u16.to_le_bytes());
+        package[8..12].copy_from_slice(&1u32.to_le_bytes());
+        package[12..16].copy_from_slice(&16u32.to_le_bytes());
+        package[16..24].copy_from_slice(&7u64.to_le_bytes());
+        package[24..32].copy_from_slice(&(payload_offset as u64).to_le_bytes());
+        package[32..40].copy_from_slice(&(payload.len() as u64).to_le_bytes());
+        package[payload_offset..].copy_from_slice(payload);
+        let mut file = std::fs::OpenOptions::new()
+            .write(true)
+            .create_new(true)
+            .open(&path)
+            .unwrap();
+        file.write_all(&package).unwrap();
+        drop(file);
+
+        let handle = ixr_runtime_create();
+        let mut start_message = [0_i8; 256];
+        let start_status = ixr_runtime_start(handle, start_message.as_mut_ptr(), start_message.len());
+        assert_eq!(start_status, 3, "host starts Runtime bootstrap but has no iOS Metal device");
+
+        let path_c = CString::new(path.to_str().unwrap()).unwrap();
+        let mut package_index = u32::MAX;
+        let mut message = [0_i8; 512];
+        let open_status = ixr_runtime_open_package(
+            handle,
+            path_c.as_ptr(),
+            &mut package_index,
+            message.as_mut_ptr(),
+            message.len(),
+        );
+        assert_eq!(open_status, 0);
+        assert_eq!(package_index, 0);
+
+        let mut output = [0u8; 4];
+        let first_status = ixr_runtime_read_resource_range(
+            handle, package_index, 7, 0, output.as_mut_ptr(), output.len(),
+            message.as_mut_ptr(), message.len(),
+        );
+        assert_eq!(first_status, 0);
+        assert_eq!(&output, b"data");
+        let first_message = unsafe { CStr::from_ptr(message.as_ptr()) }.to_str().unwrap();
+        assert!(first_message.contains("cache_hit=false"));
+        assert!(first_message.contains("cache_inserted=true"));
+
+        output.fill(0);
+        let second_status = ixr_runtime_read_resource_range(
+            handle, package_index, 7, 0, output.as_mut_ptr(), output.len(),
+            message.as_mut_ptr(), message.len(),
+        );
+        assert_eq!(second_status, 0);
+        assert_eq!(&output, b"data");
+        let second_message = unsafe { CStr::from_ptr(message.as_ptr()) }.to_str().unwrap();
+        assert!(second_message.contains("cache_hit=true"));
+        assert!(second_message.contains("cache_inserted=false"));
+
+        let mut stop_message = [0_i8; 256];
+        assert_eq!(ixr_runtime_stop(handle, stop_message.as_mut_ptr(), stop_message.len()), 0);
+        ixr_runtime_destroy(handle);
+        std::fs::remove_file(path).unwrap();
     }
 
     #[test]
