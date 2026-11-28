@@ -428,3 +428,31 @@ pub mod stream;
 
 /// Budgeted input/output scratch buffers for bounded decompression.
 pub mod decompression;
+
+#[cfg(test)]
+mod budget_first_copy_tests {
+    use super::*;
+    use ixr_memory::MemoryBudget;
+
+    #[test]
+    fn copy_insert_reserves_budget_and_stores_slice() {
+        let budget = MemoryBudget::new(8);
+        let mut cache = ChunkCache::with_budget(8, budget.clone());
+        assert!(cache.insert_copy(ResourceId(1), 12, b"chunk"));
+        assert_eq!(budget.used_bytes(), 5);
+        assert_eq!(cache.get(ResourceId(1), 12), Some(&b"chunk"[..]));
+    }
+
+    #[test]
+    fn copy_insert_refuses_shared_budget_without_cache_growth() {
+        let budget = MemoryBudget::new(8);
+        let external = budget.try_reserve(6).unwrap();
+        let mut cache = ChunkCache::with_budget(8, budget.clone());
+        assert!(!cache.insert_copy(ResourceId(1), 0, b"chunk"));
+        assert_eq!(cache.used_bytes(), 0);
+        assert_eq!(budget.used_bytes(), 6);
+        drop(external);
+        assert!(cache.insert_copy(ResourceId(1), 0, b"chunk"));
+        assert_eq!(budget.used_bytes(), 5);
+    }
+}
