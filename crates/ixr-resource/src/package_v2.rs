@@ -716,7 +716,7 @@ mod tests {
         let table = reader.load_chunk_table(ResourceId(9), &budget).unwrap();
         assert!(table.is_empty());
         let mut empty = [];
-        let workspace = DecompressionWorkspace::try_new(&budget, 0, 0).unwrap();
+        let mut workspace = DecompressionWorkspace::try_new(&budget, 0, 0).unwrap();
         let stats = reader.read_decoded_range(&table, 0, &mut empty, &mut workspace).unwrap();
         assert_eq!(stats, DecodedRangeStats { bytes_written: 0, chunks_decoded: 0 });
     }
