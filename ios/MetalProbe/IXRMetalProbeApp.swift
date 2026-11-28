@@ -489,26 +489,43 @@ struct ProbeView: View {
                 lines.append("Decoded range expected: bytes=300 | cross_chunk=true | matched=\(matches)")
 
                 if success {
-                    // The same self-authored v2 resource is also treated as a
-                    // 16x32 BGRA8 image and streamed into a budgeted Metal texture.
-                    var metalMessage = [CChar](repeating: 0, count: 1024)
-                    let metalStatus = metalMessage.withUnsafeMutableBufferPointer { messagePointer in
-                        ixr_runtime_stream_decoded_range_v2_to_metal(
-                            handle,
-                            packageIndex,
-                            resourceID,
-                            0,
-                            16,
-                            32,
-                            messagePointer.baseAddress!,
-                            messagePointer.count
-                        )
+                    // Repeat upload/readback five times to validate transient
+                    // texture and CPU staging reservations return to baseline.
+                    let stressPasses = 5
+                    var passResults: [String] = []
+                    var baselineAfterDrop: String?
+                    var stableBudget = true
+                    var allPasses = true
+                    for pass in 1...stressPasses {
+                        var metalMessage = [CChar](repeating: 0, count: 1024)
+                        let metalStatus = metalMessage.withUnsafeMutableBufferPointer { messagePointer in
+                            ixr_runtime_stream_decoded_range_v2_to_metal(
+                                handle,
+                                packageIndex,
+                                resourceID,
+                                0,
+                                16,
+                                32,
+                                messagePointer.baseAddress!,
+                                messagePointer.count
+                            )
+                        }
+                        let metalText = String(cString: metalMessage)
+                        let afterDrop = metalText.components(separatedBy: "shared_budget_after_drop=").last
+                            .map { String($0.prefix(while: { $0.isNumber })) } ?? ""
+                        if pass == 1 { baselineAfterDrop = afterDrop }
+                        if afterDrop != baselineAfterDrop { stableBudget = false }
+                        let passOK = metalStatus == 0
+                            && metalText.contains("bytes_match=true")
+                            && metalText.contains("chunks_decoded=2")
+                            && !afterDrop.isEmpty
+                        allPasses = allPasses && passOK
+                        passResults.append("V2 Metal pass \(pass)/\(stressPasses): status=\(metalStatus) | bytes_match=\(metalText.contains("bytes_match=true")) | chunks=2 | budget_after_drop=\(afterDrop)")
+                        if !passOK { break }
                     }
-                    let metalText = String(cString: metalMessage)
-                    lines.append("V2 → Metal status: \(metalStatus) | \(metalText)")
-                    success = metalStatus == 0
-                        && metalText.contains("bytes_match=true")
-                        && metalText.contains("chunks_decoded=2")
+                    lines.append(contentsOf: passResults)
+                    lines.append("V2 METAL STRESS \(allPasses && stableBudget ? "PASS" : "FAIL") | passes=\(passResults.count)/\(stressPasses) | budget_stable=\(stableBudget) | baseline_after_drop=\(baselineAfterDrop ?? "unknown")")
+                    success = allPasses && stableBudget && passResults.count == stressPasses
                 }
             }
 
