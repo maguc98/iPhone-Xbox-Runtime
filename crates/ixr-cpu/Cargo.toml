@@ -6,7 +6,7 @@ license.workspace = true
 description = "Small x86-64 interpreter feasibility experiment for ARM64 hosts"
 
 [dependencies]
-iced-x86 = { version = "1.22.0", default-features = false, features = ["std", "decoder"] }
+iced-x86 = { version = "1.22.0", default-features = false, features = ["std", "decoder", "instr_info"] }
 
 [lib]
 path = "src/lib.rs"
