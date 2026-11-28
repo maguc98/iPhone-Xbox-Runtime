@@ -909,6 +909,85 @@ pub fn execute_x86_64(
                 store_xmm_memory(&mut state, ip, address, &value)?;
                 state.rip = next_ip;
             }
+            Mnemonic::Psrlw
+            | Mnemonic::Psrld
+            | Mnemonic::Psrlq
+            | Mnemonic::Psraw
+            | Mnemonic::Psrad
+            | Mnemonic::Psllw
+            | Mnemonic::Pslld
+            | Mnemonic::Psllq
+            | Mnemonic::Psrldq
+            | Mnemonic::Pslldq
+                if instruction.op0_kind() == OpKind::Register
+                    && instruction.op1_kind() == OpKind::Immediate8 =>
+            {
+                let Some(dst) = xmm_index(instruction.op0_register()) else {
+                    return Err(CpuError::UnsupportedInstruction { ip, mnemonic });
+                };
+                let count = usize::from(instruction.immediate8());
+                if matches!(mnemonic, Mnemonic::Psrldq | Mnemonic::Pslldq) {
+                    let source = state.xmm[dst];
+                    let mut shifted = [0_u8; 16];
+                    if count < 16 {
+                        for index in 0..16 {
+                            let source_index = if mnemonic == Mnemonic::Psrldq {
+                                index + count
+                            } else {
+                                index.checked_sub(count).unwrap_or(16)
+                            };
+                            if source_index < 16 {
+                                shifted[index] = source[source_index];
+                            }
+                        }
+                    }
+                    state.xmm[dst] = shifted;
+                } else {
+                    let lane_width: usize = match mnemonic {
+                        Mnemonic::Psrlw | Mnemonic::Psraw | Mnemonic::Psllw => 2,
+                        Mnemonic::Psrld | Mnemonic::Psrad | Mnemonic::Pslld => 4,
+                        Mnemonic::Psrlq | Mnemonic::Psllq => 8,
+                        _ => unreachable!(),
+                    };
+                    let lane_bits = (lane_width * 8) as u32;
+                    let mask = if lane_bits == 64 {
+                        u64::MAX
+                    } else {
+                        (1_u64 << lane_bits) - 1
+                    };
+                    for start in (0..16).step_by(lane_width) {
+                        let mut lane_bytes = [0_u8; 8];
+                        lane_bytes[..lane_width]
+                            .copy_from_slice(&state.xmm[dst][start..start + lane_width]);
+                        let value = u64::from_le_bytes(lane_bytes) & mask;
+                        let result = match mnemonic {
+                            Mnemonic::Psrlw | Mnemonic::Psrld | Mnemonic::Psrlq => {
+                                if count >= lane_bits as usize { 0 } else { value >> count }
+                            }
+                            Mnemonic::Psllw | Mnemonic::Pslld | Mnemonic::Psllq => {
+                                if count >= lane_bits as usize {
+                                    0
+                                } else {
+                                    value.wrapping_shl(count as u32) & mask
+                                }
+                            }
+                            Mnemonic::Psraw | Mnemonic::Psrad => {
+                                let sign = (value & (1_u64 << (lane_bits - 1))) != 0;
+                                if count >= lane_bits as usize {
+                                    if sign { mask } else { 0 }
+                                } else {
+                                    ((sign_extend(value, lane_bits as u8) as i64) >> count) as u64
+                                        & mask
+                                }
+                            }
+                            _ => unreachable!(),
+                        };
+                        state.xmm[dst][start..start + lane_width]
+                            .copy_from_slice(&result.to_le_bytes()[..lane_width]);
+                    }
+                }
+                state.rip = next_ip;
+            }
             Mnemonic::Pshufd
                 if instruction.op0_kind() == OpKind::Register
                     && instruction.op2_kind() == OpKind::Immediate8 =>
