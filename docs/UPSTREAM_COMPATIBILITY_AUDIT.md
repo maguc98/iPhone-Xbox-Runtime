@@ -36,6 +36,25 @@ The manifests and representative implementation entry points were inspected. Thi
 
 GitHub reports the upstream repository license as GPL-3.0, and the upstream workspace declares `GPL-3.0-or-later`. IXR currently declares `UNLICENSED`. Therefore **no VIctory implementation code has been copied into IXR**. Before any code reuse, decide the intended IXR license and distribution model and review GPL-3.0-or-later obligations. Preserve separate third-party notices such as the MIT notice documented in the upstream texture-layout source.
 
+## CPU execution candidate screening
+
+The first pass distinguishes an instruction decoder from a complete runtime. None of the candidates below is a drop-in replacement for VIctory's Windows/Xbox runtime.
+
+| Candidate | What its own project documentation says | IXR assessment |
+|---|---|---|
+| [iced-x86](https://github.com/icedland/iced) | Rust x86/x64 instruction decoder/disassembler/assembler, MIT, with a no_std option. | Selected for the first narrow experiment. It decodes instructions; it does not execute their semantics, translate blocks to ARM64, or implement Windows APIs. |
+| [FEX](https://github.com/FEX-Emu/FEX) | User-mode x86/x86-64 emulation for ARM64 Linux, with an x86-64 root filesystem and Linux distributions as its documented environment. | Not an iOS/Windows-PE runtime. Its Linux host and guest ABI assumptions need replacement before it could be considered. |
+| [Box64](https://github.com/ptitSeb/box64) | Runs x86-64 Linux programs on non-x86-64 Linux systems, including ARM64, using native Linux system libraries and a dynamic recompiler. | Not directly reusable as a Windows/Xbox PE loader or Win32 HLE. |
+| [QEMU user-mode](https://www.qemu.org/docs/master/user/) | The documented user-mode guests are Linux and BSD; system-call translation bridges guest OS calls to the host kernel. | Its TCG may be useful as a CPU-emulation research reference, but its user-mode OS integration is not the Windows/Xbox environment IXR needs. |
+| [Unicorn Engine](https://github.com/unicorn-engine/unicorn) | Multi-architecture CPU emulation including x86-64 and ARM64; README states GPLv2 and lists macOS, Linux, Android, BSD and other hosts. | Potential later instruction-semantic reference, but GPL obligations and an iOS-device build/JIT path are unresolved. It is not selected or integrated. |
+
+### IXR CPU proof added
+
+- Added `crates/ixr-cpu` using `iced-x86 1.22.0` with only the `std` and `decoder` features. The iced-x86 source manifest declares MIT.
+- Added a tiny interpreter for a self-authored probe containing only `MOV RAX, imm64`, `ADD RAX, sign-extended imm8`, and `RET`.
+- Added tests for expected arithmetic, negative immediate sign extension, unsupported instructions, step limits and missing return.
+- This is an interpreter correctness smoke test only. It does not emit ARM64 code, use JIT memory, emulate threads, or establish useful performance. The current CI must still confirm host tests and iOS target compilation.
+
 ## iOS-specific blockers
 
 | Area | Evidence / requirement | Status |
@@ -47,13 +66,6 @@ GitHub reports the upstream repository license as GPL-3.0, and the upstream work
 | Graphics | Host D3D12 pipeline, DXIL and desktop GPU features. | **Critical / unresolved.** Metal backend, shader translation, resource binding, barriers, indirect draws, compute, mesh/task equivalents and feature fallbacks are substantial work. |
 | Memory/thermal | Upstream's README reports ~33 GB commit and ~10 GB VRAM in one tested world run. iPhone 12 mini has 4 GB physical memory shared with iOS and other processes. | **Extreme risk.** The desktop implementation's current memory profile cannot be carried over. Aggressive streaming, reduced content/resolution and sustained thermal tests would be required even after CPU/GPU feasibility. |
 | Resource formats | Upstream format readers and converter pipeline are more relevant than IXR's custom package. | Candidate for selective independent validation; current `IXRP` prototype is not an upstream archive adapter and does not establish title compatibility. |
-
-## IXR work added from this audit
-
-- Added `crates/ixr-image`, a small, independent, `#![forbid(unsafe_code)]` PE32+ header inspector.
-- It reads only DOS/COFF/PE32+ header fields, identifies AMD64, ARM64, x86 and unknown machine values, and marks AMD64 as requiring an x86-64 translation strategy on an ARM64 iOS host.
-- Tests use synthetic byte arrays authored in IXR. The crate does not load or execute a PE image and does not contain upstream VIctory code.
-- The existing CI already runs host workspace tests and `cargo check` for iOS ARM64 and iOS Simulator. A successful run will verify this small parser compiles for those targets; it is not an upstream port or device test.
 
 ## Strategy / gate decision
 
@@ -68,16 +80,23 @@ Do not port the upstream repository wholesale, and do not let the custom `IXRP` 
 ## Next concrete milestone
 
 **M1: ARM64 guest-execution feasibility spike**
-- [ ] Select and audit candidate x86-64 decoder/translator projects and licenses.
-- [ ] Decide whether the first prototype is an interpreter or block translator; record required ISA subsets.
-- [ ] Build a self-authored x86-64 toy program and compare its results with a native reference.
+- [x] Screen initial emulator/decoder candidates and record their OS-ABI and license boundaries.
+- [x] Add a portable x86-64 instruction decoder and bounded arithmetic interpreter probe.
+- [ ] Confirm CI host tests and iOS ARM64 / Simulator compilation for the new CPU probe.
+- [ ] Expand the instruction subset only after the first probe passes CI.
+- [ ] Decide whether a larger interpreter/translator can cover the required x86-64 ISA, including SSE/AVX2, flags, memory and control flow.
 - [ ] Determine whether generated ARM64 code can be executed under the intended iOS signing path, without bypassing platform security.
-- [ ] Measure instruction coverage, correctness, JIT/interpreter overhead, memory use and thermal behavior before integrating with the loader.
+- [ ] Measure instruction coverage, correctness, execution overhead, memory use and thermal behavior on an actual A14 device.
 
 ## References
 
 - Upstream repository and license: https://github.com/Marvisak/VIctory
 - Upstream architecture: https://github.com/Marvisak/VIctory/blob/main/docs/architecture.md
 - Upstream workspace manifest: https://github.com/Marvisak/VIctory/blob/main/Cargo.toml
+- iced-x86 Rust source manifest: https://github.com/icedland/iced/blob/master/src/rust/iced-x86/Cargo.toml
+- FEX README: https://github.com/FEX-Emu/FEX
+- Box64 README: https://github.com/ptitSeb/box64
+- QEMU user-mode documentation: https://www.qemu.org/docs/master/user/
+- Unicorn Engine README: https://github.com/unicorn-engine/unicorn
 - Apple JIT entitlement documentation: https://developer.apple.com/documentation/BundleResources/Entitlements/com.apple.security.cs.allow-jit
 - Apple App Review Guidelines, section 2.5.2: https://developer.apple.com/app-store/review/guidelines/
