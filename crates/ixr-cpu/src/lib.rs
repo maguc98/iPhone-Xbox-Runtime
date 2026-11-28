@@ -1126,6 +1126,48 @@ pub fn execute_x86_64(
                 }
                 state.rip = next_ip;
             }
+            Mnemonic::Pinsrw
+                if instruction.op0_kind() == OpKind::Register
+                    && instruction.op2_kind() == OpKind::Immediate8 =>
+            {
+                let Some(dst) = xmm_index(instruction.op0_register()) else {
+                    return Err(CpuError::UnsupportedInstruction { ip, mnemonic });
+                };
+                let (value, source_width) = read_gpr_source(&state, &instruction, 1, ip)?;
+                if source_width != 16 {
+                    return Err(CpuError::UnsupportedInstruction { ip, mnemonic });
+                }
+                let lane = usize::from(instruction.immediate8() & 0x07);
+                let start = lane * 2;
+                state.xmm[dst][start..start + 2]
+                    .copy_from_slice(&(value as u16).to_le_bytes());
+                state.rip = next_ip;
+            }
+            Mnemonic::Pextrw
+                if instruction.op0_kind() == OpKind::Register
+                    && instruction.op1_kind() == OpKind::Register
+                    && instruction.op2_kind() == OpKind::Immediate8 =>
+            {
+                let destination = instruction.op0_register();
+                let Some(dst) = gpr_slice(destination) else {
+                    return Err(CpuError::UnsupportedInstruction { ip, mnemonic });
+                };
+                let Some(src) = xmm_index(instruction.op1_register()) else {
+                    return Err(CpuError::UnsupportedInstruction { ip, mnemonic });
+                };
+                if dst.width != 32 {
+                    return Err(CpuError::UnsupportedInstruction { ip, mnemonic });
+                }
+                let lane = usize::from(instruction.immediate8() & 0x07);
+                let start = lane * 2;
+                let value = u16::from_le_bytes(
+                    state.xmm[src][start..start + 2]
+                        .try_into()
+                        .expect("fixed XMM word lane"),
+                );
+                write_gpr_register(&mut state, destination, u64::from(value));
+                state.rip = next_ip;
+            }
             Mnemonic::Pshuflw | Mnemonic::Pshufhw
                 if instruction.op0_kind() == OpKind::Register
                     && instruction.op2_kind() == OpKind::Immediate8 =>
