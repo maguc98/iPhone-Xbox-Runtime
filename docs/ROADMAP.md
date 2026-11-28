@@ -39,7 +39,8 @@
 - [x] Add iOS-native Metal backend and command-queue smoke test.
 - [x] Add offscreen self-authored triangle diagnostic scene with runtime-compiled MSL.
 - [x] Add bounded BGRA8 upload/readback and sampled-pixel validation (device execution pending).
-- [ ] Stream a decoded IXRP v2 BGRA8 range through the iOS C ABI into a budgeted Metal texture and verify full readback equality on iPhone 12 mini.
+- [x] Stream a decoded IXRP v2 BGRA8 range through the iOS C ABI into a budgeted Metal texture and verify full readback equality on iPhone 12 mini (physical test passed; 16×32 texture, 2048 bytes, two chunks, byte match, budget restored from 356 to 212).
+- [ ] Repeat v2-to-Metal upload/readback five times and validate stable shared-budget release on iPhone 12 mini.
 - [ ] Prototype a shader IR-to-MSL/Metal path with self-authored shaders.
 - [ ] Map A14 GPU features and identify missing hardware capabilities.
 - [ ] Measure frame time, memory and sustained thermal behavior.
