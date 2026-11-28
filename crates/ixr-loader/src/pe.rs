@@ -116,6 +116,7 @@ pub enum PeMapError {
     GuestBaseMismatch { expected: u64, actual: u64 },
     GuestMemoryTooSmall { required: usize, available: usize },
     GuestMemory(GuestMemoryError),
+    InvalidLoadBaseAlignment { base: u64 },
     MissingRelocationDirectory,
     MalformedRelocationBlock { offset: usize },
     UnsupportedRelocationType { kind: u16 },
@@ -147,6 +148,10 @@ impl<'a> Pe32PlusImage<'a> {
     /// fully validated before guest memory is modified.
     pub fn map_into_at(&self, memory: &mut GuestMemory) -> Result<RelocationReport, PeMapError> {
         let load_base = memory.base_address();
+        // Windows image reservations use 64 KiB allocation granularity.
+        if load_base % 0x1_0000 != 0 {
+            return Err(PeMapError::InvalidLoadBaseAlignment { base: load_base });
+        }
         let required = usize::try_from(self.size_of_image).map_err(|_| {
             PeMapError::GuestMemoryTooSmall { required: usize::MAX, available: memory.size() }
         })?;
@@ -159,7 +164,7 @@ impl<'a> Pe32PlusImage<'a> {
         load_base.checked_add(u64::from(self.size_of_image))
             .ok_or(PeMapError::GuestMemoryTooSmall { required, available: memory.size() })?;
 
-        let patches = self.build_relocation_patches(load_base)?;
+        let (patches, skipped_absolute) = self.build_relocation_patches(load_base)?;
         memory.fill(load_base, required, 0)?;
         let header_len = usize::try_from(self.size_of_headers).map_err(|_| {
             PeMapError::GuestMemoryTooSmall { required: usize::MAX, available: memory.size() }
@@ -190,7 +195,6 @@ impl<'a> Pe32PlusImage<'a> {
             memory.write(address, &value.to_le_bytes())?;
         }
 
-        let skipped_absolute = self.relocation_absolute_count(load_base)?;
         Ok(RelocationReport {
             applied: u32::try_from(patches.len()).unwrap_or(u32::MAX),
             skipped_absolute,
@@ -222,9 +226,9 @@ impl<'a> Pe32PlusImage<'a> {
         })
     }
 
-    fn build_relocation_patches(&self, load_base: u64) -> Result<Vec<(u32, u64)>, PeMapError> {
+    fn build_relocation_patches(&self, load_base: u64) -> Result<(Vec<(u32, u64)>, u32), PeMapError> {
         if load_base == self.image_base {
-            return Ok(Vec::new());
+            return Ok((Vec::new(), 0));
         }
         let directory = self.base_relocation_directory
             .ok_or(PeMapError::MissingRelocationDirectory)?;
@@ -239,6 +243,7 @@ impl<'a> Pe32PlusImage<'a> {
 
         let delta = i128::from(load_base) - i128::from(self.image_base);
         let mut patches = Vec::new();
+        let mut skipped_absolute = 0u32;
         let mut cursor = 0usize;
         while cursor < bytes.len() {
             let remaining = bytes.len() - cursor;
@@ -262,7 +267,7 @@ impl<'a> Pe32PlusImage<'a> {
                 let kind = entry >> 12;
                 let within_page = u32::from(entry & 0x0fff);
                 match kind {
-                    0 => {}
+                    0 => skipped_absolute = skipped_absolute.saturating_add(1),
                     10 => {
                         let target_rva = page_rva.checked_add(within_page)
                             .ok_or(PeMapError::RelocationTargetOutOfImage { rva: page_rva })?;
@@ -284,38 +289,7 @@ impl<'a> Pe32PlusImage<'a> {
             }
             cursor += block_size;
         }
-        Ok(patches)
-    }
-
-    fn relocation_absolute_count(&self, load_base: u64) -> Result<u32, PeMapError> {
-        if load_base == self.image_base { return Ok(0); }
-        let directory = self.base_relocation_directory
-            .ok_or(PeMapError::MissingRelocationDirectory)?;
-        let offset = self.rva_to_file_offset(directory.virtual_address, directory.size as usize)
-            .ok_or(PeMapError::MalformedRelocationBlock { offset: 0 })?;
-        let end = offset.checked_add(directory.size as usize)
-            .ok_or(PeMapError::MalformedRelocationBlock { offset })?;
-        let bytes = self.file.get(offset..end)
-            .ok_or(PeMapError::MalformedRelocationBlock { offset })?;
-        let mut cursor = 0usize;
-        let mut count = 0u32;
-        while cursor < bytes.len() {
-            if bytes.len() - cursor < 8 {
-                return Err(PeMapError::MalformedRelocationBlock { offset: cursor });
-            }
-            let size = u32_at(bytes, cursor + 4)
-                .map_err(|_| PeMapError::MalformedRelocationBlock { offset: cursor + 4 })? as usize;
-            if size < 8 || size % 2 != 0 || size > bytes.len() - cursor {
-                return Err(PeMapError::MalformedRelocationBlock { offset: cursor });
-            }
-            for index in 0..((size - 8) / 2) {
-                let entry = u16_at(bytes, cursor + 8 + index * 2)
-                    .map_err(|_| PeMapError::MalformedRelocationBlock { offset: cursor + 8 + index * 2 })?;
-                if entry >> 12 == 0 { count = count.saturating_add(1); }
-            }
-            cursor += size;
-        }
-        Ok(count)
+        Ok((patches, skipped_absolute))
     }
 
     pub fn section_for_rva(&self, rva: u32) -> Option<(usize, &PeSection)> {
@@ -847,6 +821,22 @@ mod tests {
         memory.read(load_base + 0x1010, &mut relocated).unwrap();
         assert_eq!(u64::from_le_bytes(relocated), load_base + 0x1234);
         assert_eq!(report, RelocationReport { applied: 1, skipped_absolute: 1 });
+    }
+
+    #[test]
+    fn rejects_unaligned_load_base_before_modifying_guest_memory() {
+        let file = valid_fixture();
+        let image = parse_pe32_plus(&file).unwrap();
+        let load_base = image.image_base + 1;
+        let budget = MemoryBudget::new(0x2000);
+        let mut memory = GuestMemory::try_new(&budget, load_base, 0x2000).unwrap();
+        memory.fill(load_base, 0x2000, 0xCC).unwrap();
+
+        assert_eq!(
+            image.map_into_at(&mut memory),
+            Err(PeMapError::InvalidLoadBaseAlignment { base: load_base })
+        );
+        assert!(memory.as_slice().iter().all(|byte| *byte == 0xCC));
     }
 
     #[test]
