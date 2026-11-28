@@ -759,6 +759,59 @@ pub fn execute_x86_64(
                 write_gpr_register(&mut state, instruction.op0_register(), value);
                 state.rip = next_ip;
             }
+            Mnemonic::Add
+            | Mnemonic::Sub
+            | Mnemonic::Cmp
+            | Mnemonic::And
+            | Mnemonic::Or
+            | Mnemonic::Xor
+            | Mnemonic::Test
+                if instruction.op0_kind() == OpKind::Memory =>
+            {
+                let size = instruction.memory_size().size() as usize;
+                if !matches!(size, 1 | 2 | 4 | 8) {
+                    return Err(CpuError::UnsupportedInstruction { ip, mnemonic });
+                }
+                let width = (size * 8) as u8;
+                let address = memory_address(&state, &instruction, ip)?;
+                let lhs = load_gpr_memory(&state, ip, address, size)?;
+                let Some(rhs) = read_gpr_operand(&state, &instruction, 1, width) else {
+                    return Err(CpuError::UnsupportedInstruction { ip, mnemonic });
+                };
+                let mask = width_mask(width);
+                let result = match mnemonic {
+                    Mnemonic::Add => {
+                        let result = lhs.wrapping_add(rhs) & mask;
+                        set_add_flags_width(&mut state, lhs, rhs, result, width);
+                        result
+                    }
+                    Mnemonic::Sub | Mnemonic::Cmp => {
+                        let result = lhs.wrapping_sub(rhs) & mask;
+                        set_sub_flags_width(&mut state, lhs, rhs, result, width);
+                        result
+                    }
+                    Mnemonic::And | Mnemonic::Test => {
+                        let result = lhs & rhs;
+                        set_logic_flags_width(&mut state, result, width);
+                        result
+                    }
+                    Mnemonic::Or => {
+                        let result = lhs | rhs;
+                        set_logic_flags_width(&mut state, result, width);
+                        result
+                    }
+                    Mnemonic::Xor => {
+                        let result = lhs ^ rhs;
+                        set_logic_flags_width(&mut state, result, width);
+                        result
+                    }
+                    _ => unreachable!(),
+                } & mask;
+                if !matches!(mnemonic, Mnemonic::Cmp | Mnemonic::Test) {
+                    store_gpr_memory(&mut state, ip, address, size, result)?;
+                }
+                state.rip = next_ip;
+            }
             Mnemonic::And | Mnemonic::Or | Mnemonic::Xor | Mnemonic::Test
                 if instruction.op0_kind() == OpKind::Register =>
             {
