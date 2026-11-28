@@ -151,3 +151,86 @@ mod tests {
         assert!(message.contains("iOS-only"));
     }
 }
+
+/// Persistent controller handle used by the iOS UI. This is a lifecycle shell,
+/// not a game execution engine.
+pub struct IXRRuntimeHandle {
+    runtime: Runtime,
+    #[cfg(target_os = "ios")]
+    graphics: Option<MetalBackend>,
+}
+
+#[unsafe(no_mangle)]
+pub extern "C" fn ixr_runtime_create() -> *mut IXRRuntimeHandle {
+    Box::into_raw(Box::new(IXRRuntimeHandle {
+        runtime: Runtime::new(RuntimeConfig::conservative_mobile()),
+        #[cfg(target_os = "ios")]
+        graphics: None,
+    }))
+}
+
+#[unsafe(no_mangle)]
+pub extern "C" fn ixr_runtime_start(handle: *mut IXRRuntimeHandle, message_out: *mut c_char, message_capacity: usize) -> i32 {
+    if handle.is_null() { write_message(message_out, message_capacity, "Runtime handle is null"); return 2; }
+    let controller = unsafe { &mut *handle };
+    if controller.runtime.status().state == ixr_core::RuntimeState::Created {
+        if let Err(error) = controller.runtime.bootstrap() {
+            write_message(message_out, message_capacity, &format!("Bootstrap failed: {error}")); return 2;
+        }
+    }
+    #[cfg(target_os = "ios")]
+    {
+        if controller.graphics.is_none() {
+            match MetalBackend::new() {
+                Ok(backend) => controller.graphics = Some(backend),
+                Err(error) => { write_message(message_out, message_capacity, &format!("Metal initialization failed: {error}")); return 1; }
+            }
+        }
+        if !controller.runtime.status().graphics_ready {
+            if let Err(error) = controller.runtime.mark_graphics_ready() {
+                write_message(message_out, message_capacity, &format!("Graphics-ready transition failed: {error}")); return 2;
+            }
+        }
+        if let Err(error) = controller.runtime.start() {
+            write_message(message_out, message_capacity, &format!("Runtime start failed: {error}")); return 2;
+        }
+        write_message(message_out, message_capacity, &format!("Runtime RUNNING | Metal device={} | game execution not implemented", controller.graphics.as_ref().map(|g| g.name()).unwrap_or("unknown")));
+        0
+    }
+    #[cfg(not(target_os = "ios"))]
+    {
+        write_message(message_out, message_capacity, "Runtime bootstrap completed; graphics startup is iOS-only");
+        3
+    }
+}
+
+#[unsafe(no_mangle)]
+pub extern "C" fn ixr_runtime_stop(handle: *mut IXRRuntimeHandle, message_out: *mut c_char, message_capacity: usize) -> i32 {
+    if handle.is_null() { write_message(message_out, message_capacity, "Runtime handle is null"); return 2; }
+    let controller = unsafe { &mut *handle };
+    if controller.runtime.status().state == ixr_core::RuntimeState::Running {
+        if let Err(error) = controller.runtime.stop() {
+            write_message(message_out, message_capacity, &format!("Runtime stop failed: {error}")); return 2;
+        }
+    }
+    #[cfg(target_os = "ios")]
+    { controller.graphics = None; }
+    write_message(message_out, message_capacity, "Runtime STOPPED; owned bootstrap resources released");
+    0
+}
+
+#[unsafe(no_mangle)]
+pub extern "C" fn ixr_runtime_status(handle: *const IXRRuntimeHandle, message_out: *mut c_char, message_capacity: usize) -> i32 {
+    if handle.is_null() { write_message(message_out, message_capacity, "Runtime handle is null"); return 2; }
+    let controller = unsafe { &*handle };
+    let status = controller.runtime.status();
+    let report = format!("state={:?} | memory={} | resources={} | cpu={} | graphics={}", status.state, status.memory_ready, status.resources_ready, status.cpu_ready, status.graphics_ready);
+    write_message(message_out, message_capacity, &report);
+    0
+}
+
+#[unsafe(no_mangle)]
+pub extern "C" fn ixr_runtime_destroy(handle: *mut IXRRuntimeHandle) {
+    if handle.is_null() { return; }
+    unsafe { drop(Box::from_raw(handle)); }
+}
