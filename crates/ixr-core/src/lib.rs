@@ -6,7 +6,7 @@
 
 use ixr_cpu::{execute_x86_64, CpuError, CpuState, DEFAULT_MEMORY_SIZE};
 use ixr_loader::{read_decoded_range_cached, CachedDecodeError, DecodedRangeRead};
-use ixr_memory::{MemoryBudget, ReserveError};
+use ixr_memory::{GuestMemory, GuestMemoryError, MemoryBudget, ReserveError};
 use ixr_resource::chunks::{ChunkDescriptor, ChunkTable, ChunkTableError};
 use ixr_resource::decompression::{DecompressionWorkspace, WorkspaceError};
 use ixr_resource::stream::{PackageReader, StreamError};
@@ -77,6 +77,8 @@ pub enum RuntimeError {
     Loader(CachedDecodeError),
     ChunkTableIndexOutOfBounds { index: usize },
     ChunkTablePackageMismatch { table_index: usize, package_index: usize },
+    GuestMemory(GuestMemoryError),
+    GuestMemoryAlreadyAllocated,
 }
 
 impl core::fmt::Display for RuntimeError {
@@ -96,6 +98,8 @@ impl core::fmt::Display for RuntimeError {
             Self::Loader(error) => write!(f, "resource chunk loading failed: {error:?}"),
             Self::ChunkTableIndexOutOfBounds { index } => write!(f, "runtime chunk table index {index} does not exist"),
             Self::ChunkTablePackageMismatch { table_index, package_index } => write!(f, "chunk table {table_index} does not belong to package {package_index}"),
+            Self::GuestMemory(error) => write!(f, "guest address-space allocation failed: {error}"),
+            Self::GuestMemoryAlreadyAllocated => f.write_str("runtime guest address space is already allocated"),
         }
     }
 }
@@ -173,6 +177,7 @@ pub struct Runtime {
     resource_cache: Option<ChunkCache>,
     packages: Vec<PackageReader<File>>,
     chunk_tables: Vec<RuntimeChunkTable>,
+    guest_memory: Option<GuestMemory>,
 }
 
 impl Runtime {
@@ -184,6 +189,7 @@ impl Runtime {
             resource_cache: None,
             packages: Vec::new(),
             chunk_tables: Vec::new(),
+            guest_memory: None,
         }
     }
 
@@ -192,6 +198,33 @@ impl Runtime {
     pub fn config(&self) -> RuntimeConfig { self.config }
 
     pub fn memory_budget(&self) -> Option<&MemoryBudget> { self.memory_budget.as_ref() }
+
+    /// Allocates one persistent Runtime-owned linear guest address-space region.
+    /// The allocation is budget-reserved and remains alive until stop().
+    pub fn allocate_guest_memory(
+        &mut self,
+        base_address: u64,
+        size: usize,
+    ) -> Result<(), RuntimeError> {
+        if !matches!(self.status.state, RuntimeState::Ready | RuntimeState::Running) {
+            return Err(RuntimeError::InvalidTransition {
+                from: self.status.state, to: RuntimeState::Ready,
+            });
+        }
+        if self.guest_memory.is_some() {
+            return Err(RuntimeError::GuestMemoryAlreadyAllocated);
+        }
+        let budget = self.memory_budget.as_ref().ok_or(RuntimeError::InvalidTransition {
+            from: self.status.state, to: RuntimeState::Ready,
+        })?;
+        let memory = GuestMemory::try_new(budget, base_address, size)
+            .map_err(RuntimeError::GuestMemory)?;
+        self.guest_memory = Some(memory);
+        Ok(())
+    }
+
+    pub fn guest_memory(&self) -> Option<&GuestMemory> { self.guest_memory.as_ref() }
+    pub fn guest_memory_mut(&mut self) -> Option<&mut GuestMemory> { self.guest_memory.as_mut() }
 
     pub fn resource_cache(&self) -> Option<&ChunkCache> { self.resource_cache.as_ref() }
 
@@ -397,6 +430,7 @@ impl Runtime {
 
     pub fn stop(&mut self) -> Result<(), RuntimeError> {
         self.status.transition(RuntimeState::Stopped)?;
+        self.guest_memory = None;
         self.chunk_tables.clear();
         self.packages.clear();
         self.resource_cache = None;
@@ -535,6 +569,33 @@ mod tests {
         assert_eq!(budget.used_bytes(), 0);
         drop(runtime);
         std::fs::remove_file(path).unwrap();
+    }
+
+    #[test]
+    fn runtime_owns_persistent_guest_memory_and_releases_it_on_stop() {
+        let mut runtime = Runtime::new(RuntimeConfig {
+            memory_budget_bytes: 1024 * 1024,
+            resource_cache_bytes: 128,
+        });
+        runtime.bootstrap().unwrap();
+        let budget = runtime.memory_budget().unwrap().clone();
+        runtime.allocate_guest_memory(0x1000, 4096).unwrap();
+        assert_eq!(budget.used_bytes(), 4096);
+        assert_eq!(runtime.guest_memory().unwrap().base_address(), 0x1000);
+        runtime.guest_memory_mut().unwrap().write(0x1010, b"IXR guest").unwrap();
+        let mut output = [0; 9];
+        runtime.guest_memory().unwrap().read(0x1010, &mut output).unwrap();
+        assert_eq!(&output, b"IXR guest");
+        assert!(matches!(runtime.allocate_guest_memory(0x2000, 1024), Err(RuntimeError::GuestMemoryAlreadyAllocated)));
+        runtime.stop().unwrap();
+        assert_eq!(budget.used_bytes(), 0);
+        assert!(runtime.guest_memory().is_none());
+    }
+
+    #[test]
+    fn runtime_rejects_guest_memory_before_bootstrap() {
+        let mut runtime = Runtime::new(RuntimeConfig::default());
+        assert!(matches!(runtime.allocate_guest_memory(0, 1024), Err(RuntimeError::InvalidTransition { .. })));
     }
 
     #[test]
