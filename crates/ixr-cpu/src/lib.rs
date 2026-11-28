@@ -3121,7 +3121,6 @@ mod tests {
             let output = result.xmm_register(Register::XMM0).unwrap();
             let expected: [u8; 16] = core::array::from_fn(|index| {
                 let lane_start = (index / lane_width) * lane_width;
-                let lane_end = lane_start + lane_width;
                 let mut left_value = 0_u64;
                 let mut right_value = 0_u64;
                 for byte in 0..lane_width {
@@ -3808,7 +3807,7 @@ mod tests {
     }
 
     #[test]
-    fn shifts_support_bounded_guest_memory_and_reject_undefined_count_flags() {
+    fn shifts_support_bounded_guest_memory_and_width_edge_counts() {
         let mut state = CpuState::new();
         assert!(state.set_register(Register::RBX, 0x2701));
         assert!(state.write_memory(0x2701, &0x4000_0000_u32.to_le_bytes()));
@@ -4212,7 +4211,7 @@ mod tests {
         assert!(register_state.set_xmm_register(Register::XMM0, [0x11; 16]));
         // pinsrw xmm0,ecx,2 ; pextrw ecx,xmm0,2 ; ret
         let register_result = execute_x86_64(
-            &[0x66, 0x0F, 0xC4, 0xC1, 0x02, 0x66, 0x0F, 0xC5, 0xC1, 0x02, 0xC3],
+            &[0x66, 0x0F, 0xC4, 0xC1, 0x02, 0x66, 0x0F, 0xC5, 0xC8, 0x02, 0xC3],
             register_state,
             6,
         )
