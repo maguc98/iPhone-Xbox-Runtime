@@ -1,0 +1,26 @@
+# Rust
+/target
+**/target
+# Apple / Xcode
+.DS_Store
+DerivedData/
+*.xcuserstate
+*.xcuserdata/
+*.ipa
+*.dSYM
+# IDE
+.idea/
+.vscode/
+# Build output
+build/
+artifacts/
+logs/
+*.trace
+*.profraw
+# Signing material and secrets
+*.p12
+*.mobileprovision
+*.cer
+*.key
+.env
+.env.*
