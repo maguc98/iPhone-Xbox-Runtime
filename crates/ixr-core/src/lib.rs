@@ -4,7 +4,8 @@
 //! and the resource cache, validates CPU subsystem availability, and leaves the
 //! platform graphics device to the iOS bridge. It is not a game loader.
 
-use ixr_memory::MemoryBudget;
+use ixr_cpu::{execute_x86_64, CpuError, CpuState, DEFAULT_MEMORY_SIZE};
+use ixr_memory::{MemoryBudget, ReserveError};
 use ixr_resource::stream::{PackageReader, StreamError};
 use ixr_resource::ChunkCache;
 use std::fs::File;
@@ -63,6 +64,11 @@ pub enum RuntimeError {
     InvalidTransition { from: RuntimeState, to: RuntimeState },
     GraphicsNotReady,
     ResourceStream(StreamError),
+    Cpu(CpuError),
+    MemoryBudget(ReserveError),
+    GuestProgramTooLarge { bytes: u64, maximum: usize },
+    AllocationFailed { bytes: usize },
+    PackageIndexOutOfBounds { index: usize },
 }
 
 impl core::fmt::Display for RuntimeError {
@@ -72,6 +78,11 @@ impl core::fmt::Display for RuntimeError {
             Self::InvalidTransition { from, to } => write!(f, "invalid runtime transition: {from:?} -> {to:?}"),
             Self::GraphicsNotReady => f.write_str("graphics subsystem is not ready"),
             Self::ResourceStream(error) => write!(f, "resource package error: {error}"),
+            Self::Cpu(error) => write!(f, "guest CPU execution failed: {error}"),
+            Self::MemoryBudget(error) => write!(f, "guest execution exceeds runtime memory budget: {error}"),
+            Self::GuestProgramTooLarge { bytes, maximum } => write!(f, "guest program is {bytes} bytes; maximum is {maximum}"),
+            Self::AllocationFailed { bytes } => write!(f, "could not allocate {bytes} bytes for guest execution"),
+            Self::PackageIndexOutOfBounds { index } => write!(f, "runtime package index {index} does not exist"),
         }
     }
 }
@@ -119,6 +130,19 @@ impl RuntimeStatus {
 
 impl Default for RuntimeStatus {
     fn default() -> Self { Self::new() }
+}
+
+/// Maximum raw guest program size accepted by the current interpreter bridge.
+/// This is a conservative validation cap, not a device-measured performance limit.
+pub const MAX_GUEST_PROGRAM_BYTES: usize = 64 * 1024;
+
+/// Summary returned after a bounded x86-64 guest program reaches RET.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct GuestExecutionReport {
+    pub resource_id: ixr_resource::ResourceId,
+    pub program_bytes: usize,
+    pub final_instruction_pointer: u64,
+    pub rax: u64,
 }
 
 /// Bootstrap-owned state. Platform graphics ownership is added by the iOS layer.
@@ -175,6 +199,65 @@ impl Runtime {
     /// Mutable access to a runtime-owned package reader for bounded chunk reads.
     pub fn package_reader_mut(&mut self, index: usize) -> Option<&mut PackageReader<File>> {
         self.packages.get_mut(index)
+    }
+
+    /// Executes a raw x86-64 validation program stored as one IXRP resource.
+    /// This is a bounded interpreter probe, not a Windows process loader.
+    /// Code and default guest-memory bytes are reserved before allocation.
+    pub fn execute_x86_64_resource(
+        &mut self,
+        package_index: usize,
+        resource_id: ixr_resource::ResourceId,
+        max_steps: usize,
+    ) -> Result<GuestExecutionReport, RuntimeError> {
+        if self.status.state != RuntimeState::Running {
+            return Err(RuntimeError::InvalidTransition {
+                from: self.status.state, to: RuntimeState::Running,
+            });
+        }
+
+        let budget = self.memory_budget.as_ref().ok_or(RuntimeError::InvalidTransition {
+            from: self.status.state, to: RuntimeState::Running,
+        })?.clone();
+        let package = self.packages.get(package_index)
+            .ok_or(RuntimeError::PackageIndexOutOfBounds { index: package_index })?;
+        let entry = package.entry(resource_id).map_err(RuntimeError::ResourceStream)?;
+        if entry.size > MAX_GUEST_PROGRAM_BYTES as u64 {
+            return Err(RuntimeError::GuestProgramTooLarge {
+                bytes: entry.size, maximum: MAX_GUEST_PROGRAM_BYTES,
+            });
+        }
+
+        let program_bytes = usize::try_from(entry.size)
+            .map_err(|_| RuntimeError::GuestProgramTooLarge {
+                bytes: entry.size, maximum: MAX_GUEST_PROGRAM_BYTES,
+            })?;
+        let reserved_bytes = program_bytes.checked_add(DEFAULT_MEMORY_SIZE)
+            .ok_or(RuntimeError::GuestProgramTooLarge {
+                bytes: entry.size, maximum: MAX_GUEST_PROGRAM_BYTES,
+            })?;
+        let _reservation = budget.try_reserve(reserved_bytes)
+            .map_err(RuntimeError::MemoryBudget)?;
+
+        let mut code = Vec::new();
+        code.try_reserve_exact(program_bytes)
+            .map_err(|_| RuntimeError::AllocationFailed { bytes: program_bytes })?;
+        code.resize(program_bytes, 0);
+        self.packages[package_index]
+            .read_range(resource_id, 0, &mut code)
+            .map_err(RuntimeError::ResourceStream)?;
+
+        let state = CpuState::try_new().map_err(RuntimeError::Cpu)?;
+        let state = execute_x86_64(&code, state, max_steps).map_err(RuntimeError::Cpu)?;
+        let report = GuestExecutionReport {
+            resource_id,
+            program_bytes,
+            final_instruction_pointer: state.instruction_pointer(),
+            rax: state.rax(),
+        };
+        drop(state);
+        drop(code);
+        Ok(report)
     }
 
     /// Creates bounded runtime-owned foundations. Failure leaves no partial
@@ -286,7 +369,7 @@ mod tests {
         assert_eq!(status.state, RuntimeState::Created);
     }
 
-    fn temporary_package_file() -> std::path::PathBuf {
+    fn temporary_package_file_with_payload(payload: &[u8]) -> std::path::PathBuf {
         use std::io::Write;
         use std::sync::atomic::{AtomicU64, Ordering};
 
@@ -296,15 +379,16 @@ mod tests {
             std::process::id(),
             NEXT_ID.fetch_add(1, Ordering::Relaxed),
         ));
-        let mut bytes = vec![0u8; 16 + 24 + 4];
+        let payload_offset = 16 + 24;
+        let mut bytes = vec![0u8; payload_offset + payload.len()];
         bytes[0..4].copy_from_slice(b"IXRP");
         bytes[4..6].copy_from_slice(&1u16.to_le_bytes());
         bytes[8..12].copy_from_slice(&1u32.to_le_bytes());
         bytes[12..16].copy_from_slice(&16u32.to_le_bytes());
         bytes[16..24].copy_from_slice(&7u64.to_le_bytes());
-        bytes[24..32].copy_from_slice(&40u64.to_le_bytes());
-        bytes[32..40].copy_from_slice(&4u64.to_le_bytes());
-        bytes[40..44].copy_from_slice(b"data");
+        bytes[24..32].copy_from_slice(&(payload_offset as u64).to_le_bytes());
+        bytes[32..40].copy_from_slice(&(payload.len() as u64).to_le_bytes());
+        bytes[payload_offset..].copy_from_slice(payload);
         let mut file = std::fs::OpenOptions::new()
             .write(true)
             .create_new(true)
@@ -312,6 +396,10 @@ mod tests {
             .unwrap();
         file.write_all(&bytes).unwrap();
         path
+    }
+
+    fn temporary_package_file() -> std::path::PathBuf {
+        temporary_package_file_with_payload(b"data")
     }
 
     #[test]
@@ -357,6 +445,54 @@ mod tests {
         runtime.stop().unwrap();
         assert_eq!(runtime.package_count(), 0);
         assert_eq!(budget.used_bytes(), 0);
+        drop(runtime);
+        std::fs::remove_file(path).unwrap();
+    }
+
+    #[test]
+    fn runtime_executes_x86_64_code_loaded_from_a_package_resource() {
+        // mov eax, 42 ; ret — self-authored interpreter fixture, not game code.
+        let program = [0xB8, 0x2A, 0x00, 0x00, 0x00, 0xC3];
+        let path = temporary_package_file_with_payload(&program);
+        let mut runtime = Runtime::new(RuntimeConfig {
+            memory_budget_bytes: 1024 * 1024, resource_cache_bytes: 128,
+        });
+        runtime.bootstrap().unwrap();
+        let budget = runtime.memory_budget().unwrap().clone();
+        let package_index = runtime.open_package(&path).unwrap();
+        runtime.mark_graphics_ready().unwrap();
+        runtime.start().unwrap();
+
+        let before = budget.used_bytes();
+        let report = runtime.execute_x86_64_resource(
+            package_index, ixr_resource::ResourceId(7), 16,
+        ).unwrap();
+
+        assert_eq!(report.rax, 42);
+        assert_eq!(report.program_bytes, program.len());
+        assert_eq!(report.final_instruction_pointer, program.len() as u64);
+        assert_eq!(budget.used_bytes(), before);
+
+        runtime.stop().unwrap();
+        assert_eq!(budget.used_bytes(), 0);
+        drop(runtime);
+        std::fs::remove_file(path).unwrap();
+    }
+
+    #[test]
+    fn runtime_requires_running_state_before_guest_execution() {
+        let program = [0xB8, 0x2A, 0x00, 0x00, 0x00, 0xC3];
+        let path = temporary_package_file_with_payload(&program);
+        let mut runtime = Runtime::new(RuntimeConfig::default());
+        runtime.bootstrap().unwrap();
+        let package_index = runtime.open_package(&path).unwrap();
+
+        assert!(matches!(
+            runtime.execute_x86_64_resource(package_index, ixr_resource::ResourceId(7), 16),
+            Err(RuntimeError::InvalidTransition { from: RuntimeState::Ready, to: RuntimeState::Running })
+        ));
+
+        runtime.stop().unwrap();
         drop(runtime);
         std::fs::remove_file(path).unwrap();
     }
