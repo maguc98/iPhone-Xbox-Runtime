@@ -2,17 +2,25 @@
 
 **Experimental native iOS ARM64 runtime and compatibility research project.**
 
-IXR explores a native iOS runtime architecture for studying compatibility, resource streaming, memory budgeting, and graphics translation. The initial target device is the **iPhone 12 mini (A14, 4 GB RAM)**.
+IXR explores a native iOS runtime architecture for studying x86-64 execution,
+resource streaming, memory budgeting, and graphics translation. The initial
+target device is the **iPhone 12 mini (A14, 4 GB RAM)**.
 
-> **Status:** Research prototype — the x86-64 interpreter feasibility work and bounded resource pipeline are in progress. This branch adds file-backed IXRP range reads. The project does not run GTA VI, contain game assets, or claim compatibility with any commercial game.
+> **Status:** Research prototype. The repository contains a bounded x86-64
+> interpreter subset, a file-backed IXRP research package reader, memory-budget
+> primitives, and an iOS-native Metal allocation backend with an offscreen
+> triangle-rendering diagnostic path. The Metal path is currently compile-checked
+> by CI only; it has not yet been executed or pixel-verified on an iPhone. The
+> project does not run GTA VI, contain game assets, or claim compatibility with
+> any commercial game.
 
 ## Goals
 
 - Build a native ARM64 runtime foundation for iOS.
 - Audit the open-source VIctory project for reusable, platform-independent components.
 - Separate portable core logic from Windows-specific APIs and graphics backends.
-- Explore a Metal-based rendering backend.
-- Design compressed, chunked resource packages with on-demand loading/decompression.
+- Explore a Metal-based rendering backend, beginning with self-authored test shaders.
+- Design bounded resource packages with on-demand loading and decompression.
 - Establish conservative, measurable memory budgets for small iOS devices.
 - Use self-authored test assets and test programs for early validation.
 
@@ -27,6 +35,16 @@ IXR explores a native iOS runtime architecture for studying compatibility, resou
 - **IXR Platform iOS:** iOS integration and app-facing bridge.
 - **IXR App:** Swift/SwiftUI test shell.
 
+## Current graphics diagnostic
+
+The iOS-only `MetalBackend::render_test_triangle(width, height)` method
+creates an offscreen BGRA8 texture, compiles the repository's self-authored
+`crates/ixr-graphics/shaders/test_triangle.metal`, clears the render target,
+draws a three-vertex interpolated-color triangle and waits for the command
+buffer to complete. This exercises shader compilation, render-pipeline
+creation, render-pass encoding and command submission. It is not an on-screen
+demo and is not considered device-validated until run on Apple GPU hardware.
+
 ## Roadmap
 
 1. **Phase 0 — Audit:** inspect VIctory architecture, dependencies, target/platform assumptions, and license.
@@ -35,19 +53,6 @@ IXR explores a native iOS runtime architecture for studying compatibility, resou
 4. **Phase 3 — Memory:** budgets, telemetry, cache policies, and pressure tests.
 5. **Phase 4 — Graphics:** minimal native Metal rendering and backend abstraction.
 6. **Phase 5 — Integration:** run a self-authored test scene and resource workload on device.
-
-## Repository structure (planned)
-
-```
-docs/        Architecture, audit, roadmap, memory budget
-crates/      Rust workspace modules
-ios/         iOS app shell and integration
-tests/       Unit, integration, resource, memory, rendering tests
-```
-
-## Build and development
-
-The initial work is architecture and compatibility research. Device builds require an Apple toolchain and appropriate signing. CI/build automation will be added after the first workspace skeleton is established.
 
 ## Safety and scope
 
