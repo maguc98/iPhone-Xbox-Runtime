@@ -2712,6 +2712,63 @@ mod tests {
     }
 
     #[test]
+    fn cmpxchg_register_form_writes_source_on_match_and_accumulator_on_mismatch() {
+        let mut success_state = CpuState::new();
+        assert!(success_state.set_register(Register::EAX, 5));
+        assert!(success_state.set_register(Register::EBX, 5));
+        assert!(success_state.set_register(Register::ECX, 9));
+        // cmpxchg ebx,ecx — EAX matches EBX, so EBX receives ECX.
+        let success =
+            execute_x86_64(&[0x0F, 0xB1, 0xCB, 0xC3], success_state, 4).unwrap();
+        assert_eq!(success.register(Register::RBX), Some(9));
+        assert_eq!(success.register(Register::RAX), Some(5));
+        assert!(success.zero);
+        assert!(!success.carry);
+
+        let mut failure_state = CpuState::new();
+        assert!(failure_state.set_register(Register::EAX, 3));
+        assert!(failure_state.set_register(Register::EBX, 5));
+        assert!(failure_state.set_register(Register::ECX, 9));
+        // On mismatch, EBX stays unchanged and EAX receives its old value.
+        let failure =
+            execute_x86_64(&[0x0F, 0xB1, 0xCB, 0xC3], failure_state, 4).unwrap();
+        assert_eq!(failure.register(Register::RBX), Some(5));
+        assert_eq!(failure.register(Register::RAX), Some(5));
+        assert!(!failure.zero);
+        assert!(failure.carry && failure.sign);
+    }
+
+    #[test]
+    fn cmpxchg_memory_form_writes_source_or_returns_old_memory_value() {
+        let mut success_state = CpuState::new();
+        assert!(success_state.set_register(Register::RBX, 0x3301));
+        assert!(success_state.set_register(Register::EAX, 0x1234));
+        assert!(success_state.set_register(Register::ECX, 0xAABB_CCDD));
+        assert!(success_state.write_memory(0x3301, &0x1234_u32.to_le_bytes()));
+        // cmpxchg dword ptr [rbx],ecx
+        let success =
+            execute_x86_64(&[0x0F, 0xB1, 0x0B, 0xC3], success_state, 4).unwrap();
+        assert_eq!(
+            &success.memory()[0x3301..0x3305],
+            &0xAABB_CCDD_u32.to_le_bytes()
+        );
+        assert_eq!(success.register(Register::RAX), Some(0x1234));
+        assert!(success.zero);
+
+        let mut failure_state = CpuState::new();
+        assert!(failure_state.set_register(Register::RBX, 0x3401));
+        assert!(failure_state.set_register(Register::EAX, 4));
+        assert!(failure_state.set_register(Register::ECX, 11));
+        assert!(failure_state.write_memory(0x3401, &9_u32.to_le_bytes()));
+        let failure =
+            execute_x86_64(&[0x0F, 0xB1, 0x0B, 0xC3], failure_state, 4).unwrap();
+        assert_eq!(&failure.memory()[0x3401..0x3405], &9_u32.to_le_bytes());
+        assert_eq!(failure.register(Register::RAX), Some(9));
+        assert!(!failure.zero);
+        assert!(failure.carry);
+    }
+
+    #[test]
     fn xadd_register_form_returns_old_destination_and_updates_add_flags() {
         let mut state = CpuState::new();
         assert!(state.set_register(Register::EAX, 7));
