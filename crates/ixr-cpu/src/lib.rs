@@ -1929,6 +1929,76 @@ mod tests {
     }
 
     #[test]
+    fn unsigned_and_signed_division_update_the_architectural_register_pairs() {
+        // div rcx: RDX:RAX = 100 / 7 => quotient 14, remainder 2.
+        let mut unsigned_state = CpuState::new();
+        assert!(unsigned_state.set_register(Register::RAX, 100));
+        assert!(unsigned_state.set_register(Register::RDX, 0));
+        assert!(unsigned_state.set_register(Register::RCX, 7));
+        let unsigned =
+            execute_x86_64(&[0x48, 0xF7, 0xF1, 0xC3], unsigned_state, 4).unwrap();
+        assert_eq!(unsigned.rax(), 14);
+        assert_eq!(unsigned.register(Register::RDX), Some(2));
+
+        // idiv rcx: sign-extended -100 / 7 => quotient -14, remainder -2.
+        let mut signed_state = CpuState::new();
+        assert!(signed_state.set_register(Register::RAX, (-100_i64) as u64));
+        assert!(signed_state.set_register(Register::RDX, u64::MAX));
+        assert!(signed_state.set_register(Register::RCX, 7));
+        let signed = execute_x86_64(&[0x48, 0xF7, 0xF9, 0xC3], signed_state, 4).unwrap();
+        assert_eq!(signed.rax(), (-14_i64) as u64);
+        assert_eq!(signed.register(Register::RDX), Some((-2_i64) as u64));
+
+        // div bl uses AX as its 16-bit dividend and returns AL/AH.
+        let mut byte_state = CpuState::new();
+        assert!(byte_state.set_register(Register::RAX, 0x1122_3344_5566_01F4));
+        assert!(byte_state.set_register(Register::BL, 7));
+        let byte = execute_x86_64(&[0xF6, 0xF3, 0xC3], byte_state, 4).unwrap();
+        assert_eq!(byte.rax(), 0x1122_3344_5566_0347);
+    }
+
+    #[test]
+    fn division_accepts_bounded_memory_sources() {
+        let mut state = CpuState::new();
+        assert!(state.set_register(Register::EAX, 100));
+        assert!(state.set_register(Register::EDX, 0));
+        assert!(state.set_register(Register::RBX, 0x2A01));
+        assert!(state.write_memory(0x2A01, &7_u32.to_le_bytes()));
+        // div dword ptr [rbx] ; ret
+        let result = execute_x86_64(&[0xF7, 0x33, 0xC3], state, 4).unwrap();
+        assert_eq!(result.register(Register::EAX), Some(14));
+        assert_eq!(result.register(Register::EDX), Some(2));
+    }
+
+    #[test]
+    fn division_reports_zero_divisors_and_unsigned_or_signed_quotient_overflow() {
+        let mut zero_state = CpuState::new();
+        assert!(zero_state.set_register(Register::RCX, 0));
+        assert_eq!(
+            execute_x86_64(&[0x48, 0xF7, 0xF1, 0xC3], zero_state, 4),
+            Err(CpuError::DivideByZero { ip: 0 })
+        );
+
+        // Unsigned 8-bit dividend 256 / 1 does not fit in AL.
+        let mut unsigned_overflow = CpuState::new();
+        assert!(unsigned_overflow.set_register(Register::AX, 0x0100));
+        assert!(unsigned_overflow.set_register(Register::BL, 1));
+        assert!(matches!(
+            execute_x86_64(&[0xF6, 0xF3, 0xC3], unsigned_overflow, 4),
+            Err(CpuError::DivideOverflow { ip: 0 })
+        ));
+
+        // Signed 16-bit dividend -32768 / -1 does not fit in signed AL.
+        let mut signed_overflow = CpuState::new();
+        assert!(signed_overflow.set_register(Register::AX, 0x8000));
+        assert!(signed_overflow.set_register(Register::BL, 0xFF));
+        assert!(matches!(
+            execute_x86_64(&[0xF6, 0xFB, 0xC3], signed_overflow, 4),
+            Err(CpuError::DivideOverflow { ip: 0 })
+        ));
+    }
+
+    #[test]
     fn imul_two_and_three_operand_forms_compute_signed_products_and_overflow() {
         // imul eax,ebx: (-2) * 3 = -6, with no signed overflow.
         let mut two_state = CpuState::new();
