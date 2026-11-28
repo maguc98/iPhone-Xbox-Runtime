@@ -697,6 +697,7 @@ mod tests {
         let package_a = runtime.open_package(&path_a).unwrap();
         let package_b = runtime.open_package(&path_b).unwrap();
         assert_eq!((package_a, package_b), (0, 1));
+        let budget_before_cache = budget.used_bytes();
 
         let mut output_a = [0u8; 4];
         let first_a = runtime.read_resource_range(package_a, ResourceId(7), 0, &mut output_a).unwrap();
@@ -710,7 +711,7 @@ mod tests {
         assert!(!first_b.cache_hit);
         assert!(first_b.cache_inserted);
         assert_eq!(runtime.resource_cache().unwrap().entry_count(), 2);
-        assert_eq!(budget.used_bytes(), 8 + budget.used_bytes().saturating_sub(8));
+        assert_eq!(budget.used_bytes(), budget_before_cache + 8);
 
         output_a.fill(0);
         let second_a = runtime.read_resource_range(package_a, ResourceId(7), 0, &mut output_a).unwrap();
