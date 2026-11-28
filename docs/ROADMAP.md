@@ -6,7 +6,7 @@
 - [x] Inspect representative PE, loader, formats, pipeline, shader, GPU and HLE source entry points.
 - [x] Record portable candidates, Windows-only boundaries, DXIL/D3D12 coupling and iOS gaps.
 - [x] Record code-reuse and third-party attribution constraints.
-- [x] Add an independent PE32+ machine-header inspector in `crates/ixr-image`.
+- [x] Add an independent PE32+ machine-header inspector in crates/ixr-image.
 - [x] Screen initial x86-64 emulator/decoder candidates and record OS-ABI and license boundaries.
 - [x] Confirm the new PE parser and CPU probe pass host tests and iOS target compile checks in CI (run 46129581838 passed).
 - [ ] Complete a full unsafe/build-script/target-API scan before any upstream code reuse.
@@ -60,6 +60,8 @@
 - [x] Define backend-neutral console GPU resource abstractions: buffer/texture descriptors, a backend allocation trait, and shared-budget ownership wrappers.
 - [x] Add an iOS-native Metal backend for MTLDevice, MTLBuffer, 2D/array MTLTexture, MTLCommandQueue and empty command-buffer submission smoke test.
 - [x] Add an offscreen Metal diagnostic scene that clears a BGRA8 target and draws a self-authored three-vertex triangle using a runtime-compiled MSL shader (compile validation only until run on an Apple GPU).
+- [x] Add bounded BGRA8 CPU upload/readback and center-versus-clear-corner pixel validation for the triangle diagnostic (compile validation only until run on an Apple GPU).
+- [ ] Add a native iOS test harness to execute the diagnostic and report sampled pixels on A14 hardware.
 - [ ] Prototype a shader IR-to-MSL/Metal path with self-authored shaders.
 - [ ] Map A14 GPU features and identify missing hardware capabilities.
 - [ ] Measure frame time, memory and sustained thermal behavior.
@@ -77,7 +79,7 @@
 
 ## Phase 5 — Memory Budget & Device Integration
 - [x] Add a cloneable atomic MemoryBudget with live/peak/available counters and RAII reservations.
-- [x] Connect ChunkCache to a shared budget; account for insert, replacement, LRU eviction, clear and explicit evict_to.
+- [x] Connect ChunkCache to a shared budget; account for insert, replacement LRU eviction, clear and explicit evict_to.
 - [ ] Define and measure a configurable device memory ceiling and safety reserve on iPhone 12 mini.
 - [x] Add a budgeted, fixed-capacity decompression workspace for compressed input and decoded output buffers, with overflow/budget/allocation checks and bounded decoder output.
 - [ ] Integrate a concrete codec and stream chunks from PackageReader into the workspace.
