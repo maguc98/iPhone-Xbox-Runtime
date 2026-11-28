@@ -7,13 +7,15 @@
 - [x] Record portable candidates, Windows-only boundaries, DXIL/D3D12 coupling and iOS gaps.
 - [x] Record code-reuse and third-party attribution constraints.
 - [x] Add an independent PE32+ machine-header inspector in `crates/ixr-image`.
-- [ ] Confirm the new PE parser passes host tests and iOS ARM64 compile checks in CI.
+- [x] Screen initial x86-64 emulator/decoder candidates and record OS-ABI and license boundaries.
+- [ ] Confirm the new PE parser and CPU probe pass host tests and iOS target compile checks in CI.
 - [ ] Complete a full unsafe/build-script/target-API scan before any upstream code reuse.
 
 ## Phase 1 — CPU / Runtime Feasibility (highest priority)
-- [ ] Audit candidate x86-64-to-AArch64 interpreter/translator projects and licenses.
+- [x] Add a bounded x86-64 arithmetic interpreter probe using the MIT-licensed iced-x86 decoder.
+- [ ] Audit larger x86-64 interpreter/translator candidates for ISA coverage, OS assumptions and licenses.
 - [ ] Define the minimum guest ISA, Windows x64 ABI, exception, TLS and unwind requirements.
-- [ ] Run a self-authored x86-64 toy instruction fixture against a native reference.
+- [ ] Expand self-authored toy fixtures for register, flags, memory, branches, SIMD and calling conventions.
 - [ ] Verify executable-memory/JIT feasibility under supported iOS signing and entitlement rules.
 - [ ] Measure correctness, speed, memory and thermal behavior on an actual A14 device.
 - [ ] Make a documented go/no-go decision before implementing the full loader.
