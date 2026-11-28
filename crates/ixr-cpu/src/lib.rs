@@ -1126,6 +1126,27 @@ pub fn execute_x86_64(
                 }
                 state.rip = next_ip;
             }
+            Mnemonic::Pshuflw | Mnemonic::Pshufhw
+                if instruction.op0_kind() == OpKind::Register
+                    && instruction.op2_kind() == OpKind::Immediate8 =>
+            {
+                let Some(dst) = xmm_index(instruction.op0_register()) else {
+                    return Err(CpuError::UnsupportedInstruction { ip, mnemonic });
+                };
+                let source = read_xmm_operand(&state, &instruction, ip)?;
+                let control = instruction.immediate8();
+                let mut shuffled = source;
+                let half_start = if mnemonic == Mnemonic::Pshufhw { 8 } else { 0 };
+                for destination_lane in 0..4 {
+                    let source_lane = usize::from((control >> (destination_lane * 2)) & 0x03);
+                    let source_start = half_start + source_lane * 2;
+                    let destination_start = half_start + destination_lane * 2;
+                    shuffled[destination_start..destination_start + 2]
+                        .copy_from_slice(&source[source_start..source_start + 2]);
+                }
+                state.xmm[dst] = shuffled;
+                state.rip = next_ip;
+            }
             Mnemonic::Pshufd
                 if instruction.op0_kind() == OpKind::Register
                     && instruction.op2_kind() == OpKind::Immediate8 =>
