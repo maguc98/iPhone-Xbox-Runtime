@@ -407,10 +407,16 @@ fn condition(state: &CpuState, mnemonic: Mnemonic) -> Option<bool> {
 
 /// Execute a bounded x86-64 subset in a virtual CPU state.
 ///
-/// Supported: 64-bit GPR MOV/ADD/SUB/CMP; 64-bit MOV to/from guest memory
-/// using base/index/displacement addressing; NOP; direct JMP/Jcc; CALL/RET.
+/// Supported subset:
+/// - 64-bit GPR MOV/ADD/SUB/CMP/AND/OR/XOR/TEST, plus LEA
+/// - 64-bit guest-memory MOV with base/index/scale/displacement addressing
+/// - SSE2 XMM MOVDQU, PXOR and PADDQ (128-bit values, unaligned MOVDQU)
+/// - NOP, direct JMP/Jcc, JRCXZ, LOOP/LOOPE/LOOPNE
+/// - CALL/RET, register PUSH/POP and LEAVE using the bounded guest stack
+///
 /// Direct branches must remain inside code. Guest memory addresses are offsets
 /// into CpuState's fixed-size byte vector. No host pointers are dereferenced.
+/// This is still a small validation interpreter, not a complete x86-64 CPU.
 pub fn execute_x86_64(
     code: &[u8],
     mut state: CpuState,
@@ -998,6 +1004,24 @@ mod tests {
         let expected: [u8; 16] = core::array::from_fn(|index| left[index] ^ right[index]);
         assert_eq!(&result.memory()[0x1021..0x1031], &expected);
         assert_eq!(result.xmm_register(Register::XMM0), Some(expected));
+    }
+
+    #[test]
+    fn pxor_accepts_a_128bit_guest_memory_source() {
+        let mut state = CpuState::new();
+        assert!(state.set_register(Register::RBX, 0x3000));
+        assert!(state.write_memory(0x3000, &[0xAA; 16]));
+        assert!(state.write_memory(0x3010, &[0x55; 16]));
+
+        // movdqu xmm0,[rbx] ; pxor xmm0,[rbx+16] ; movdqu [rbx+32],xmm0 ; ret
+        let code = [
+            0xF3, 0x0F, 0x6F, 0x03,
+            0x66, 0x0F, 0xEF, 0x43, 0x10,
+            0xF3, 0x0F, 0x7F, 0x43, 0x20,
+            0xC3,
+        ];
+        let result = execute_x86_64(&code, state, 12).unwrap();
+        assert_eq!(&result.memory()[0x3020..0x3030], &[0xFF; 16]);
     }
 
     #[test]
