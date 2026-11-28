@@ -264,7 +264,7 @@ pub fn parse_pe32_plus(bytes: &[u8]) -> Result<Pe32PlusImage<'_>, PeError> {
 
     let first_section_rva = align_up(size_of_headers, section_alignment)
         .ok_or(PeError::OffsetOverflow)?;
-    let mut sections = Vec::with_capacity(section_count);
+    let mut sections: Vec<PeSection> = Vec::with_capacity(section_count);
     for index in 0..section_count {
         let offset = section_table_offset
             .checked_add(index.checked_mul(SECTION_HEADER_SIZE).ok_or(PeError::OffsetOverflow)?)
