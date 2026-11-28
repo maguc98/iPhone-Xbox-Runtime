@@ -4,10 +4,11 @@
 //! compatibility layer. It implements a small instruction subset entirely in
 //! safe Rust so guest semantics can be tested before selecting a larger engine.
 //!
-//! Implemented: 64-bit GPR MOV/ADD/SUB/CMP, 64-bit memory MOV, NOP, direct
-//! JMP/Jcc, CALL/RET and GPR PUSH/POP. Calls and stack operations use RSP
-//! in bounded guest memory. SIMD, full ISA coverage, Windows ABI, exceptions,
-//! and generated ARM64 code are not implemented.
+//! Implemented: 64-bit GPR MOV/ADD/SUB/CMP and logic, bounded 64-bit memory,
+//! basic SSE2 XMM operations (MOVDQU/PXOR/PADDQ), NOP, branches, CALL/RET,
+//! PUSH/POP and LEAVE. Calls and stack operations use RSP in bounded guest
+//! memory. Full ISA coverage, AVX/AVX2, Windows ABI, exceptions, and generated
+//! ARM64 code are not implemented.
 
 #![forbid(unsafe_code)]
 
@@ -50,6 +51,7 @@ impl std::error::Error for CpuError {}
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct CpuState {
     gpr: [u64; GPR_COUNT],
+    xmm: [[u8; 16]; 16],
     rip: u64,
     zero: bool,
     carry: bool,
@@ -64,6 +66,7 @@ impl Default for CpuState {
     fn default() -> Self {
         let mut state = Self {
             gpr: [0; GPR_COUNT],
+            xmm: [[0; 16]; 16],
             rip: 0,
             zero: false,
             carry: false,
@@ -101,6 +104,18 @@ impl CpuState {
 
     pub fn rax(&self) -> u64 {
         self.gpr[0]
+    }
+
+    pub fn xmm_register(&self, register: Register) -> Option<[u8; 16]> {
+        xmm_index(register).map(|index| self.xmm[index])
+    }
+
+    pub fn set_xmm_register(&mut self, register: Register, value: [u8; 16]) -> bool {
+        let Some(index) = xmm_index(register) else {
+            return false;
+        };
+        self.xmm[index] = value;
+        true
     }
 
     pub fn memory(&self) -> &[u8] {
@@ -142,6 +157,28 @@ fn register_index(register: Register) -> Option<usize> {
         Register::R13 => 13,
         Register::R14 => 14,
         Register::R15 => 15,
+        _ => return None,
+    })
+}
+
+fn xmm_index(register: Register) -> Option<usize> {
+    Some(match register {
+        Register::XMM0 => 0,
+        Register::XMM1 => 1,
+        Register::XMM2 => 2,
+        Register::XMM3 => 3,
+        Register::XMM4 => 4,
+        Register::XMM5 => 5,
+        Register::XMM6 => 6,
+        Register::XMM7 => 7,
+        Register::XMM8 => 8,
+        Register::XMM9 => 9,
+        Register::XMM10 => 10,
+        Register::XMM11 => 11,
+        Register::XMM12 => 12,
+        Register::XMM13 => 13,
+        Register::XMM14 => 14,
+        Register::XMM15 => 15,
         _ => return None,
     })
 }
@@ -244,6 +281,60 @@ fn store_u64(
     Ok(())
 }
 
+fn load_xmm_memory(
+    state: &CpuState,
+    ip: u64,
+    address: u64,
+) -> Result<[u8; 16], CpuError> {
+    let range = memory_range(state, ip, address, 16)?;
+    let mut value = [0_u8; 16];
+    value.copy_from_slice(&state.memory[range]);
+    Ok(value)
+}
+
+fn store_xmm_memory(
+    state: &mut CpuState,
+    ip: u64,
+    address: u64,
+    value: &[u8; 16],
+) -> Result<(), CpuError> {
+    let range = memory_range(state, ip, address, 16)?;
+    state.memory[range].copy_from_slice(value);
+    Ok(())
+}
+
+fn read_xmm_operand(
+    state: &CpuState,
+    instruction: &iced_x86::Instruction,
+    ip: u64,
+) -> Result<[u8; 16], CpuError> {
+    match instruction.op_kind(1) {
+        OpKind::Register => {
+            let Some(index) = xmm_index(instruction.op_register(1)) else {
+                return Err(CpuError::UnsupportedInstruction {
+                    ip,
+                    mnemonic: instruction.mnemonic(),
+                });
+            };
+            Ok(state.xmm[index])
+        }
+        OpKind::Memory => {
+            if instruction.memory_size() != iced_x86::MemorySize::UInt128 {
+                return Err(CpuError::UnsupportedInstruction {
+                    ip,
+                    mnemonic: instruction.mnemonic(),
+                });
+            }
+            let address = memory_address(state, instruction, ip)?;
+            load_xmm_memory(state, ip, address)
+        }
+        _ => Err(CpuError::UnsupportedInstruction {
+            ip,
+            mnemonic: instruction.mnemonic(),
+        }),
+    }
+}
+
 fn push_u64(state: &mut CpuState, ip: u64, value: u64) -> Result<(), CpuError> {
     let rsp = state.gpr[4];
     let new_rsp = rsp.checked_sub(8).ok_or(CpuError::MemoryOutOfBounds {
@@ -342,6 +433,74 @@ pub fn execute_x86_64(
         let mnemonic = instruction.mnemonic();
 
         match mnemonic {
+            Mnemonic::Movdqu
+                if instruction.op0_kind() == OpKind::Register
+                    && instruction.op1_kind() == OpKind::Register
+                    && xmm_index(instruction.op0_register()).is_some() =>
+            {
+                let dst = xmm_index(instruction.op0_register()).expect("checked XMM destination");
+                state.xmm[dst] = read_xmm_operand(&state, &instruction, ip)?;
+                state.rip = next_ip;
+            }
+            Mnemonic::Movdqu
+                if instruction.op0_kind() == OpKind::Register
+                    && instruction.op1_kind() == OpKind::Memory =>
+            {
+                if instruction.memory_size() != iced_x86::MemorySize::UInt128 {
+                    return Err(CpuError::UnsupportedInstruction { ip, mnemonic });
+                }
+                let Some(dst) = xmm_index(instruction.op0_register()) else {
+                    return Err(CpuError::UnsupportedInstruction { ip, mnemonic });
+                };
+                let address = memory_address(&state, &instruction, ip)?;
+                state.xmm[dst] = load_xmm_memory(&state, ip, address)?;
+                state.rip = next_ip;
+            }
+            Mnemonic::Movdqu
+                if instruction.op0_kind() == OpKind::Memory
+                    && instruction.op1_kind() == OpKind::Register =>
+            {
+                if instruction.memory_size() != iced_x86::MemorySize::UInt128 {
+                    return Err(CpuError::UnsupportedInstruction { ip, mnemonic });
+                }
+                let Some(src) = xmm_index(instruction.op1_register()) else {
+                    return Err(CpuError::UnsupportedInstruction { ip, mnemonic });
+                };
+                let address = memory_address(&state, &instruction, ip)?;
+                let value = state.xmm[src];
+                store_xmm_memory(&mut state, ip, address, &value)?;
+                state.rip = next_ip;
+            }
+            Mnemonic::Pxor | Mnemonic::Paddq
+                if instruction.op0_kind() == OpKind::Register =>
+            {
+                let Some(dst) = xmm_index(instruction.op0_register()) else {
+                    return Err(CpuError::UnsupportedInstruction { ip, mnemonic });
+                };
+                let rhs = read_xmm_operand(&state, &instruction, ip)?;
+                if mnemonic == Mnemonic::Pxor {
+                    for (lhs_byte, rhs_byte) in state.xmm[dst].iter_mut().zip(rhs) {
+                        *lhs_byte ^= rhs_byte;
+                    }
+                } else {
+                    for lane in 0..2 {
+                        let start = lane * 8;
+                        let lhs = u64::from_le_bytes(
+                            state.xmm[dst][start..start + 8]
+                                .try_into()
+                                .expect("fixed qword lane"),
+                        );
+                        let rhs = u64::from_le_bytes(
+                            rhs[start..start + 8]
+                                .try_into()
+                                .expect("fixed qword lane"),
+                        );
+                        state.xmm[dst][start..start + 8]
+                            .copy_from_slice(&lhs.wrapping_add(rhs).to_le_bytes());
+                    }
+                }
+                state.rip = next_ip;
+            }
             Mnemonic::Lea
                 if instruction.op0_kind() == OpKind::Register
                     && instruction.op1_kind() == OpKind::Memory =>
@@ -815,6 +974,60 @@ mod tests {
             execute_x86_64(&code, CpuState::new(), 16),
             Err(CpuError::MemoryOutOfBounds { address: 0xFFFF, size: 8, .. })
         ));
+    }
+
+    #[test]
+    fn movdqu_and_pxor_support_unaligned_guest_memory() {
+        let mut state = CpuState::new();
+        assert!(state.set_register(Register::RBX, 0x1001));
+        let left: [u8; 16] = core::array::from_fn(|index| index as u8);
+        let right = [0xF0_u8; 16];
+        assert!(state.write_memory(0x1001, &left));
+        assert!(state.write_memory(0x1011, &right));
+
+        // movdqu xmm0,[rbx] ; movdqu xmm1,[rbx+16] ; pxor xmm0,xmm1
+        // movdqu [rbx+32],xmm0 ; ret
+        let code = [
+            0xF3, 0x0F, 0x6F, 0x03,
+            0xF3, 0x0F, 0x6F, 0x4B, 0x10,
+            0x66, 0x0F, 0xEF, 0xC1,
+            0xF3, 0x0F, 0x7F, 0x43, 0x20,
+            0xC3,
+        ];
+        let result = execute_x86_64(&code, state, 16).unwrap();
+        let expected: [u8; 16] = core::array::from_fn(|index| left[index] ^ right[index]);
+        assert_eq!(&result.memory()[0x1021..0x1031], &expected);
+        assert_eq!(result.xmm_register(Register::XMM0), Some(expected));
+    }
+
+    #[test]
+    fn paddq_adds_two_independent_64bit_lanes() {
+        let mut state = CpuState::new();
+        assert!(state.set_register(Register::RBX, 0x2000));
+        let lhs = [u64::MAX, 3_u64];
+        let rhs = [2_u64, 5_u64];
+        let mut left_bytes = [0_u8; 16];
+        let mut right_bytes = [0_u8; 16];
+        left_bytes[..8].copy_from_slice(&lhs[0].to_le_bytes());
+        left_bytes[8..].copy_from_slice(&lhs[1].to_le_bytes());
+        right_bytes[..8].copy_from_slice(&rhs[0].to_le_bytes());
+        right_bytes[8..].copy_from_slice(&rhs[1].to_le_bytes());
+        assert!(state.write_memory(0x2000, &left_bytes));
+        assert!(state.write_memory(0x2010, &right_bytes));
+
+        // movdqu xmm0,[rbx] ; movdqu xmm1,[rbx+16] ; paddq xmm0,xmm1
+        // movdqu [rbx+32],xmm0 ; ret
+        let code = [
+            0xF3, 0x0F, 0x6F, 0x03,
+            0xF3, 0x0F, 0x6F, 0x4B, 0x10,
+            0x66, 0x0F, 0xD4, 0xC1,
+            0xF3, 0x0F, 0x7F, 0x43, 0x20,
+            0xC3,
+        ];
+        let result = execute_x86_64(&code, state, 16).unwrap();
+        let out = &result.memory()[0x2020..0x2030];
+        assert_eq!(u64::from_le_bytes(out[..8].try_into().unwrap()), 1);
+        assert_eq!(u64::from_le_bytes(out[8..].try_into().unwrap()), 8);
     }
 
     #[test]
