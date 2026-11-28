@@ -847,7 +847,10 @@ pub fn execute_x86_64(
                 write_gpr_register(&mut state, instruction.op0_register(), value);
                 state.rip = next_ip;
             }
-            Mnemonic::Mov if instruction.op0_kind() == OpKind::Memory => {
+            Mnemonic::Mov
+                if instruction.op0_kind() == OpKind::Memory
+                    && instruction.op1_kind() != OpKind::Register =>
+            {
                 let size = instruction.memory_size().size() as usize;
                 if !matches!(size, 1 | 2 | 4 | 8) {
                     return Err(CpuError::UnsupportedInstruction { ip, mnemonic });
@@ -1772,6 +1775,48 @@ mod tests {
         // TEST must not modify the memory operand and this value has nonzero
         // overlap with EAX, so ZF remains clear.
         assert!(!result.zero);
+    }
+
+    #[test]
+    fn mov_immediate_stores_8_16_32_and_sign_extended_64bit_values() {
+        let mut state = CpuState::new();
+        assert!(state.set_register(Register::RBX, 0x2901));
+        assert!(state.write_memory(0x2901, &[0; 16]));
+
+        // mov byte [rbx],0xAB
+        // mov word [rbx+2],0x1234
+        // mov dword [rbx+4],0x12345678
+        // mov qword [rbx+8],-1 (sign-extended imm32)
+        let code = [
+            0xC6, 0x03, 0xAB,
+            0x66, 0xC7, 0x43, 0x02, 0x34, 0x12,
+            0xC7, 0x43, 0x04, 0x78, 0x56, 0x34, 0x12,
+            0x48, 0xC7, 0x43, 0x08, 0xFF, 0xFF, 0xFF, 0xFF,
+            0xC3,
+        ];
+        let result = execute_x86_64(&code, state, 12).unwrap();
+        assert_eq!(result.memory()[0x2901], 0xAB);
+        assert_eq!(&result.memory()[0x2903..0x2905], &[0x34, 0x12]);
+        assert_eq!(&result.memory()[0x2905..0x2909], &[0x78, 0x56, 0x34, 0x12]);
+        assert_eq!(&result.memory()[0x2909..0x2911], &[0xFF; 8]);
+    }
+
+    #[test]
+    fn push_immediate_sign_extends_and_shares_the_virtual_stack() {
+        let state = CpuState::new();
+        let original_rsp = state.register(Register::RSP).unwrap();
+        // push imm8 -1 ; push imm32 0x12345678 ; pop rax ; pop rbx ; ret
+        let code = [
+            0x6A, 0xFF,
+            0x68, 0x78, 0x56, 0x34, 0x12,
+            0x58,
+            0x5B,
+            0xC3,
+        ];
+        let result = execute_x86_64(&code, state, 8).unwrap();
+        assert_eq!(result.register(Register::RAX), Some(0x1234_5678));
+        assert_eq!(result.register(Register::RBX), Some(u64::MAX));
+        assert_eq!(result.register(Register::RSP), Some(original_rsp));
     }
 
     #[test]
