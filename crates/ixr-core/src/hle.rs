@@ -320,7 +320,7 @@ mod tests {
         );
     }
     fn return_rcx(state: &mut CpuState) -> Result<u64, CpuError> {
-        Ok(state.register(iced_x86::Register::RCX).unwrap_or(0))
+        Ok(state.windows_x64_integer_argument(0).unwrap_or(0))
     }
 
     #[test]
