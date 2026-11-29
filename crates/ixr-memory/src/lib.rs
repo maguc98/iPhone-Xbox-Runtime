@@ -259,6 +259,18 @@ impl GuestAddressSpace {
         })
     }
 
+    /// Unmaps one region only when both its base and size match exactly.
+    /// Dropping the returned allocation releases its shared-budget reservation.
+    pub fn unmap_region(&mut self, base_address: u64, size: usize) -> bool {
+        let Some(index) = self.regions.iter().position(|region| {
+            region.base_address() == base_address && region.size() == size
+        }) else {
+            return false;
+        };
+        drop(self.regions.remove(index));
+        true
+    }
+
     /// True when the proposed virtual range intersects any mapped region.
     pub fn overlaps(&self, base_address: u64, size: usize) -> bool {
         let Some(end) = base_address.checked_add(size as u64) else { return true; };
@@ -357,6 +369,26 @@ mod guest_memory_tests {
         ));
         drop(space);
         assert_eq!(budget.used_bytes(), 0);
+    }
+
+    #[test]
+    fn unmapping_exact_region_releases_only_that_region_budget() {
+        let budget = MemoryBudget::new(128);
+        let mut space = GuestAddressSpace::new();
+        space.map_region(&budget, 0x1000, 32).unwrap();
+        space.map_region(&budget, 0x7000, 64).unwrap();
+        assert_eq!(budget.used_bytes(), 96);
+
+        assert!(!space.unmap_region(0x1000, 31));
+        assert_eq!(budget.used_bytes(), 96);
+        assert!(space.unmap_region(0x1000, 32));
+        assert_eq!(budget.used_bytes(), 64);
+        assert_eq!(space.region_count(), 1);
+        assert!(space.contains(0x7000, 64));
+
+        assert!(space.unmap_region(0x7000, 64));
+        assert_eq!(budget.used_bytes(), 0);
+        assert!(space.is_empty());
     }
 
     #[test]
