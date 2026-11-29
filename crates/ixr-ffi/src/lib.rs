@@ -1650,6 +1650,102 @@ mod persistent_runtime_tests {
     }
 
     #[test]
+    fn x86_execution_ffi_runs_a_package_resource_end_to_end() {
+        use std::ffi::CString;
+        use std::io::Write;
+        use std::sync::atomic::{AtomicU64, Ordering};
+
+        static NEXT_ID: AtomicU64 = AtomicU64::new(0);
+        let path = std::env::temp_dir().join(format!(
+            "ixr-ffi-x86-execution-{}-{}.ixrp",
+            std::process::id(),
+            NEXT_ID.fetch_add(1, Ordering::Relaxed),
+        ));
+
+        // Self-authored x86-64 fixture: mov eax, 42; ret.
+        let program: [u8; 6] = [0xB8, 0x2A, 0x00, 0x00, 0x00, 0xC3];
+        let payload_offset = 16 + 24;
+        let mut package = vec![0_u8; payload_offset + program.len()];
+        package[0..4].copy_from_slice(b"IXRP");
+        package[4..6].copy_from_slice(&1_u16.to_le_bytes());
+        package[8..12].copy_from_slice(&1_u32.to_le_bytes());
+        package[12..16].copy_from_slice(&16_u32.to_le_bytes());
+        package[16..24].copy_from_slice(&7_u64.to_le_bytes());
+        package[24..32].copy_from_slice(&(payload_offset as u64).to_le_bytes());
+        package[32..40].copy_from_slice(&(program.len() as u64).to_le_bytes());
+        package[payload_offset..].copy_from_slice(&program);
+
+        let mut file = std::fs::OpenOptions::new()
+            .write(true)
+            .create_new(true)
+            .open(&path)
+            .unwrap();
+        file.write_all(&package).unwrap();
+        drop(file);
+
+        let handle = ixr_runtime_create();
+        assert!(!handle.is_null());
+        // The host has no Metal device, so initialise the core Runtime directly
+        // and mark the platform-independent lifecycle gate for this interpreter test.
+        let controller = unsafe { &mut *handle };
+        controller.runtime.bootstrap().unwrap();
+        controller.runtime.mark_graphics_ready().unwrap();
+        controller.runtime.start().unwrap();
+
+        let path_c = CString::new(path.to_str().unwrap()).unwrap();
+        let mut package_index = u32::MAX;
+        let mut message = [0_i8; 512];
+        assert_eq!(
+            ixr_runtime_open_package(
+                handle,
+                path_c.as_ptr(),
+                &mut package_index,
+                message.as_mut_ptr(),
+                message.len(),
+            ),
+            0,
+        );
+        assert_eq!(package_index, 0);
+
+        let mut rax = 0_u64;
+        let mut rip = 0_u64;
+        let mut bytes = 0_usize;
+        assert_eq!(
+            ixr_runtime_execute_x86_64_resource(
+                handle,
+                package_index,
+                7,
+                16,
+                &mut rax,
+                &mut rip,
+                &mut bytes,
+                message.as_mut_ptr(),
+                message.len(),
+            ),
+            0,
+        );
+        assert_eq!(rax, 42);
+        assert_eq!(rip, 6);
+        assert_eq!(bytes, program.len());
+        let execution_message = unsafe { CStr::from_ptr(message.as_ptr()) }
+            .to_str().unwrap();
+        assert!(execution_message.contains("X86_64 INTERPRETER PASS"));
+        assert!(execution_message.contains("execution=native-Rust-interpreter"));
+
+        let mut stop_message = [0_i8; 256];
+        assert_eq!(
+            ixr_runtime_stop(handle, stop_message.as_mut_ptr(), stop_message.len()),
+            0,
+        );
+        let stop_report = unsafe { CStr::from_ptr(stop_message.as_ptr()) }
+            .to_str().unwrap();
+        assert!(stop_report.contains("budget_after_stop=0"));
+
+        ixr_runtime_destroy(handle);
+        std::fs::remove_file(path).unwrap();
+    }
+
+    #[test]
     fn persistent_runtime_functions_reject_null_handles() {
         let mut buffer = [0_i8; 64];
         assert_eq!(ixr_runtime_start(ptr::null_mut(), buffer.as_mut_ptr(), buffer.len()), 2);
