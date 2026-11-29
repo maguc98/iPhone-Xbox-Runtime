@@ -74,6 +74,28 @@ The runtime can own file-backed IXRP package readers and charge index metadata t
 
 The CPU probe can also execute a small raw x86-64 program stored as one IXRP resource while Runtime is running. It caps code at 64 KiB, reserves code and guest-memory bytes before allocation, and returns a compact register report. This is an interpreter fixture path, not a Windows process loader or commercial-game runtime.
 
+## Experimental PE32+ and HLE probe
+
+The Runtime can map an AMD64 PE32+ image, resolve named and ordinal imports
+through a bounded HLE registry, populate the guest IAT with executable shim
+addresses, and dispatch x86-64 indirect calls through registered host handlers.
+The current end-to-end tests use self-authored PE fixtures only.
+
+A deliberately small deterministic `kernel32.dll` baseline is available:
+- `GetCurrentProcessId` and `GetCurrentThreadId` return virtual IDs (1).
+- `GetCurrentProcess` and `GetCurrentThread` return the Windows pseudo-handles (-1 and -2).
+- `IsDebuggerPresent` returns FALSE.
+- `GetCurrentProcessorNumber` returns virtual processor 0.
+
+These handlers model only one virtual process, its initial thread, and one
+virtual processor. They are not backed by host process/thread handles and do
+not provide process creation, thread scheduling, TLS, or debugger services.
+The Runtime still lacks a broad Windows API surface such as virtual-memory
+allocation APIs, file I/O, registry, synchronization, and the NT process
+environment. Unregistered imports fail explicitly rather than being silently
+stubbed. This prototype does not establish compatibility with GTA VI or any
+other commercial executable.
+
 ## Current graphics diagnostic
 
 The iOS-only MetalBackend can render the self-authored
