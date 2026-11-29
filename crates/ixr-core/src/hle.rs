@@ -30,7 +30,7 @@ impl std::error::Error for HleRegistryError {}
 pub struct HleRegistry { entries: BTreeMap<(String, HleImportKey), HleApiId> }
 
 impl HleRegistry {
-    pub fn new() -> Self { Self::default() }
+    pub const fn new() -> Self { Self { entries: BTreeMap::new() } }
 
     pub fn normalize_module_name(input: &[u8]) -> Result<String, HleRegistryError> {
         if input.is_empty() || input.len() > MAX_HLE_MODULE_NAME_BYTES
