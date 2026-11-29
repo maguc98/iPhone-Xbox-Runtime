@@ -179,6 +179,47 @@ impl Rpf9RegionMap {
 mod tests {
     use super::*;
 
+    #[test]
+    fn region_map_marks_only_header_and_opaque_remainder() {
+        let map = Rpf9RegionMap::from_file_size(4096).unwrap();
+        assert_eq!(map.file_size, 4096);
+        assert_eq!(map.header.kind, Rpf9RegionKind::FixedHeader);
+        assert_eq!(map.header.offset, 0);
+        assert_eq!(map.header.length, 64);
+        assert_eq!(map.header.end_offset(), Some(64));
+
+        let remainder = map.opaque_remainder.unwrap();
+        assert_eq!(remainder.kind, Rpf9RegionKind::OpaqueRemainder);
+        assert_eq!(remainder.offset, 64);
+        assert_eq!(remainder.length, 4032);
+        assert_eq!(remainder.end_offset(), Some(4096));
+    }
+
+    #[test]
+    fn region_map_has_no_zero_length_remainder_for_header_only_file() {
+        let map = Rpf9RegionMap::from_file_size(64).unwrap();
+        assert_eq!(map.opaque_remainder, None);
+    }
+
+    #[test]
+    fn region_map_rejects_files_smaller_than_fixed_header() {
+        assert_eq!(
+            Rpf9RegionMap::from_file_size(63),
+            Err(Rpf9RegionMapError::FileSmallerThanHeader { file_size: 63 })
+        );
+    }
+
+    #[test]
+    fn region_end_offset_is_checked_for_overflow() {
+        let region = Rpf9Region {
+            kind: Rpf9RegionKind::OpaqueRemainder,
+            offset: u64::MAX,
+            length: 1,
+        };
+        assert_eq!(region.end_offset(), None);
+    }
+
+
     fn fixture() -> [u8; RPF9_HEADER_SIZE] {
         let mut bytes = [0u8; RPF9_HEADER_SIZE];
         bytes[..4].copy_from_slice(&RPF9_MAGIC);
