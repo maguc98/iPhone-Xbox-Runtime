@@ -719,11 +719,11 @@ struct ProbeView: View {
         package.append(contentsOf: program)
 
         let packageURL = FileManager.default.temporaryDirectory
-            .appendingPathComponent("ixr-x86-probe-\\(UUID().uuidString).ixrp")
+            .appendingPathComponent("ixr-x86-probe-\(UUID().uuidString).ixrp")
         do {
             try package.write(to: packageURL, options: .atomic)
         } catch {
-            report = "Could not create x86-64 execution fixture: \\(error)"
+            report = "Could not create x86-64 execution fixture: \(error)"
             return
         }
 
@@ -746,7 +746,7 @@ struct ProbeView: View {
                 }
             }
 
-            var lines = ["Package open status: \\(openStatus)", String(cString: message)]
+            var lines = ["Package open status: \(openStatus)", String(cString: message)]
             var executeStatus: Int32 = 2
             var resultRAX: UInt64 = 0
             var resultRIP: UInt64 = 0
@@ -774,9 +774,9 @@ struct ProbeView: View {
                 }
             }
 
-            lines.append("Interpreter status: \\(executeStatus)")
+            lines.append("Interpreter status: \(executeStatus)")
             lines.append(String(cString: message))
-            lines.append("Result: RAX=\\(resultRAX) | RIP=\\(resultRIP) | program_bytes=\\(resultBytes)")
+            lines.append("Result: RAX=\(resultRAX) | RIP=\(resultRIP) | program_bytes=\(resultBytes)")
             lines.append("Expected: RAX=42 | RIP=6 | program_bytes=6")
             lines.append("Fixture provenance: SELF-AUTHORED TEST PROGRAM")
             lines.append("GTA VI code executed: NO")
@@ -788,7 +788,7 @@ struct ProbeView: View {
                 && resultRIP == UInt64(program.count)
                 && resultBytes == program.count
             DispatchQueue.main.async {
-                report = lines.joined(separator: "\\n")
+                report = lines.joined(separator: "\n")
                 cpuInterpreterProbeCompleted = passed
                 running = false
             }
