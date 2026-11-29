@@ -1121,9 +1121,9 @@ fn execute_x86_64_inner(
     mut state: &mut CpuState,
     max_steps: usize,
 ) -> Result<(), CpuError> {
-    let (code_base, code_length) = match code_source {
+    let (code_base, code_length) = match &code_source {
         CodeSource::Slice(code) => (0, code.len()),
-        CodeSource::Mapped { base, length } => (base, length),
+        CodeSource::Mapped { base, length } => (*base, *length),
     };
     let code_end = code_base.checked_add(code_length as u64)
         .ok_or(CpuError::InvalidBranchTarget { ip: code_base, target: u64::MAX })?;
