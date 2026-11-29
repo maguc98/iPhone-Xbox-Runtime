@@ -15,9 +15,11 @@
 #![forbid(unsafe_code)]
 
 use iced_x86::{Decoder, DecoderOptions, Mnemonic, OpKind, Register};
+use ixr_memory::{GuestMemory, GuestMemoryError, MemoryBudget};
 
 const GPR_COUNT: usize = 16;
 pub const DEFAULT_MEMORY_SIZE: usize = 64 * 1024;
+pub const GUEST_MEMORY_PAGE_SIZE: usize = 4 * 1024;
 pub const WINDOWS_X64_REGISTER_ARGUMENT_COUNT: usize = 4;
 pub const WINDOWS_X64_SHADOW_SPACE_SIZE: usize = 32;
 pub const WINDOWS_X64_STACK_ARGUMENT_OFFSET: usize = 8 + WINDOWS_X64_SHADOW_SPACE_SIZE;
@@ -34,6 +36,8 @@ pub enum CpuError {
     DivideByZero { ip: u64 },
     DivideOverflow { ip: u64 },
     MemoryAllocationFailed { requested_bytes: usize },
+    InvalidMemorySize { requested_bytes: usize },
+    GuestMemory(GuestMemoryError),
     CallFrameTooLarge { argument_count: usize },
 }
 
@@ -58,6 +62,8 @@ impl std::fmt::Display for CpuError {
             Self::DivideByZero { ip } => write!(f, "x86 division by zero at {ip:#x}"),
             Self::DivideOverflow { ip } => write!(f, "x86 division quotient overflow at {ip:#x}"),
             Self::MemoryAllocationFailed { requested_bytes } => write!(f, "could not allocate {requested_bytes} bytes for x86 guest memory"),
+            Self::InvalidMemorySize { requested_bytes } => write!(f, "x86 guest memory size {requested_bytes} must be a non-zero multiple of 4096 bytes"),
+            Self::GuestMemory(error) => write!(f, "x86 guest memory allocation failed: {error}"),
             Self::CallFrameTooLarge { argument_count } => write!(f, "Windows x64 call frame for {argument_count} arguments does not fit guest memory"),
         }
     }
@@ -65,7 +71,7 @@ impl std::fmt::Display for CpuError {
 
 impl std::error::Error for CpuError {}
 
-#[derive(Debug, Clone, PartialEq, Eq)]
+#[derive(Debug)]
 pub struct CpuState {
     gpr: [u64; GPR_COUNT],
     xmm: [[u8; 16]; 16],
@@ -76,7 +82,7 @@ pub struct CpuState {
     overflow: bool,
     parity: bool,
     call_depth: usize,
-    memory: Vec<u8>,
+    memory: GuestMemory,
 }
 
 impl Default for CpuState {
@@ -86,15 +92,26 @@ impl Default for CpuState {
 }
 
 impl CpuState {
-    /// Fallibly creates a bounded interpreter state with its default guest memory.
+    /// Fallibly creates an interpreter state with the default 64 KiB guest region.
+    /// A private budget keeps standalone interpreter use safely bounded.
     pub fn try_new() -> Result<Self, CpuError> {
-        let mut memory = Vec::new();
-        memory
-            .try_reserve_exact(DEFAULT_MEMORY_SIZE)
-            .map_err(|_| CpuError::MemoryAllocationFailed {
-                requested_bytes: DEFAULT_MEMORY_SIZE,
-            })?;
-        memory.resize(DEFAULT_MEMORY_SIZE, 0);
+        Self::try_new_with_memory_size(DEFAULT_MEMORY_SIZE)
+    }
+
+    /// Creates an interpreter state with a caller-selected, page-aligned region.
+    /// The allocation is owned by GuestMemory and charged to the supplied shared
+    /// runtime budget before any backing bytes are allocated.
+    pub fn try_new_with_budget(
+        budget: &MemoryBudget,
+        memory_size: usize,
+    ) -> Result<Self, CpuError> {
+        if memory_size == 0 || memory_size % GUEST_MEMORY_PAGE_SIZE != 0 {
+            return Err(CpuError::InvalidMemorySize {
+                requested_bytes: memory_size,
+            });
+        }
+        let memory = GuestMemory::try_new(budget, 0, memory_size)
+            .map_err(CpuError::GuestMemory)?;
 
         let mut state = Self {
             gpr: [0; GPR_COUNT],
@@ -108,8 +125,14 @@ impl CpuState {
             call_depth: 0,
             memory,
         };
-        state.gpr[4] = DEFAULT_MEMORY_SIZE as u64;
+        state.gpr[4] = memory_size as u64;
         Ok(state)
+    }
+
+    /// Creates a standalone guest region of the requested size with its own budget.
+    pub fn try_new_with_memory_size(memory_size: usize) -> Result<Self, CpuError> {
+        let budget = MemoryBudget::new(memory_size);
+        Self::try_new_with_budget(&budget, memory_size)
     }
 
     pub fn new() -> Self {
@@ -154,7 +177,11 @@ impl CpuState {
     }
 
     pub fn memory(&self) -> &[u8] {
-        &self.memory
+        self.memory.as_slice()
+    }
+
+    pub fn memory_size(&self) -> usize {
+        self.memory.size()
     }
 
     /// Writes bytes into virtual guest memory. The address is an offset in
@@ -166,11 +193,7 @@ impl CpuState {
         let Some(end) = start.checked_add(bytes.len()) else {
             return false;
         };
-        let Some(destination) = self.memory.get_mut(start..end) else {
-            return false;
-        };
-        destination.copy_from_slice(bytes);
-        true
+        self.memory.write(address, bytes).is_ok()
     }
 
     /// Prepares an interpreter entry as a Windows x64 function call.
@@ -195,25 +218,25 @@ impl CpuState {
         let frame_bytes = WINDOWS_X64_STACK_ARGUMENT_OFFSET
             .checked_add(stack_argument_bytes)
             .ok_or(CpuError::CallFrameTooLarge { argument_count: arguments.len() })?;
-        let maximum_rsp = self.memory.len().checked_sub(frame_bytes)
+        let maximum_rsp = self.memory.size().checked_sub(frame_bytes)
             .ok_or(CpuError::CallFrameTooLarge { argument_count: arguments.len() })?;
         let alignment_adjustment = (maximum_rsp % 16 + 8) % 16;
         let rsp = maximum_rsp.checked_sub(alignment_adjustment)
             .ok_or(CpuError::CallFrameTooLarge { argument_count: arguments.len() })?;
         let frame_end = rsp.checked_add(frame_bytes)
             .ok_or(CpuError::CallFrameTooLarge { argument_count: arguments.len() })?;
-        if frame_end > self.memory.len() {
+        if frame_end > self.memory.size() {
             return Err(CpuError::CallFrameTooLarge { argument_count: arguments.len() });
         }
 
-        self.memory[rsp..rsp + 8].copy_from_slice(&return_ip.to_le_bytes());
+        self.memory.as_mut_slice()[rsp..rsp + 8].copy_from_slice(&return_ip.to_le_bytes());
         let shadow_start = rsp + 8;
         let shadow_end = shadow_start + WINDOWS_X64_SHADOW_SPACE_SIZE;
-        self.memory[shadow_start..shadow_end].fill(0);
+        self.memory.as_mut_slice()[shadow_start..shadow_end].fill(0);
 
         for (index, argument) in arguments.iter().skip(WINDOWS_X64_REGISTER_ARGUMENT_COUNT).enumerate() {
             let start = rsp + WINDOWS_X64_STACK_ARGUMENT_OFFSET + index * 8;
-            self.memory[start..start + 8].copy_from_slice(&argument.to_le_bytes());
+            self.memory.as_mut_slice()[start..start + 8].copy_from_slice(&argument.to_le_bytes());
         }
 
         for (index, register) in [Register::RCX, Register::RDX, Register::R8, Register::R9].iter().enumerate() {
@@ -566,7 +589,7 @@ fn memory_range(
         address,
         size,
     })?;
-    if end > state.memory.len() {
+    if end > state.memory.size() {
         return Err(CpuError::MemoryOutOfBounds { ip, address, size });
     }
     Ok(start..end)
@@ -574,7 +597,7 @@ fn memory_range(
 
 fn load_u64(state: &CpuState, ip: u64, address: u64) -> Result<u64, CpuError> {
     let range = memory_range(state, ip, address, 8)?;
-    let bytes: [u8; 8] = state.memory[range]
+    let bytes: [u8; 8] = state.memory.as_slice()[range]
         .try_into()
         .expect("validated eight-byte guest memory range");
     Ok(u64::from_le_bytes(bytes))
