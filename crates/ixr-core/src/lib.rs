@@ -4,12 +4,12 @@
 //! and the resource cache, validates CPU subsystem availability, and leaves the
 //! platform graphics device to the iOS bridge. It is not a game loader.
 
-use ixr_cpu::{execute_x86_64, CpuError, CpuState, DEFAULT_MEMORY_SIZE};
+use ixr_cpu::{execute_x86_64_in_place, CpuError, CpuState};
 use ixr_loader::{
     pe::{parse_pe32_plus, Pe32PlusImage, PeDataDirectory, PeError, PeImportError, PeMapError},
     read_cached_range_scoped, read_decoded_range_cached_scoped, CachedDecodeError, CachedRead, DecodedRangeRead,
 };
-use ixr_memory::{GuestMemory, GuestMemoryError, MemoryBudget, ReserveError};
+use ixr_memory::{GuestAddressSpace, GuestMemoryError, MemoryBudget, ReserveError};
 use ixr_resource::chunks::{ChunkDescriptor, ChunkTable, ChunkTableError};
 use ixr_resource::decompression::{DecompressionWorkspace, WorkspaceError};
 use ixr_resource::stream::{PackageReader, StreamError};
@@ -19,6 +19,10 @@ use std::fs::File;
 use std::path::Path;
 
 const MAX_RUNTIME_V2_CHUNK_TABLES: usize = 32;
+const DEFAULT_GUEST_DATA_BASE: u64 = 0;
+const DEFAULT_GUEST_DATA_SIZE: usize = 1024 * 1024;
+const DEFAULT_GUEST_STACK_BASE: u64 = 0x7000_0000;
+const DEFAULT_GUEST_STACK_SIZE: usize = 1024 * 1024;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum RuntimeState {
@@ -219,7 +223,7 @@ pub struct Runtime {
     packages_v2: Vec<PackageReaderV2<File>>,
     chunk_tables: Vec<RuntimeChunkTable>,
     chunk_tables_v2: Vec<RuntimeChunkTableV2>,
-    guest_memory: Option<GuestMemory>,
+    guest_memory: Option<GuestAddressSpace>,
 }
 
 impl Runtime {
@@ -255,20 +259,23 @@ impl Runtime {
                 from: self.status.state, to: RuntimeState::Ready,
             });
         }
-        if self.guest_memory.is_some() {
+        if self.guest_memory.as_ref().is_some_and(|space| !space.is_empty()) {
             return Err(RuntimeError::GuestMemoryAlreadyAllocated);
         }
         let budget = self.memory_budget.as_ref().ok_or(RuntimeError::InvalidTransition {
             from: self.status.state, to: RuntimeState::Ready,
         })?;
-        let memory = GuestMemory::try_new(budget, base_address, size)
-            .map_err(RuntimeError::GuestMemory)?;
-        self.guest_memory = Some(memory);
+        let mut space = self.guest_memory.take().unwrap_or_else(GuestAddressSpace::new);
+        if let Err(error) = space.map_region(budget, base_address, size) {
+            self.guest_memory = Some(space);
+            return Err(RuntimeError::GuestMemory(error));
+        }
+        self.guest_memory = Some(space);
         Ok(())
     }
 
-    pub fn guest_memory(&self) -> Option<&GuestMemory> { self.guest_memory.as_ref() }
-    pub fn guest_memory_mut(&mut self) -> Option<&mut GuestMemory> { self.guest_memory.as_mut() }
+    pub fn guest_memory(&self) -> Option<&GuestAddressSpace> { self.guest_memory.as_ref() }
+    pub fn guest_memory_mut(&mut self) -> Option<&mut GuestAddressSpace> { self.guest_memory.as_mut() }
 
     /// Validates and maps one AMD64 PE32+ image at its preferred ImageBase.
     pub fn load_pe32_plus(&mut self, bytes: &[u8]) -> Result<Pe32PlusLoadReport, RuntimeError> {
@@ -308,7 +315,9 @@ impl Runtime {
             .map_err(RuntimeError::PeImports)?.len();
         self.allocate_guest_memory(load_base, image_size)?;
 
-        let mapping_result = match self.guest_memory.as_mut() {
+        let mapping_result = match self.guest_memory.as_mut()
+            .and_then(|space| space.region_mut(load_base, image_size))
+        {
             Some(memory) => image.map_into_at(memory).map_err(RuntimeError::PeMapping),
             None => Err(RuntimeError::GuestMemoryAlreadyAllocated),
         };
@@ -597,11 +606,7 @@ impl Runtime {
             .map_err(|_| RuntimeError::GuestProgramTooLarge {
                 bytes: entry.size, maximum: MAX_GUEST_PROGRAM_BYTES,
             })?;
-        let reserved_bytes = program_bytes.checked_add(DEFAULT_MEMORY_SIZE)
-            .ok_or(RuntimeError::GuestProgramTooLarge {
-                bytes: entry.size, maximum: MAX_GUEST_PROGRAM_BYTES,
-            })?;
-        let _reservation = budget.try_reserve(reserved_bytes)
+        let _code_reservation = budget.try_reserve(program_bytes)
             .map_err(RuntimeError::MemoryBudget)?;
 
         let mut code = Vec::new();
@@ -612,15 +617,40 @@ impl Runtime {
             .read_range(resource_id, 0, &mut code)
             .map_err(RuntimeError::ResourceStream)?;
 
-        let state = CpuState::try_new().map_err(RuntimeError::Cpu)?;
-        let state = execute_x86_64(&code, state, max_steps).map_err(RuntimeError::Cpu)?;
+        // Runtime retains mapped guest regions between executions. The initial
+        // data and stack mappings are deliberately bounded and separately
+        // budget-reserved; future image/heap mappings can share this same space.
+        let mut address_space = self.guest_memory.take().unwrap_or_else(GuestAddressSpace::new);
+        if !address_space.contains(DEFAULT_GUEST_DATA_BASE, DEFAULT_GUEST_DATA_SIZE) {
+            if let Err(error) = address_space.map_region(
+                &budget, DEFAULT_GUEST_DATA_BASE, DEFAULT_GUEST_DATA_SIZE,
+            ) {
+                self.guest_memory = Some(address_space);
+                return Err(RuntimeError::GuestMemory(error));
+            }
+        }
+        if !address_space.contains(DEFAULT_GUEST_STACK_BASE, DEFAULT_GUEST_STACK_SIZE) {
+            if let Err(error) = address_space.map_region(
+                &budget, DEFAULT_GUEST_STACK_BASE, DEFAULT_GUEST_STACK_SIZE,
+            ) {
+                self.guest_memory = Some(address_space);
+                return Err(RuntimeError::GuestMemory(error));
+            }
+        }
+        let stack_top = DEFAULT_GUEST_STACK_BASE + DEFAULT_GUEST_STACK_SIZE as u64;
+        let mut state = match CpuState::try_with_address_space(address_space, stack_top) {
+            Ok(state) => state,
+            Err(error) => return Err(RuntimeError::Cpu(error)),
+        };
+        let execution = execute_x86_64_in_place(&code, &mut state, max_steps);
         let report = GuestExecutionReport {
             resource_id,
             program_bytes,
             final_instruction_pointer: state.instruction_pointer(),
             rax: state.rax(),
         };
-        drop(state);
+        self.guest_memory = Some(state.into_address_space());
+        execution.map_err(RuntimeError::Cpu)?;
         drop(code);
         Ok(report)
     }
@@ -1270,7 +1300,15 @@ mod tests {
         assert_eq!(report.rax, 42);
         assert_eq!(report.program_bytes, program.len());
         assert_eq!(report.final_instruction_pointer, program.len() as u64);
-        assert_eq!(budget.used_bytes(), before);
+        let after_first_execution = budget.used_bytes();
+        assert!(after_first_execution > before, "Runtime should retain its mapped data and stack regions");
+        assert_eq!(runtime.guest_memory().unwrap().region_count(), 2);
+
+        let second = runtime.execute_x86_64_resource(
+            package_index, ixr_resource::ResourceId(7), 16,
+        ).unwrap();
+        assert_eq!(second.rax, 42);
+        assert_eq!(budget.used_bytes(), after_first_execution, "repeated execution should reuse mapped guest regions");
 
         runtime.stop().unwrap();
         assert_eq!(budget.used_bytes(), 0);
