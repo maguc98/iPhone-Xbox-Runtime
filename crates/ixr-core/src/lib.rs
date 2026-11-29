@@ -475,11 +475,11 @@ impl Runtime {
         self.hle_shims = shims;
         self.hle_functions = functions;
         for definition in definitions.iter() {
-            let guest_address = SHIM_BASE + FIRST_SHIM_OFFSET
-                + self.hle_registry.resolve_name(b"kernel32.dll", definition.name)
-                    .map_err(RuntimeError::HleRegistry)?
-                    .map(|api_id| self.hle_shims.resolve(api_id).unwrap_or(0))
-                    .unwrap_or(0);
+            let guest_address = self.hle_registry
+                .resolve_name(b"kernel32.dll", definition.name)
+                .map_err(RuntimeError::HleRegistry)?
+                .and_then(|api_id| self.hle_shims.resolve(api_id))
+                .unwrap_or(0);
             if guest_address != 0 {
                 self.hle_virtual_memory.register_kernel32_export(
                     definition.name,
