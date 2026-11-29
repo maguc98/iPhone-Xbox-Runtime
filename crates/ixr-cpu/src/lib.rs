@@ -173,6 +173,12 @@ impl CpuState {
         read_gpr_register(self, register)
     }
 
+    /// Returns one of the four integer/pointer arguments in the Windows x64
+    /// calling convention: RCX, RDX, R8, R9. Other indices return None.
+    pub fn windows_x64_integer_argument(&self, index: usize) -> Option<u64> {
+        self.gpr.get([1, 2, 8, 9].get(index).copied()?).copied()
+    }
+
     /// Writes a general-purpose register using x86-64 alias semantics.
     ///
     /// In particular, writing EAX clears the upper half of RAX, while writing
