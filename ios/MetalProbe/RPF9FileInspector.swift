@@ -84,36 +84,43 @@ enum RPF9FileInspector {
             }
         }
 
-        var headerOffset: UInt64 = 0
-        var headerLength: UInt64 = 0
-        var remainderOffset: UInt64 = 0
-        var remainderLength: UInt64 = 0
-        var regionMessage = [CChar](repeating: 0, count: 512)
-        let regionStatus = regionMessage.withUnsafeMutableBufferPointer { messageBuffer in
-            withUnsafeMutablePointer(to: &headerOffset) { headerOffsetPointer in
-                withUnsafeMutablePointer(to: &headerLength) { headerLengthPointer in
-                    withUnsafeMutablePointer(to: &remainderOffset) { remainderOffsetPointer in
-                        withUnsafeMutablePointer(to: &remainderLength) { remainderLengthPointer in
-                            ixr_rpf9_inspect_regions(
-                                fileSize,
-                                headerOffsetPointer,
-                                headerLengthPointer,
-                                remainderOffsetPointer,
-                                remainderLengthPointer,
-                                messageBuffer.baseAddress!,
-                                messageBuffer.count
-                            )
+        let regionStatus: Int32
+        let regionSummary: String
+
+        if status == 0 {
+            var headerOffset: UInt64 = 0
+            var headerLength: UInt64 = 0
+            var remainderOffset: UInt64 = 0
+            var remainderLength: UInt64 = 0
+            var regionMessage = [CChar](repeating: 0, count: 512)
+            regionStatus = regionMessage.withUnsafeMutableBufferPointer { messageBuffer in
+                withUnsafeMutablePointer(to: &headerOffset) { headerOffsetPointer in
+                    withUnsafeMutablePointer(to: &headerLength) { headerLengthPointer in
+                        withUnsafeMutablePointer(to: &remainderOffset) { remainderOffsetPointer in
+                            withUnsafeMutablePointer(to: &remainderLength) { remainderLengthPointer in
+                                ixr_rpf9_inspect_regions(
+                                    fileSize,
+                                    headerOffsetPointer,
+                                    headerLengthPointer,
+                                    remainderOffsetPointer,
+                                    remainderLengthPointer,
+                                    messageBuffer.baseAddress!,
+                                    messageBuffer.count
+                                )
+                            }
                         }
                     }
                 }
             }
+            regionSummary = String(cString: regionMessage)
+                + " | header_offset=\(headerOffset)"
+                + " | header_length=\(headerLength)"
+                + " | opaque_offset=\(remainderOffset)"
+                + " | opaque_length=\(remainderLength)"
+        } else {
+            regionStatus = -1
+            regionSummary = "NOT RUN | header validation did not pass; no RPF9 region inventory was produced."
         }
-        let regionText = String(cString: regionMessage)
-        let regionSummary = regionText
-            + " | header_offset=\\(headerOffset)"
-            + " | header_length=\\(headerLength)"
-            + " | opaque_offset=\\(remainderOffset)"
-            + " | opaque_length=\\(remainderLength)"
 
         return RPF9FileInspection(
             fileName: fileName,
@@ -191,6 +198,13 @@ struct RPF9FileInspectorHost<Content: View>: View {
                 .navigationTitle("RPF9 Header")
                 .navigationBarTitleDisplayMode(.inline)
                 .toolbar {
+                    ToolbarItem(placement: .navigationBarLeading) {
+                        if let currentReport = report {
+                            ShareLink(item: currentReport) {
+                                Label("导出报告", systemImage: "square.and.arrow.up")
+                            }
+                        }
+                    }
                     ToolbarItem(placement: .confirmationAction) {
                         Button("完成") { report = nil }
                     }
