@@ -3,7 +3,12 @@
 
 use core::ffi::{c_char, CStr};
 use core::{ptr, slice};
-use ixr_core::{Runtime, RuntimeConfig};
+use ixr_core::{hle::HleApiId, Runtime, RuntimeConfig, RuntimeState};
+
+const HLE_SHIM_BASE: u64 = 0x6000_0000;
+const HLE_SHIM_PAGE_SIZE: usize = ixr_memory::GUEST_PAGE_SIZE;
+const HLE_SHIM_MAX_PAGES: u64 = 32;
+const HLE_SHIM_MAX_CODE_BYTES: usize = 512;
 
 #[cfg(target_os = "ios")]
 use ixr_graphics::{
@@ -409,6 +414,7 @@ struct RuntimeGpuProbeResources {
 /// not a game execution engine.
 pub struct IXRRuntimeHandle {
     runtime: Runtime,
+    next_hle_shim_base: u64,
     #[cfg(target_os = "ios")]
     graphics: Option<GraphicsDevice<MetalBackend>>,
     #[cfg(target_os = "ios")]
@@ -419,6 +425,7 @@ pub struct IXRRuntimeHandle {
 pub extern "C" fn ixr_runtime_create() -> *mut IXRRuntimeHandle {
     Box::into_raw(Box::new(IXRRuntimeHandle {
         runtime: Runtime::new(RuntimeConfig::conservative_mobile()),
+        next_hle_shim_base: HLE_SHIM_BASE,
         #[cfg(target_os = "ios")]
         graphics: None,
         #[cfg(target_os = "ios")]
@@ -495,6 +502,7 @@ pub extern "C" fn ixr_runtime_stop(handle: *mut IXRRuntimeHandle, message_out: *
             write_message(message_out, message_capacity, &format!("Runtime stop failed: {error}")); return 2;
         }
     }
+    controller.next_hle_shim_base = HLE_SHIM_BASE;
     let budget_after_stop = budget_snapshot.as_ref().map_or(0, |budget| budget.used_bytes());
     write_message(
         message_out,
@@ -515,6 +523,197 @@ pub extern "C" fn ixr_runtime_status(handle: *const IXRRuntimeHandle, message_ou
     let status = controller.runtime.status();
     let report = format!("state={:?} | memory={} | resources={} | cpu={} | graphics={}", status.state, status.memory_ready, status.resources_ready, status.cpu_ready, status.graphics_ready);
     write_message(message_out, message_capacity, &report);
+    0
+}
+
+/// Registers a PE named import with the Runtime-owned HLE registry.
+/// module_name and import_name are byte spans; the registry enforces ASCII,
+/// length, NUL, duplicate, and module-path constraints.
+#[unsafe(no_mangle)]
+pub extern "C" fn ixr_runtime_hle_register_name(
+    handle: *mut IXRRuntimeHandle,
+    module_name: *const u8,
+    module_name_len: usize,
+    import_name: *const u8,
+    import_name_len: usize,
+    api_id: u32,
+    message_out: *mut c_char,
+    message_capacity: usize,
+) -> i32 {
+    if handle.is_null() || module_name.is_null() || import_name.is_null()
+        || module_name_len == 0 || import_name_len == 0
+        || module_name_len > ixr_core::hle::MAX_HLE_MODULE_NAME_BYTES
+        || import_name_len > ixr_core::hle::MAX_HLE_SYMBOL_NAME_BYTES
+    {
+        write_message(message_out, message_capacity, "HLE named import registration received invalid pointers or lengths");
+        return 2;
+    }
+    let controller = unsafe { &mut *handle };
+    if !matches!(controller.runtime.status().state, RuntimeState::Ready | RuntimeState::Running) {
+        write_message(message_out, message_capacity, "HLE imports can only be registered while Runtime is Ready or Running");
+        return 2;
+    }
+
+    // SAFETY: the C caller must provide readable spans of the stated lengths.
+    let module = unsafe { slice::from_raw_parts(module_name, module_name_len) };
+    let symbol = unsafe { slice::from_raw_parts(import_name, import_name_len) };
+    match controller.runtime.hle_registry_mut()
+        .register_name(module, symbol, HleApiId(api_id))
+    {
+        Ok(()) => {
+            write_message(message_out, message_capacity, &format!(
+                "HLE NAMED IMPORT REGISTERED | api_id={} | module_bytes={} | symbol_bytes={}",
+                api_id, module_name_len, import_name_len
+            ));
+            0
+        }
+        Err(error) => {
+            write_message(message_out, message_capacity, &format!("HLE named import registration failed: {error}"));
+            2
+        }
+    }
+}
+
+/// Registers a PE ordinal import with the Runtime-owned HLE registry.
+#[unsafe(no_mangle)]
+pub extern "C" fn ixr_runtime_hle_register_ordinal(
+    handle: *mut IXRRuntimeHandle,
+    module_name: *const u8,
+    module_name_len: usize,
+    ordinal: u16,
+    api_id: u32,
+    message_out: *mut c_char,
+    message_capacity: usize,
+) -> i32 {
+    if handle.is_null() || module_name.is_null() || module_name_len == 0
+        || module_name_len > ixr_core::hle::MAX_HLE_MODULE_NAME_BYTES
+    {
+        write_message(message_out, message_capacity, "HLE ordinal import registration received an invalid pointer or length");
+        return 2;
+    }
+    let controller = unsafe { &mut *handle };
+    if !matches!(controller.runtime.status().state, RuntimeState::Ready | RuntimeState::Running) {
+        write_message(message_out, message_capacity, "HLE imports can only be registered while Runtime is Ready or Running");
+        return 2;
+    }
+
+    // SAFETY: the C caller must provide a readable module-name span.
+    let module = unsafe { slice::from_raw_parts(module_name, module_name_len) };
+    match controller.runtime.hle_registry_mut()
+        .register_ordinal(module, ordinal, HleApiId(api_id))
+    {
+        Ok(()) => {
+            write_message(message_out, message_capacity, &format!(
+                "HLE ORDINAL IMPORT REGISTERED | api_id={} | ordinal={} | module_bytes={}",
+                api_id, ordinal, module_name_len
+            ));
+            0
+        }
+        Err(error) => {
+            write_message(message_out, message_capacity, &format!("HLE ordinal import registration failed: {error}"));
+            2
+        }
+    }
+}
+
+/// Installs a small guest shim in its own bounded executable page and maps the
+/// supplied HLE API ID to its guest address. Code is copied before returning;
+/// the page transitions from RW to RX and is never RWX.
+#[unsafe(no_mangle)]
+pub extern "C" fn ixr_runtime_hle_install_shim(
+    handle: *mut IXRRuntimeHandle,
+    api_id: u32,
+    code: *const u8,
+    code_len: usize,
+    guest_address_out: *mut u64,
+    message_out: *mut c_char,
+    message_capacity: usize,
+) -> i32 {
+    if handle.is_null() || code.is_null() || guest_address_out.is_null()
+        || code_len == 0 || code_len > HLE_SHIM_MAX_CODE_BYTES
+    {
+        write_message(message_out, message_capacity, "HLE shim installation requires a Runtime handle, code, output address, and 1..=512 code bytes");
+        return 2;
+    }
+    let controller = unsafe { &mut *handle };
+    if !matches!(controller.runtime.status().state, RuntimeState::Ready | RuntimeState::Running) {
+        write_message(message_out, message_capacity, "HLE shims can only be installed while Runtime is Ready or Running");
+        return 2;
+    }
+    if controller.runtime.hle_shims().resolve(HleApiId(api_id)).is_some() {
+        write_message(message_out, message_capacity, "HLE shim API ID is already registered");
+        return 2;
+    }
+
+    let page_index = controller.next_hle_shim_base
+        .checked_sub(HLE_SHIM_BASE)
+        .map(|offset| offset / HLE_SHIM_PAGE_SIZE as u64);
+    if page_index.is_none_or(|index| index >= HLE_SHIM_MAX_PAGES) {
+        write_message(message_out, message_capacity, "HLE shim page limit reached");
+        return 2;
+    }
+    let guest_address = controller.next_hle_shim_base;
+    let Some(budget) = controller.runtime.memory_budget().cloned() else {
+        write_message(message_out, message_capacity, "Runtime memory budget is unavailable; bootstrap Runtime first");
+        return 2;
+    };
+
+    if controller.runtime.guest_memory().is_none() {
+        if let Err(error) = controller.runtime.allocate_guest_memory(guest_address, HLE_SHIM_PAGE_SIZE) {
+            write_message(message_out, message_capacity, &format!("HLE shim page allocation failed: {error}"));
+            return 2;
+        }
+    } else {
+        let Some(memory) = controller.runtime.guest_memory_mut() else {
+            write_message(message_out, message_capacity, "Runtime guest address space is unavailable");
+            return 2;
+        };
+        if memory.overlaps(guest_address, HLE_SHIM_PAGE_SIZE) {
+            write_message(message_out, message_capacity, "HLE shim guest address overlaps an existing mapping");
+            return 2;
+        }
+        if let Err(error) = memory.map_region(&budget, guest_address, HLE_SHIM_PAGE_SIZE) {
+            write_message(message_out, message_capacity, &format!("HLE shim page allocation failed: {error}"));
+            return 2;
+        }
+    }
+
+    // SAFETY: the C caller must provide code_len readable bytes.
+    let shim_bytes = unsafe { slice::from_raw_parts(code, code_len) };
+    if let Err(error) = controller.runtime.guest_memory_mut()
+        .expect("HLE shim page has just been allocated")
+        .write(guest_address, shim_bytes)
+    {
+        let _ = controller.runtime.guest_memory_mut()
+            .expect("HLE shim page remains allocated")
+            .unmap_region(guest_address, HLE_SHIM_PAGE_SIZE);
+        write_message(message_out, message_capacity, &format!("HLE shim code write failed: {error}"));
+        return 2;
+    }
+    if let Err(error) = controller.runtime.guest_memory_mut()
+        .expect("HLE shim page has just been allocated")
+        .protect_range(guest_address, HLE_SHIM_PAGE_SIZE, ixr_memory::GuestPageProtection::READ_EXECUTE)
+    {
+        let _ = controller.runtime.guest_memory_mut()
+            .expect("HLE shim page remains allocated")
+            .unmap_region(guest_address, HLE_SHIM_PAGE_SIZE);
+        write_message(message_out, message_capacity, &format!("HLE shim RX protection failed: {error}"));
+        return 2;
+    }
+    if let Err(error) = controller.runtime.register_hle_shim(HleApiId(api_id), guest_address) {
+        let _ = controller.runtime.guest_memory_mut()
+            .expect("HLE shim page remains allocated")
+            .unmap_region(guest_address, HLE_SHIM_PAGE_SIZE);
+        write_message(message_out, message_capacity, &format!("HLE shim registration failed: {error}"));
+        return 2;
+    }
+
+    controller.next_hle_shim_base = guest_address + HLE_SHIM_PAGE_SIZE as u64;
+    unsafe { ptr::write(guest_address_out, guest_address); }
+    write_message(message_out, message_capacity, &format!(
+        "HLE SHIM INSTALLED | api_id={} | guest_address={:#x} | code_bytes={} | protection=RX",
+        api_id, guest_address, code_len
+    ));
     0
 }
 
@@ -638,9 +837,9 @@ pub extern "C" fn ixr_runtime_execute_x86_64_resource(
 /// Opens a file-backed IXRP v2 package through the persistent Runtime.
 /// The v2 package embeds per-resource IXCT chunk tables in its package data.
 /// Executes a caller-supplied AMD64 PE32+ image through the Runtime's
-/// mapped guest address space and bounded x86-64 interpreter.
-/// The caller must provide a readable image buffer; all result pointers must
-/// reference writable storage. Imports are not resolved.
+/// mapped guest address space and bounded x86-64 interpreter. All imports
+/// must be registered and mapped to guest shims before this call; missing
+/// imports fail closed before guest entry-point execution.
 #[unsafe(no_mangle)]
 pub extern "C" fn ixr_runtime_execute_pe32_plus_image(
     handle: *mut IXRRuntimeHandle,
@@ -693,7 +892,7 @@ pub extern "C" fn ixr_runtime_execute_pe32_plus_image(
                 message_out,
                 message_capacity,
                 &format!(
-                    "PE32+ ENTRY EXECUTION PASS | image_base={:#x} | mapped_base={:#x} | entry_point={:#x} | executable_bytes={} | final_rip={:#x} | rax={} | import_modules={} | imports=NOT_RESOLVED | max_steps={} | execution=native-Rust-interpreter | GTA_VI=NO",
+                    "PE32+ ENTRY EXECUTION PASS | image_base={:#x} | mapped_base={:#x} | entry_point={:#x} | executable_bytes={} | final_rip={:#x} | rax={} | import_modules={} | imports=HLE_RESOLVED | max_steps={} | execution=native-Rust-interpreter | GTA_VI=NO",
                     result.load.image_base,
                     result.load.mapped_base,
                     result.entry_point,
