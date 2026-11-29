@@ -130,9 +130,13 @@
 - [x] Verify Phase 10.7 loader-level IAT resolution with CI Run #522: Rust host tests, iOS ARM64 and simulator builds, SwiftUI Metal Probe builds, and unsigned device IPA packaging all passed.
 - [x] Add a Runtime-owned, bounded HLE import metadata registry (DLL normalization, named and ordinal keys, duplicate/capacity checks). This records API IDs only; it does not execute host APIs or install guest shims.
 - [ ] Expose controlled HLE registration through the iOS C ABI and integrate the registry with PE import resolution.
-- [x] Install a deterministic 17-entry kernel32 baseline with executable guest shims and host handlers for process/thread identity, virtual memory, system information, last-error state, and a narrow process-parameter API subset.
+- [x] Install a deterministic 20-entry kernel32 baseline with executable guest shims and host handlers for process/thread identity, virtual memory, system information, last-error state, and a narrow process-parameter API subset.
 - [x] Implement guest-owned UTF-16 command-line storage through GetCommandLineW and bounded environment-block ownership through GetEnvironmentStringsW / FreeEnvironmentStringsW.
 - [x] Implement case-insensitive GetEnvironmentVariableW lookup, size queries, UTF-16 output, and Win32 error reporting for insufficient buffers and missing variables; validate buffer ownership and freeing with synthetic guest-memory tests.
+- [x] Add virtual GetModuleHandleW and GetModuleFileNameW support for the main PE image and one synthetic kernel32 module handle.
+- [x] Add named GetProcAddress resolution for exports registered in the Runtime kernel32 HLE shim table; connect the mapped PE base into the virtual process state.
+- [x] Verify dynamic GetProcAddress → returned guest shim → GetCommandLineW end-to-end using a self-authored PE fixture.
+- [ ] Add actual DLL image mapping, module lists, LoadLibrary, forwarded/ordinal exports, and PE export-directory parsing; current module handles are virtual identifiers only.
 - [ ] Implement configurable process startup parameters, PEB/TEB structures, loader data, TLS, and module enumeration; the current environment is fixed and does not emulate PEB/TEB.
 - [ ] Expand kernel32/ntdll file, synchronization, heap, exception, and loader APIs based on verified target import traces.
 - [ ] Implement actual Windows API behavior behind HLE shims and connect x86-64 CALL dispatch to those shims. IAT address patching alone is not API emulation.
