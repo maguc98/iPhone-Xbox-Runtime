@@ -144,6 +144,67 @@ impl HleShimTable {
 /// the API's integer/pointer result; the dispatcher performs the guest RET.
 pub type HleApiFunction = fn(&mut CpuState) -> Result<u64, CpuError>;
 
+/// Stable IDs for the first deterministic kernel32 API subset.
+pub const API_GET_CURRENT_PROCESS_ID: HleApiId = HleApiId(0x1000);
+pub const API_GET_CURRENT_THREAD_ID: HleApiId = HleApiId(0x1001);
+pub const API_GET_CURRENT_PROCESS: HleApiId = HleApiId(0x1002);
+pub const API_GET_CURRENT_THREAD: HleApiId = HleApiId(0x1003);
+pub const API_IS_DEBUGGER_PRESENT: HleApiId = HleApiId(0x1004);
+pub const API_GET_CURRENT_PROCESSOR_NUMBER: HleApiId = HleApiId(0x1005);
+
+/// One named export and its host implementation for a built-in HLE module.
+#[derive(Clone, Copy)]
+pub struct HleApiDefinition {
+    pub name: &'static [u8],
+    pub api_id: HleApiId,
+    pub function: HleApiFunction,
+}
+
+fn api_get_current_process_id(_: &mut CpuState) -> Result<u64, CpuError> { Ok(1) }
+fn api_get_current_thread_id(_: &mut CpuState) -> Result<u64, CpuError> { Ok(1) }
+fn api_get_current_process(_: &mut CpuState) -> Result<u64, CpuError> { Ok(u64::MAX) }
+fn api_get_current_thread(_: &mut CpuState) -> Result<u64, CpuError> { Ok(u64::MAX - 1) }
+fn api_is_debugger_present(_: &mut CpuState) -> Result<u64, CpuError> { Ok(0) }
+fn api_get_current_processor_number(_: &mut CpuState) -> Result<u64, CpuError> { Ok(0) }
+
+/// Minimal, deterministic kernel32 surface for a single virtual process and
+/// its initial thread. These APIs do not imply support for process creation,
+/// multi-threading, debugger services, or real host process handles.
+pub const fn kernel32_baseline_api_definitions() -> [HleApiDefinition; 6] {
+    [
+        HleApiDefinition {
+            name: b"GetCurrentProcessId",
+            api_id: API_GET_CURRENT_PROCESS_ID,
+            function: api_get_current_process_id,
+        },
+        HleApiDefinition {
+            name: b"GetCurrentThreadId",
+            api_id: API_GET_CURRENT_THREAD_ID,
+            function: api_get_current_thread_id,
+        },
+        HleApiDefinition {
+            name: b"GetCurrentProcess",
+            api_id: API_GET_CURRENT_PROCESS,
+            function: api_get_current_process,
+        },
+        HleApiDefinition {
+            name: b"GetCurrentThread",
+            api_id: API_GET_CURRENT_THREAD,
+            function: api_get_current_thread,
+        },
+        HleApiDefinition {
+            name: b"IsDebuggerPresent",
+            api_id: API_IS_DEBUGGER_PRESENT,
+            function: api_is_debugger_present,
+        },
+        HleApiDefinition {
+            name: b"GetCurrentProcessorNumber",
+            api_id: API_GET_CURRENT_PROCESSOR_NUMBER,
+            function: api_get_current_processor_number,
+        },
+    ]
+}
+
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum HleFunctionError {
     DuplicateApiId,
@@ -368,6 +429,36 @@ mod tests {
             shims.register(HleApiId(2), 0x5000_0010),
             Err(HleShimError::DuplicateGuestAddress),
         );
+    }
+
+    #[test]
+    fn kernel32_baseline_apis_have_stable_ids_and_names() {
+        let definitions = kernel32_baseline_api_definitions();
+        let names = definitions.map(|definition| definition.name);
+        assert_eq!(names, [
+            b"GetCurrentProcessId".as_slice(),
+            b"GetCurrentThreadId".as_slice(),
+            b"GetCurrentProcess".as_slice(),
+            b"GetCurrentThread".as_slice(),
+            b"IsDebuggerPresent".as_slice(),
+            b"GetCurrentProcessorNumber".as_slice(),
+        ]);
+        assert_eq!(definitions.map(|definition| definition.api_id), [
+            API_GET_CURRENT_PROCESS_ID,
+            API_GET_CURRENT_THREAD_ID,
+            API_GET_CURRENT_PROCESS,
+            API_GET_CURRENT_THREAD,
+            API_IS_DEBUGGER_PRESENT,
+            API_GET_CURRENT_PROCESSOR_NUMBER,
+        ]);
+    }
+
+    #[test]
+    fn kernel32_baseline_handlers_return_deterministic_virtual_values() {
+        let definitions = kernel32_baseline_api_definitions();
+        let mut state = CpuState::try_new().unwrap();
+        let values = definitions.map(|definition| (definition.function)(&mut state).unwrap());
+        assert_eq!(values, [1, 1, u64::MAX, u64::MAX - 1, 0, 0]);
     }
 
     #[test]
