@@ -74,6 +74,31 @@ The runtime can own file-backed IXRP package readers and charge index metadata t
 
 The CPU probe can also execute a small raw x86-64 program stored as one IXRP resource while Runtime is running. It caps code at 64 KiB, reserves code and guest-memory bytes before allocation, and returns a compact register report. This is an interpreter fixture path, not a Windows process loader or commercial-game runtime.
 
+## HLE guest-shim dispatch probe
+
+The Phase 10.10 research path connects the Runtime-owned HLE import registry to
+PE32+ name and ordinal imports. Registered API IDs map to guest shim addresses,
+which are checked against executable guest-page permissions before use. PE
+import resolution validates all imports and IAT destinations before committing
+the table writes.
+
+The bounded x86-64 interpreter now supports indirect `CALL r/m64` into a
+separately mapped executable guest region. Instruction fetches outside the
+entry-point code span remain restricted to mapped executable guest pages, and
+the existing instruction-step limit still bounds execution. `RET` returns
+from the shim to the calling PE code.
+
+A self-authored PE fixture validates the full synthetic route: both named and
+ordinal imports are resolved, the IAT receives the guest shim address, the PE
+entry point calls through the IAT, and the guest shim returns a sentinel value
+(`RAX = 42`). This proves the test interpreter's guest-call plumbing only. The
+shim is not a Windows API implementation, and no real GTA VI binary, Windows
+process environment, or commercial-game execution has been validated.
+
+CI Run #538 passed host tests, iOS device/simulator Rust builds, SwiftUI Metal
+Probe builds, and unsigned test-app IPA packaging. A successful CI build is
+not equivalent to a physical-device run or game compatibility result.
+
 ## Current graphics diagnostic
 
 The iOS-only MetalBackend can render the self-authored
