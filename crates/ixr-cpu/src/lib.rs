@@ -15,6 +15,7 @@
 #![forbid(unsafe_code)]
 
 use iced_x86::{Decoder, DecoderOptions, Mnemonic, OpKind, Register};
+use ixr_memory::{GuestAddressSpace, MemoryBudget};
 
 const GPR_COUNT: usize = 16;
 pub const DEFAULT_MEMORY_SIZE: usize = 64 * 1024;
@@ -76,7 +77,8 @@ pub struct CpuState {
     overflow: bool,
     parity: bool,
     call_depth: usize,
-    memory: Vec<u8>,
+    memory: GuestAddressSpace,
+    stack_top: u64,
 }
 
 impl Default for CpuState {
@@ -88,14 +90,37 @@ impl Default for CpuState {
 impl CpuState {
     /// Fallibly creates a bounded interpreter state with its default guest memory.
     pub fn try_new() -> Result<Self, CpuError> {
-        let mut memory = Vec::new();
+        let budget = MemoryBudget::new(DEFAULT_MEMORY_SIZE);
+        let mut memory = GuestAddressSpace::new();
         memory
-            .try_reserve_exact(DEFAULT_MEMORY_SIZE)
+            .map_region(&budget, 0, DEFAULT_MEMORY_SIZE)
             .map_err(|_| CpuError::MemoryAllocationFailed {
                 requested_bytes: DEFAULT_MEMORY_SIZE,
             })?;
-        memory.resize(DEFAULT_MEMORY_SIZE, 0);
+        Self::try_with_address_space(memory, DEFAULT_MEMORY_SIZE as u64)
+    }
 
+    /// Creates CPU state over Runtime-owned, budget-reserved guest regions.
+    /// The initial stack pointer is the top of a mapped stack region (one byte
+    /// past its final byte), not a host pointer.
+    pub fn try_with_address_space(
+        memory: GuestAddressSpace,
+        initial_stack_pointer: u64,
+    ) -> Result<Self, CpuError> {
+        let stack_probe = initial_stack_pointer.checked_sub(8).ok_or(
+            CpuError::MemoryOutOfBounds {
+                ip: 0,
+                address: initial_stack_pointer,
+                size: 8,
+            },
+        )?;
+        if !memory.contains(stack_probe, 8) {
+            return Err(CpuError::MemoryOutOfBounds {
+                ip: 0,
+                address: stack_probe,
+                size: 8,
+            });
+        }
         let mut state = Self {
             gpr: [0; GPR_COUNT],
             xmm: [[0; 16]; 16],
@@ -107,9 +132,20 @@ impl CpuState {
             parity: false,
             call_depth: 0,
             memory,
+            stack_top: initial_stack_pointer,
         };
-        state.gpr[4] = DEFAULT_MEMORY_SIZE as u64;
+        state.gpr[4] = initial_stack_pointer;
         Ok(state)
+    }
+
+    /// Returns the owned guest address space so Runtime can retain it between
+    /// bounded interpreter invocations.
+    pub fn into_address_space(self) -> GuestAddressSpace {
+        self.memory
+    }
+
+    pub fn guest_region_count(&self) -> usize {
+        self.memory.region_count()
     }
 
     pub fn new() -> Self {
@@ -154,23 +190,13 @@ impl CpuState {
     }
 
     pub fn memory(&self) -> &[u8] {
-        &self.memory
+        self.memory.as_slice()
     }
 
     /// Writes bytes into virtual guest memory. The address is an offset in
     /// this bounded guest-only buffer, never a host pointer.
     pub fn write_memory(&mut self, address: u64, bytes: &[u8]) -> bool {
-        let Ok(start) = usize::try_from(address) else {
-            return false;
-        };
-        let Some(end) = start.checked_add(bytes.len()) else {
-            return false;
-        };
-        let Some(destination) = self.memory.get_mut(start..end) else {
-            return false;
-        };
-        destination.copy_from_slice(bytes);
-        true
+        self.memory.write(address, bytes).is_ok()
     }
 
     /// Prepares an interpreter entry as a Windows x64 function call.
@@ -195,25 +221,28 @@ impl CpuState {
         let frame_bytes = WINDOWS_X64_STACK_ARGUMENT_OFFSET
             .checked_add(stack_argument_bytes)
             .ok_or(CpuError::CallFrameTooLarge { argument_count: arguments.len() })?;
-        let maximum_rsp = self.memory.len().checked_sub(frame_bytes)
+        let frame_bytes_u64 = u64::try_from(frame_bytes)
+            .map_err(|_| CpuError::CallFrameTooLarge { argument_count: arguments.len() })?;
+        let maximum_rsp = self.stack_top.checked_sub(frame_bytes_u64)
             .ok_or(CpuError::CallFrameTooLarge { argument_count: arguments.len() })?;
         let alignment_adjustment = (maximum_rsp % 16 + 8) % 16;
         let rsp = maximum_rsp.checked_sub(alignment_adjustment)
             .ok_or(CpuError::CallFrameTooLarge { argument_count: arguments.len() })?;
-        let frame_end = rsp.checked_add(frame_bytes)
-            .ok_or(CpuError::CallFrameTooLarge { argument_count: arguments.len() })?;
-        if frame_end > self.memory.len() {
+        if !self.memory.contains(rsp, frame_bytes) {
             return Err(CpuError::CallFrameTooLarge { argument_count: arguments.len() });
         }
 
-        self.memory[rsp..rsp + 8].copy_from_slice(&return_ip.to_le_bytes());
+        self.memory.write(rsp, &return_ip.to_le_bytes())
+            .map_err(|_| CpuError::CallFrameTooLarge { argument_count: arguments.len() })?;
         let shadow_start = rsp + 8;
-        let shadow_end = shadow_start + WINDOWS_X64_SHADOW_SPACE_SIZE;
-        self.memory[shadow_start..shadow_end].fill(0);
+        self.memory.fill(shadow_start, WINDOWS_X64_SHADOW_SPACE_SIZE, 0)
+            .map_err(|_| CpuError::CallFrameTooLarge { argument_count: arguments.len() })?;
 
         for (index, argument) in arguments.iter().skip(WINDOWS_X64_REGISTER_ARGUMENT_COUNT).enumerate() {
-            let start = rsp + WINDOWS_X64_STACK_ARGUMENT_OFFSET + index * 8;
-            self.memory[start..start + 8].copy_from_slice(&argument.to_le_bytes());
+            let offset = WINDOWS_X64_STACK_ARGUMENT_OFFSET + index * 8;
+            let start = rsp + offset as u64;
+            self.memory.write(start, &argument.to_le_bytes())
+                .map_err(|_| CpuError::CallFrameTooLarge { argument_count: arguments.len() })?;
         }
 
         for (index, register) in [Register::RCX, Register::RDX, Register::R8, Register::R9].iter().enumerate() {
@@ -555,28 +584,40 @@ fn memory_range(
     ip: u64,
     address: u64,
     size: usize,
-) -> Result<std::ops::Range<usize>, CpuError> {
-    let start = usize::try_from(address).map_err(|_| CpuError::MemoryOutOfBounds {
-        ip,
-        address,
-        size,
-    })?;
-    let end = start.checked_add(size).ok_or(CpuError::MemoryOutOfBounds {
-        ip,
-        address,
-        size,
-    })?;
-    if end > state.memory.len() {
+) -> Result<u64, CpuError> {
+    if !state.memory.contains(address, size) {
         return Err(CpuError::MemoryOutOfBounds { ip, address, size });
     }
-    Ok(start..end)
+    Ok(address)
+}
+
+fn read_guest_memory(
+    state: &CpuState,
+    ip: u64,
+    address: u64,
+    output: &mut [u8],
+) -> Result<(), CpuError> {
+    state.memory.read(address, output)
+        .map_err(|_| CpuError::MemoryOutOfBounds {
+            ip, address, size: output.len(),
+        })
+}
+
+fn write_guest_memory(
+    state: &mut CpuState,
+    ip: u64,
+    address: u64,
+    input: &[u8],
+) -> Result<(), CpuError> {
+    let size = input.len();
+    state.memory.write(address, input)
+        .map_err(|_| CpuError::MemoryOutOfBounds { ip, address, size })
 }
 
 fn load_u64(state: &CpuState, ip: u64, address: u64) -> Result<u64, CpuError> {
-    let range = memory_range(state, ip, address, 8)?;
-    let bytes: [u8; 8] = state.memory[range]
-        .try_into()
-        .expect("validated eight-byte guest memory range");
+    let address = memory_range(state, ip, address, 8)?;
+    let mut bytes = [0_u8; 8];
+    read_guest_memory(state, ip, address, &mut bytes)?;
     Ok(u64::from_le_bytes(bytes))
 }
 
@@ -586,9 +627,8 @@ fn store_u64(
     address: u64,
     value: u64,
 ) -> Result<(), CpuError> {
-    let range = memory_range(state, ip, address, 8)?;
-    state.memory[range].copy_from_slice(&value.to_le_bytes());
-    Ok(())
+    let address = memory_range(state, ip, address, 8)?;
+    write_guest_memory(state, ip, address, &value.to_le_bytes())
 }
 
 fn load_gpr_memory(
@@ -597,9 +637,11 @@ fn load_gpr_memory(
     address: u64,
     size: usize,
 ) -> Result<u64, CpuError> {
-    let range = memory_range(state, ip, address, size)?;
+    let address = memory_range(state, ip, address, size)?;
+    let mut bytes = [0_u8; 8];
+    read_guest_memory(state, ip, address, &mut bytes[..size])?;
     let mut value = 0_u64;
-    for (byte_index, byte) in state.memory[range].iter().enumerate() {
+    for (byte_index, byte) in bytes[..size].iter().enumerate() {
         value |= u64::from(*byte) << (byte_index * 8);
     }
     Ok(value)
@@ -612,9 +654,8 @@ fn store_gpr_memory(
     size: usize,
     value: u64,
 ) -> Result<(), CpuError> {
-    let range = memory_range(state, ip, address, size)?;
-    state.memory[range].copy_from_slice(&value.to_le_bytes()[..size]);
-    Ok(())
+    let address = memory_range(state, ip, address, size)?;
+    write_guest_memory(state, ip, address, &value.to_le_bytes()[..size])
 }
 
 fn load_xmm_memory(
@@ -622,9 +663,9 @@ fn load_xmm_memory(
     ip: u64,
     address: u64,
 ) -> Result<[u8; 16], CpuError> {
-    let range = memory_range(state, ip, address, 16)?;
+    let address = memory_range(state, ip, address, 16)?;
     let mut value = [0_u8; 16];
-    value.copy_from_slice(&state.memory[range]);
+    read_guest_memory(state, ip, address, &mut value)?;
     Ok(value)
 }
 
@@ -634,9 +675,8 @@ fn store_xmm_memory(
     address: u64,
     value: &[u8; 16],
 ) -> Result<(), CpuError> {
-    let range = memory_range(state, ip, address, 16)?;
-    state.memory[range].copy_from_slice(value);
-    Ok(())
+    let address = memory_range(state, ip, address, 16)?;
+    write_guest_memory(state, ip, address, value)
 }
 
 fn read_xmm_operand(
@@ -1030,6 +1070,17 @@ pub fn execute_x86_64(
     mut state: CpuState,
     max_steps: usize,
 ) -> Result<CpuState, CpuError> {
+    execute_x86_64_in_place(code, &mut state, max_steps)?;
+    Ok(state)
+}
+
+/// Executes against a caller-owned state so Runtime can retain its mapped
+/// guest address space after both successful and failed interpreter runs.
+pub fn execute_x86_64_in_place(
+    code: &[u8],
+    state: &mut CpuState,
+    max_steps: usize,
+) -> Result<(), CpuError> {
     for _ in 0..max_steps {
         let ip = state.rip;
         let offset = usize::try_from(ip).map_err(|_| CpuError::MissingReturn)?;
@@ -2381,7 +2432,7 @@ pub fn execute_x86_64(
             Mnemonic::Ret => {
                 if state.call_depth == 0 {
                     state.rip = next_ip;
-                    return Ok(state);
+                    return Ok(());
                 }
                 let return_ip = pop_u64(&mut state, ip)?;
                 state.call_depth -= 1;
