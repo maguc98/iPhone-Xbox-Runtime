@@ -113,7 +113,8 @@ are not missed, and enforces configurable byte, chunk-size and candidate caps.
 These are heuristic candidates only. A magic hit is not proof of a nested
 archive boundary; a zlib header check does not validate a complete stream.
 The scanner does not infer TOC structure, resource extent, compression state,
-or payload semantics, and it is not yet integrated into the iOS interface.
+or payload semantics. Its Runtime C ABI is integrated into the iOS probe,
+which displays candidate offsets and heuristic type labels.
 
 ## Resource and rendering implications
 
