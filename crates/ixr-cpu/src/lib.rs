@@ -1060,9 +1060,9 @@ fn condition(state: &CpuState, mnemonic: Mnemonic) -> Option<bool> {
 ///   JRCXZ, LOOP/LOOPE/LOOPNE
 /// - CALL/RET, register/immediate/memory PUSH and register/memory POP, LEAVE using the bounded guest stack
 ///
-/// Direct branches must remain inside code. Guest memory addresses are offsets
-/// into CpuState's fixed-size byte vector. No host pointers are dereferenced.
-/// `CpuState::prepare_windows_x64_call` supports only integer/pointer entry
+/// Direct branches must remain inside code. Guest memory accesses must fit
+/// wholly inside one mapped, budget-reserved virtual region. No host pointers
+/// are dereferenced. `CpuState::prepare_windows_x64_call` supports only integer/pointer entry
 /// arguments and a bounded guest stack. This remains a validation interpreter,
 /// not a complete x86-64 CPU or Windows compatibility environment.
 pub fn execute_x86_64(
