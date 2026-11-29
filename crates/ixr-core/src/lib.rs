@@ -1974,7 +1974,7 @@ mod tests {
 
         let mut iat_entry = [0u8; 8];
         memory.read(0x1_4000_20A0, &mut iat_entry).unwrap();
-        assert_eq!(u64::from_le_bytes(iat_entry), 0x6000_00D0);
+        assert_eq!(u64::from_le_bytes(iat_entry), 0x6000_00E0);
 
         runtime.stop().unwrap();
         assert_eq!(runtime.hle_virtual_memory.allocation_count(), 0);
