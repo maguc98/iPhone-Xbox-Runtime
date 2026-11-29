@@ -1,5 +1,5 @@
-//! Bounded HLE import registry metadata and guest-shim address resolution.
-//! This module does not execute native host functions or emulate Windows APIs.
+//! Bounded HLE import registry, guest shims, and a narrow Windows API subset.
+//! This is not a complete Windows compatibility layer.
 use ixr_cpu::{CpuError, CpuState, GuestCallHandler};
 use ixr_loader::pe::{PeImportResolver, PeImportSymbol};
 use ixr_memory::{GuestMemoryAccess, GuestPageProtection, MemoryBudget, GUEST_PAGE_SIZE};
@@ -372,7 +372,7 @@ fn api_virtual_free(context: &mut HleExecutionContext<'_>) -> Result<u64, CpuErr
     if free_type != MEM_RELEASE || size != 0 {
         return Ok(0);
     }
-    Ok(u64::from(context.release_region(address)))
+    Ok(if context.release_region(address) { 1 } else { 0 })
 }
 
 fn api_virtual_protect(context: &mut HleExecutionContext<'_>) -> Result<u64, CpuError> {
@@ -381,7 +381,7 @@ fn api_virtual_protect(context: &mut HleExecutionContext<'_>) -> Result<u64, Cpu
     let protection = context.argument(2).and_then(protection_from_windows);
     let old_pointer = context.argument(3).unwrap_or(0);
     let Some(protection) = protection else { return Ok(0); };
-    Ok(u64::from(context.protect_region(address, size, protection, old_pointer)))
+    Ok(if context.protect_region(address, size, protection, old_pointer) { 1 } else { 0 })
 }
 
 /// Minimal, deterministic kernel32 surface for a single virtual process and
