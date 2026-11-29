@@ -1719,6 +1719,73 @@ mod tests {
     }
 
     #[test]
+    fn runtime_installs_kernel32_baseline_and_executes_get_current_process_id() {
+        // Self-authored PE entry point: call [IAT:GetCurrentProcessId] ; ret.
+        let mut bytes = pe32_plus_writable_import_fixture();
+        bytes[0x200..0x207].copy_from_slice(&[
+            0xFF, 0x15, 0x9A, 0x10, 0x00, 0x00, 0xC3,
+        ]);
+        bytes[0x488..0x490].fill(0); // Keep only the named import.
+        bytes[0x502..0x516].copy_from_slice(b"GetCurrentProcessId\0");
+
+        let mut runtime = Runtime::new(RuntimeConfig {
+            memory_budget_bytes: 4 * 1024 * 1024,
+            resource_cache_bytes: 0x100,
+        });
+        runtime.bootstrap().unwrap();
+        assert_eq!(runtime.install_kernel32_baseline_hle().unwrap(), 6);
+        assert_eq!(runtime.hle_registry().len(), 6);
+        assert_eq!(runtime.hle_shims().len(), 6);
+        assert_eq!(runtime.hle_functions().len(), 6);
+
+        runtime.mark_graphics_ready().unwrap();
+        runtime.start().unwrap();
+        let report = runtime.load_and_execute_pe32_plus(&bytes, 16).unwrap();
+        assert_eq!(report.rax, 1);
+        assert_eq!(report.final_instruction_pointer, 0x1_4000_1007);
+
+        let memory = runtime.guest_memory().unwrap();
+        let mut iat_entry = [0u8; 8];
+        memory.read(0x1_4000_20A0, &mut iat_entry).unwrap();
+        assert_eq!(u64::from_le_bytes(iat_entry), 0x6000_0010);
+        assert!(memory.check_access(
+            0x6000_0010, 1, GuestMemoryAccess::Execute,
+        ).is_ok());
+        assert!(matches!(
+            memory.check_access(0x6000_0010, 1, GuestMemoryAccess::Write),
+            Err(GuestMemoryError::ProtectionViolation { .. }),
+        ));
+        assert_eq!(memory.region_count(), 4);
+
+        runtime.stop().unwrap();
+        assert!(runtime.hle_registry().is_empty());
+        assert!(runtime.hle_shims().is_empty());
+        assert!(runtime.hle_functions().is_empty());
+    }
+
+    #[test]
+    fn kernel32_baseline_install_rejects_shim_region_collision_without_partial_registration() {
+        let mut runtime = Runtime::new(RuntimeConfig {
+            memory_budget_bytes: 1024 * 1024,
+            resource_cache_bytes: 0x100,
+        });
+        runtime.bootstrap().unwrap();
+        runtime.allocate_guest_memory(0x6000_0000, 0x1000).unwrap();
+
+        assert!(matches!(
+            runtime.install_kernel32_baseline_hle(),
+            Err(RuntimeError::HleShimRegionOverlap {
+                address: 0x6000_0000,
+                size: 0x1000,
+            }),
+        ));
+        assert!(runtime.hle_registry().is_empty());
+        assert!(runtime.hle_shims().is_empty());
+        assert!(runtime.hle_functions().is_empty());
+        assert_eq!(runtime.guest_memory().unwrap().region_count(), 1);
+    }
+
+    #[test]
     fn runtime_maps_and_executes_a_synthetic_pe_entry_point() {
         // The PE .text entry point contains self-authored x86-64:
         // mov eax, 42 ; ret. No external imports or game code are involved.
