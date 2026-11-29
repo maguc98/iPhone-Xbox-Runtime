@@ -637,6 +637,86 @@ pub extern "C" fn ixr_runtime_execute_x86_64_resource(
 
 /// Opens a file-backed IXRP v2 package through the persistent Runtime.
 /// The v2 package embeds per-resource IXCT chunk tables in its package data.
+/// Executes a caller-supplied AMD64 PE32+ image through the Runtime's
+/// mapped guest address space and bounded x86-64 interpreter.
+/// The caller must provide a readable image buffer; all result pointers must
+/// reference writable storage. Imports are not resolved.
+#[unsafe(no_mangle)]
+pub extern "C" fn ixr_runtime_execute_pe32_plus_image(
+    handle: *mut IXRRuntimeHandle,
+    image: *const u8,
+    image_len: usize,
+    max_steps: usize,
+    entry_point_out: *mut u64,
+    final_instruction_pointer_out: *mut u64,
+    rax_out: *mut u64,
+    executable_bytes_out: *mut usize,
+    message_out: *mut c_char,
+    message_capacity: usize,
+) -> i32 {
+    if handle.is_null()
+        || image.is_null()
+        || entry_point_out.is_null()
+        || final_instruction_pointer_out.is_null()
+        || rax_out.is_null()
+        || executable_bytes_out.is_null()
+        || image_len == 0
+    {
+        write_message(
+            message_out,
+            message_capacity,
+            "PE32+ execution requires a Runtime handle, non-empty image and all result output pointers",
+        );
+        return 2;
+    }
+    if max_steps == 0 || max_steps > 1_000_000 {
+        write_message(
+            message_out,
+            message_capacity,
+            "PE32+ instruction limit must be in 1..=1000000",
+        );
+        return 2;
+    }
+
+    // SAFETY: the C ABI caller guarantees image points to image_len readable bytes.
+    let image_bytes = unsafe { slice::from_raw_parts(image, image_len) };
+    let controller = unsafe { &mut *handle };
+    match controller.runtime.load_and_execute_pe32_plus(image_bytes, max_steps) {
+        Ok(result) => {
+            unsafe {
+                ptr::write(entry_point_out, result.entry_point);
+                ptr::write(final_instruction_pointer_out, result.final_instruction_pointer);
+                ptr::write(rax_out, result.rax);
+                ptr::write(executable_bytes_out, result.executable_bytes);
+            }
+            write_message(
+                message_out,
+                message_capacity,
+                &format!(
+                    "PE32+ ENTRY EXECUTION PASS | image_base={:#x} | mapped_base={:#x} | entry_point={:#x} | executable_bytes={} | final_rip={:#x} | rax={} | import_modules={} | imports=NOT_RESOLVED | max_steps={} | execution=native-Rust-interpreter | GTA_VI=NO",
+                    result.load.image_base,
+                    result.load.mapped_base,
+                    result.entry_point,
+                    result.executable_bytes,
+                    result.final_instruction_pointer,
+                    result.rax,
+                    result.load.import_module_count,
+                    max_steps
+                ),
+            );
+            0
+        }
+        Err(error) => {
+            write_message(
+                message_out,
+                message_capacity,
+                &format!("PE32+ guest entry-point execution failed: {error}"),
+            );
+            2
+        }
+    }
+}
+
 #[unsafe(no_mangle)]
 pub extern "C" fn ixr_runtime_open_package_v2(
     handle: *mut IXRRuntimeHandle,
