@@ -233,6 +233,20 @@ impl CpuState {
         self.memory.unmap_region(base_address, size)
     }
 
+    pub fn guest_memory_overlaps(&self, base_address: u64, size: usize) -> bool {
+        self.memory.overlaps(base_address, size)
+    }
+
+    pub fn check_guest_memory_access(
+        &self,
+        address: u64,
+        size: usize,
+        access: GuestMemoryAccess,
+    ) -> Result<(), CpuError> {
+        self.memory.check_access(address, size, access)
+            .map_err(|error| map_guest_memory_error(self.rip, address, size, error))
+    }
+
     pub fn protect_guest_memory_range(
         &mut self,
         address: u64,
