@@ -102,6 +102,19 @@ Tasks still gated on a permitted real sample or reproducible public fixture:
 - Determine semantic TOC/payload/trailer boundaries.
 - Validate any payload/resource signatures against real data.
 
+### Bounded signature inventory (sample-free heuristic)
+
+The loader crate now contains an opt-in scanner over caller-provided reads of
+the opaque post-header range. It reports offsets matching the four RPF9 magic
+bytes and two-byte zlib CMF/FLG structural checks. The scanner reads in bounded
+chunks, includes three-byte look-ahead so markers crossing chunk boundaries
+are not missed, and enforces configurable byte, chunk-size and candidate caps.
+
+These are heuristic candidates only. A magic hit is not proof of a nested
+archive boundary; a zlib header check does not validate a complete stream.
+The scanner does not infer TOC structure, resource extent, compression state,
+or payload semantics, and it is not yet integrated into the iOS interface.
+
 ## Resource and rendering implications
 
 Public RPF9 research reports zlib streams and nested containers in the data area, while public viewer notes report TTPF texture stores and Xbox-oriented texture decoding paths such as BC formats and BCPack. These are useful leads for designing future format-specific modules, but they do not mean our existing IXRP zlib codec can decode all GTA VI resources.
