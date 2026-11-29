@@ -134,6 +134,14 @@ pub struct GuestMemory {
     _reservation: MemoryReservation,
 }
 
+impl PartialEq for GuestMemory {
+    fn eq(&self, other: &Self) -> bool {
+        self.base_address == other.base_address && self.bytes == other.bytes
+    }
+}
+
+impl Eq for GuestMemory {}
+
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum GuestMemoryError {
     AddressOverflow,
@@ -213,7 +221,7 @@ impl GuestMemory {
 /// Each region owns its own budget reservation. Reads and writes must fit
 /// wholly inside one mapped region; cross-region accesses are rejected rather
 /// than silently spanning unrelated allocations.
-#[derive(Debug, Default)]
+#[derive(Debug, Default, PartialEq, Eq)]
 pub struct GuestAddressSpace {
     regions: Vec<GuestMemory>,
 }
