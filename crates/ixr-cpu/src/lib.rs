@@ -66,7 +66,7 @@ impl std::fmt::Display for CpuError {
 
 impl std::error::Error for CpuError {}
 
-#[derive(Debug)]
+#[derive(Debug, PartialEq, Eq)]
 pub struct CpuState {
     gpr: [u64; GPR_COUNT],
     xmm: [[u8; 16]; 16],
@@ -2947,18 +2947,26 @@ mod tests {
 
     #[test]
     fn movdqa_rejects_unaligned_memory_while_movdqu_accepts_it() {
-        let mut state = CpuState::new();
-        assert!(state.set_register(Register::RBX, 0x4101));
-        assert!(state.write_memory(0x4101, &[0x5A; 16]));
+        let mut aligned_state = CpuState::new();
+        assert!(aligned_state.set_register(Register::RBX, 0x4101));
+        assert!(aligned_state.write_memory(0x4101, &[0x5A; 16]));
         assert!(matches!(
-            execute_x86_64(&[0x66, 0x0F, 0x6F, 0x03, 0xC3], state.clone(), 4),
+            execute_x86_64(&[0x66, 0x0F, 0x6F, 0x03, 0xC3], aligned_state, 4),
             Err(CpuError::MemoryMisaligned {
                 address: 0x4101,
                 alignment: 16,
                 ..
             })
         ));
-        let unaligned = execute_x86_64(&[0xF3, 0x0F, 0x6F, 0x03, 0xC3], state, 4).unwrap();
+
+        let mut unaligned_state = CpuState::new();
+        assert!(unaligned_state.set_register(Register::RBX, 0x4101));
+        assert!(unaligned_state.write_memory(0x4101, &[0x5A; 16]));
+        let unaligned = execute_x86_64(
+            &[0xF3, 0x0F, 0x6F, 0x03, 0xC3],
+            unaligned_state,
+            4,
+        ).unwrap();
         assert_eq!(unaligned.xmm_register(Register::XMM0), Some([0x5A; 16]));
     }
 
