@@ -86,15 +86,23 @@ A deliberately small deterministic `kernel32.dll` baseline is available:
 - `GetCurrentProcess` and `GetCurrentThread` return the Windows pseudo-handles (-1 and -2).
 - `IsDebuggerPresent` returns FALSE.
 - `GetCurrentProcessorNumber` returns virtual processor 0.
+- `VirtualAlloc`, `VirtualFree`, and `VirtualProtect` manage budget-reserved guest regions.
 
-These handlers model only one virtual process, its initial thread, and one
-virtual processor. They are not backed by host process/thread handles and do
-not provide process creation, thread scheduling, TLS, or debugger services.
-The Runtime still lacks a broad Windows API surface such as virtual-memory
-allocation APIs, file I/O, registry, synchronization, and the NT process
-environment. Unregistered imports fail explicitly rather than being silently
-stubbed. This prototype does not establish compatibility with GTA VI or any
-other commercial executable.
+The virtual-memory API subset supports only `MEM_RESERVE | MEM_COMMIT` and
+`MEM_RELEASE` with a zero size. It rounds allocations to guest pages, tracks
+regions owned by the virtual process, writes the previous protection returned
+by `VirtualProtect`, and rejects writable-plus-executable page permissions.
+Supported page protections are `PAGE_NOACCESS`, `PAGE_READONLY`,
+`PAGE_READWRITE`, `PAGE_EXECUTE`, and `PAGE_EXECUTE_READ`; modifier flags
+and `PAGE_EXECUTE_READWRITE` are not implemented.
+
+The identity handlers model only one virtual process, its initial thread, and
+one virtual processor. They are not backed by host process/thread handles and
+do not provide process creation, thread scheduling, TLS, or debugger services.
+The Runtime still lacks a broad Windows API surface such as file I/O, registry,
+synchronization, and the NT process environment. Unregistered imports fail
+explicitly rather than being silently stubbed. This prototype does not
+establish compatibility with GTA VI or any other commercial executable.
 
 ## Current graphics diagnostic
 
