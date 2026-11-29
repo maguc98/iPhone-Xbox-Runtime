@@ -154,10 +154,28 @@ impl fmt::Display for GuestMemoryError {
 }
 impl std::error::Error for GuestMemoryError {}
 
+impl Clone for GuestMemory {
+    fn clone(&self) -> Self {
+        let budget = MemoryBudget::new(self.bytes.len());
+        let mut cloned = Self::try_new(&budget, self.base_address, self.bytes.len())
+            .expect("could not allocate cloned guest memory");
+        cloned.bytes.copy_from_slice(&self.bytes);
+        cloned
+    }
+}
+
+impl PartialEq for GuestMemory {
+    fn eq(&self, other: &Self) -> bool {
+        self.base_address == other.base_address && self.bytes == other.bytes
+    }
+}
+
+impl Eq for GuestMemory {}
+
 impl GuestMemory {
     /// Creates a zero-filled guest region, reserving its full size before allocation.
     pub fn try_new(budget: &MemoryBudget, base_address: u64, size: usize) -> Result<Self, GuestMemoryError> {
-        let end = base_address.checked_add(size as u64).ok_or(GuestMemoryError::AddressOverflow)?;
+        base_address.checked_add(size as u64).ok_or(GuestMemoryError::AddressOverflow)?;
         let reservation = budget.try_reserve(size).map_err(GuestMemoryError::Budget)?;
         let mut bytes = Vec::new();
         bytes.try_reserve_exact(size).map_err(|_| GuestMemoryError::AllocationFailed { bytes: size })?;
