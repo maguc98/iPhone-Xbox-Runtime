@@ -138,6 +138,7 @@ pub struct GuestMemory {
 pub enum GuestMemoryError {
     AddressOverflow,
     OutOfBounds { address: u64, length: usize },
+    RegionOverlap { address: u64, size: usize },
     AllocationFailed { bytes: usize },
     Budget(ReserveError),
 }
@@ -147,6 +148,7 @@ impl fmt::Display for GuestMemoryError {
         match self {
             Self::AddressOverflow => f.write_str("guest address range overflow"),
             Self::OutOfBounds { address, length } => write!(f, "guest memory range {address:#x}+{length} out of bounds"),
+            Self::RegionOverlap { address, size } => write!(f, "guest memory region {address:#x}+{size} overlaps an existing mapping"),
             Self::AllocationFailed { bytes } => write!(f, "could not allocate {bytes} bytes for guest memory"),
             Self::Budget(error) => write!(f, "guest memory budget reservation failed: {error}"),
         }
@@ -206,6 +208,91 @@ impl GuestMemory {
     pub fn as_slice(&self) -> &[u8] { &self.bytes }
 }
 
+/// A bounded collection of non-overlapping guest virtual-memory regions.
+///
+/// Each region owns its own budget reservation. Reads and writes must fit
+/// wholly inside one mapped region; cross-region accesses are rejected rather
+/// than silently spanning unrelated allocations.
+#[derive(Debug, Default)]
+pub struct GuestAddressSpace {
+    regions: Vec<GuestMemory>,
+}
+
+impl GuestAddressSpace {
+    pub fn new() -> Self { Self { regions: Vec::new() } }
+
+    pub fn region_count(&self) -> usize { self.regions.len() }
+    pub fn is_empty(&self) -> bool { self.regions.is_empty() }
+
+    /// Maps a zero-filled region after checking arithmetic, overlap and budget.
+    /// The returned region can be populated by the PE mapper or resource loader.
+    pub fn map_region(
+        &mut self,
+        budget: &MemoryBudget,
+        base_address: u64,
+        size: usize,
+    ) -> Result<&mut GuestMemory, GuestMemoryError> {
+        let end = base_address.checked_add(size as u64)
+            .ok_or(GuestMemoryError::AddressOverflow)?;
+        if self.regions.iter().any(|region| {
+            base_address < region.end_address() && region.base_address() < end
+        }) {
+            return Err(GuestMemoryError::RegionOverlap { address: base_address, size });
+        }
+        let region = GuestMemory::try_new(budget, base_address, size)?;
+        self.regions.push(region);
+        Ok(self.regions.last_mut().expect("region was just inserted"))
+    }
+
+    /// Finds a region with exactly the supplied base and length.
+    pub fn region_mut(&mut self, base_address: u64, size: usize) -> Option<&mut GuestMemory> {
+        self.regions.iter_mut().find(|region| {
+            region.base_address() == base_address && region.size() == size
+        })
+    }
+
+    /// True only when the complete range belongs to one mapped region.
+    pub fn contains(&self, address: u64, length: usize) -> bool {
+        self.regions.iter().any(|region| region.contains(address, length))
+    }
+
+    fn find_region(&self, address: u64, length: usize) -> Result<&GuestMemory, GuestMemoryError> {
+        self.regions.iter().find(|region| region.contains(address, length))
+            .ok_or(GuestMemoryError::OutOfBounds { address, length })
+    }
+
+    fn find_region_mut(&mut self, address: u64, length: usize) -> Result<&mut GuestMemory, GuestMemoryError> {
+        self.regions.iter_mut().find(|region| region.contains(address, length))
+            .ok_or(GuestMemoryError::OutOfBounds { address, length })
+    }
+
+    pub fn read(&self, address: u64, output: &mut [u8]) -> Result<(), GuestMemoryError> {
+        self.find_region(address, output.len())?.read(address, output)
+    }
+
+    pub fn write(&mut self, address: u64, input: &[u8]) -> Result<(), GuestMemoryError> {
+        self.find_region_mut(address, input.len())?.write(address, input)
+    }
+
+    pub fn fill(&mut self, address: u64, length: usize, value: u8) -> Result<(), GuestMemoryError> {
+        self.find_region_mut(address, length)?.fill(address, length, value)
+    }
+
+    /// Compatibility view of the first mapped region; use read/write for
+    /// address-space-wide access when more than one region is present.
+    pub fn as_slice(&self) -> &[u8] {
+        self.regions.first().map(GuestMemory::as_slice).unwrap_or(&[])
+    }
+
+    pub fn base_address(&self) -> u64 {
+        self.regions.first().map(GuestMemory::base_address).unwrap_or(0)
+    }
+
+    pub fn size(&self) -> usize {
+        self.regions.first().map(GuestMemory::size).unwrap_or(0)
+    }
+}
+
 #[cfg(test)]
 mod guest_memory_tests {
     use super::*;
@@ -226,6 +313,33 @@ mod guest_memory_tests {
         assert_eq!(output, [0xA5; 3]);
         assert!(matches!(memory.write(0x101f, b"xx"), Err(GuestMemoryError::OutOfBounds { .. })));
         drop(memory);
+        assert_eq!(budget.used_bytes(), 0);
+    }
+
+    #[test]
+    fn guest_address_space_maps_regions_and_rejects_overlap_and_cross_region_access() {
+        let budget = MemoryBudget::new(128);
+        let mut space = GuestAddressSpace::new();
+        space.map_region(&budget, 0x1000, 32).unwrap();
+        space.map_region(&budget, 0x7000, 64).unwrap();
+        assert_eq!(space.region_count(), 2);
+        assert_eq!(budget.used_bytes(), 96);
+        assert!(space.contains(0x1000, 32));
+        assert!(space.contains(0x7000, 64));
+        assert!(!space.contains(0x101f, 2));
+        assert!(matches!(
+            space.map_region(&budget, 0x1010, 32),
+            Err(GuestMemoryError::RegionOverlap { .. })
+        ));
+        let mut first = [0_u8; 3];
+        space.write(0x1004, b"IXR").unwrap();
+        space.read(0x1004, &mut first).unwrap();
+        assert_eq!(&first, b"IXR");
+        assert!(matches!(
+            space.read(0x101f, &mut [0_u8; 2]),
+            Err(GuestMemoryError::OutOfBounds { .. })
+        ));
+        drop(space);
         assert_eq!(budget.used_bytes(), 0);
     }
 
