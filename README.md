@@ -96,6 +96,12 @@ Supported page protections are `PAGE_NOACCESS`, `PAGE_READONLY`,
 `PAGE_READWRITE`, `PAGE_EXECUTE`, and `PAGE_EXECUTE_READ`; modifier flags
 and `PAGE_EXECUTE_READWRITE` are not implemented.
 
+The baseline also exposes `GetSystemInfo` and `GetNativeSystemInfo` using a
+fixed virtual AMD64 environment: one processor, 4 KiB pages, 64 KiB allocation
+granularity, and a 48-byte 64-bit `SYSTEM_INFO` structure. `GetLastError` and
+`SetLastError` retain one virtual thread's last-error value between calls.
+These are virtual-process values, not queries of the iOS host.
+
 The identity handlers model only one virtual process, its initial thread, and
 one virtual processor. They are not backed by host process/thread handles and
 do not provide process creation, thread scheduling, TLS, or debugger services.
