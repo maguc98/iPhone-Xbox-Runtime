@@ -90,6 +90,91 @@ impl Rpf9Header {
     }
 }
 
+/// A file region whose byte range is established without interpreting
+/// any disputed RPF9 header field.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Rpf9RegionKind {
+    /// The fixed 64-byte header at the beginning of the archive.
+    FixedHeader,
+    /// Bytes after the header. This may include TOC, payloads, trailers, or
+    /// other structures; this module deliberately does not classify them.
+    OpaqueRemainder,
+}
+
+/// A half-open byte range: [offset, offset + length).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct Rpf9Region {
+    pub kind: Rpf9RegionKind,
+    pub offset: u64,
+    pub length: u64,
+}
+
+impl Rpf9Region {
+    /// Returns the exclusive end offset, or None if the range overflows u64.
+    pub fn end_offset(&self) -> Option<u64> {
+        self.offset.checked_add(self.length)
+    }
+}
+
+/// Errors produced while inventorying the only currently established region
+/// boundary: the fixed RPF9 header.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Rpf9RegionMapError {
+    FileSmallerThanHeader { file_size: u64 },
+}
+
+impl fmt::Display for Rpf9RegionMapError {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        match self {
+            Self::FileSmallerThanHeader { file_size } => write!(
+                f,
+                "RPF9 archive is smaller than the fixed header: expected at least {RPF9_HEADER_SIZE} bytes, received {file_size}"
+            ),
+        }
+    }
+}
+
+impl std::error::Error for Rpf9RegionMapError {}
+
+/// Conservative archive region inventory.
+///
+/// Only the fixed header boundary is represented as known. Every remaining
+/// byte is kept as one opaque range until TOC boundary semantics are backed
+/// by a reproducible, lawfully accessible fixture. No TOC or payload offset
+/// is inferred from disputed header fields.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct Rpf9RegionMap {
+    pub file_size: u64,
+    pub header: Rpf9Region,
+    pub opaque_remainder: Option<Rpf9Region>,
+}
+
+impl Rpf9RegionMap {
+    pub fn from_file_size(file_size: u64) -> Result<Self, Rpf9RegionMapError> {
+        let header_size = RPF9_HEADER_SIZE as u64;
+        if file_size < header_size {
+            return Err(Rpf9RegionMapError::FileSmallerThanHeader { file_size });
+        }
+
+        let remainder_length = file_size - header_size;
+        let opaque_remainder = (remainder_length > 0).then_some(Rpf9Region {
+            kind: Rpf9RegionKind::OpaqueRemainder,
+            offset: header_size,
+            length: remainder_length,
+        });
+
+        Ok(Self {
+            file_size,
+            header: Rpf9Region {
+                kind: Rpf9RegionKind::FixedHeader,
+                offset: 0,
+                length: header_size,
+            },
+            opaque_remainder,
+        })
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
