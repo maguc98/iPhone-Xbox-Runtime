@@ -87,6 +87,7 @@ pub struct CpuState {
     call_depth: usize,
     memory: GuestAddressSpace,
     stack_top: u64,
+    gs_base: u64,
 }
 
 impl Default for CpuState {
@@ -141,6 +142,7 @@ impl CpuState {
             call_depth: 0,
             memory,
             stack_top: initial_stack_pointer,
+            gs_base: 0,
         };
         state.gpr[4] = initial_stack_pointer;
         Ok(state)
@@ -162,6 +164,16 @@ impl CpuState {
 
     pub fn instruction_pointer(&self) -> u64 {
         self.rip
+    }
+
+    /// Sets the architectural GS base used by GS-prefixed memory operands.
+    /// The base is a guest virtual address, never a host pointer.
+    pub fn set_gs_base(&mut self, base: u64) {
+        self.gs_base = base;
+    }
+
+    pub fn gs_base(&self) -> u64 {
+        self.gs_base
     }
 
     /// Reads a general-purpose register at its architectural width.
@@ -642,6 +654,12 @@ fn memory_address(
         address = address.wrapping_add(
             state.gpr[index_register].wrapping_mul(u64::from(instruction.memory_index_scale())),
         );
+    }
+
+    // In 64-bit mode DS/ES/SS/CS bases are ignored, while FS and GS retain
+    // their architectural bases. GS is currently the only modeled base.
+    if instruction.memory_segment() == Register::GS {
+        address = address.wrapping_add(state.gs_base);
     }
 
     Ok(address)
@@ -3028,6 +3046,25 @@ mod tests {
             0xC3,
         ];
         assert_eq!(interpret_arithmetic_probe(&code, 16), Ok(0x8000_0000_0000_0000));
+    }
+
+    #[test]
+    fn gs_segment_override_adds_guest_gs_base_to_memory_address() {
+        let mut state = CpuState::new();
+        let budget = MemoryBudget::new(0x1000);
+        state.map_guest_memory_region(&budget, 0x1_0000, 0x1000).unwrap();
+        state.set_gs_base(0x1_0000);
+        let expected = 0x1122_3344_5566_7788u64;
+        assert!(state.write_memory(0x1_0060, &expected.to_le_bytes()));
+
+        // mov rax, qword ptr gs:[0x60] ; ret
+        let result = execute_x86_64(
+            &[0x65, 0x48, 0x8B, 0x04, 0x25, 0x60, 0x00, 0x00, 0x00, 0xC3],
+            state,
+            4,
+        ).unwrap();
+        assert_eq!(result.rax(), expected);
+        assert_eq!(result.gs_base(), 0x1_0000);
     }
 
     #[test]
