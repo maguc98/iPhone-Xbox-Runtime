@@ -38,6 +38,7 @@ pub enum CpuError {
     MemoryAllocationFailed { requested_bytes: usize },
     CallFrameTooLarge { argument_count: usize },
     GuestCallDepthUnderflow { ip: u64 },
+    UnimplementedHleCall { ip: u64 },
 }
 
 impl std::fmt::Display for CpuError {
@@ -66,6 +67,7 @@ impl std::fmt::Display for CpuError {
             Self::MemoryAllocationFailed { requested_bytes } => write!(f, "could not allocate {requested_bytes} bytes for x86 guest memory"),
             Self::CallFrameTooLarge { argument_count } => write!(f, "Windows x64 call frame for {argument_count} arguments does not fit guest memory"),
             Self::GuestCallDepthUnderflow { ip } => write!(f, "guest HLE return without an active call at {ip:#x}"),
+            Self::UnimplementedHleCall { ip } => write!(f, "guest reached an HLE shim without a registered API handler at {ip:#x}"),
         }
     }
 }
