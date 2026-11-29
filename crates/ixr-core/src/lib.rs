@@ -355,7 +355,8 @@ impl Runtime {
             }));
         }
 
-        let load = self.load_parsed_pe32_plus(image, image.image_base)?;
+        let load_base = image.image_base;
+        let load = self.load_parsed_pe32_plus(image, load_base)?;
         let entry_point = load.mapped_base.checked_add(u64::from(entry_point_rva))
             .ok_or(RuntimeError::PeImage(PeError::InvalidEntryPoint {
                 address: entry_point_rva,
