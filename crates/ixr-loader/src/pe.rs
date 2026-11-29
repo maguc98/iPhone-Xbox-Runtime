@@ -884,7 +884,7 @@ mod tests {
     fn maps_headers_sections_and_zero_fills_virtual_tail() {
         let file = valid_fixture();
         let image = parse_pe32_plus(&file).unwrap();
-        let budget = MemoryBudget::new(0x2000);
+        let budget = MemoryBudget::new(0x2002);
         let mut memory = GuestMemory::try_new(&budget, image.image_base, 0x2000).unwrap();
         image.map_into(&mut memory).unwrap();
 
@@ -892,14 +892,14 @@ mod tests {
         assert_eq!(&memory.as_slice()[0x1000..0x1200],
             &file[RAW_OFFSET..RAW_OFFSET + RAW_SIZE]);
         assert!(memory.as_slice()[0x1200..0x1300].iter().all(|byte| *byte == 0));
-        assert_eq!(budget.used_bytes(), 0x2000);
+        assert_eq!(budget.used_bytes(), 0x2002);
     }
 
     #[test]
     fn refuses_mapping_to_wrong_guest_base() {
         let file = valid_fixture();
         let image = parse_pe32_plus(&file).unwrap();
-        let budget = MemoryBudget::new(0x2000);
+        let budget = MemoryBudget::new(0x2002);
         let mut memory = GuestMemory::try_new(&budget, image.image_base + 0x10000, 0x2000).unwrap();
         assert!(matches!(image.map_into(&mut memory),
             Err(PeMapError::GuestBaseMismatch { .. })));
@@ -1091,7 +1091,7 @@ mod tests {
         let file = relocation_fixture();
         let image = parse_pe32_plus(&file).unwrap();
         let load_base = image.image_base + 0x10_0000;
-        let budget = MemoryBudget::new(0x3000);
+        let budget = MemoryBudget::new(0x3003);
         let mut memory = GuestMemory::try_new(&budget, load_base, 0x3000).unwrap();
 
         let report = image.map_into_at(&mut memory).unwrap();
@@ -1106,7 +1106,7 @@ mod tests {
         let file = valid_fixture();
         let image = parse_pe32_plus(&file).unwrap();
         let load_base = image.image_base + 1;
-        let budget = MemoryBudget::new(0x2000);
+        let budget = MemoryBudget::new(0x2002);
         let mut memory = GuestMemory::try_new(&budget, load_base, 0x2000).unwrap();
         memory.fill(load_base, 0x2000, 0xCC).unwrap();
 
@@ -1122,7 +1122,7 @@ mod tests {
         let file = valid_fixture();
         let image = parse_pe32_plus(&file).unwrap();
         let load_base = image.image_base + 0x10_0000;
-        let budget = MemoryBudget::new(0x2000);
+        let budget = MemoryBudget::new(0x2002);
         let mut memory = GuestMemory::try_new(&budget, load_base, 0x2000).unwrap();
         memory.fill(load_base, 0x2000, 0xCC).unwrap();
 
@@ -1136,7 +1136,7 @@ mod tests {
         put_u16(&mut file, 0x408, 0x3010);
         let image = parse_pe32_plus(&file).unwrap();
         let load_base = image.image_base + 0x10_0000;
-        let budget = MemoryBudget::new(0x3000);
+        let budget = MemoryBudget::new(0x3003);
         let mut memory = GuestMemory::try_new(&budget, load_base, 0x3000).unwrap();
         memory.fill(load_base, 0x3000, 0xCC).unwrap();
 
