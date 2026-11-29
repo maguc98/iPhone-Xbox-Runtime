@@ -1524,7 +1524,8 @@ mod tests {
 
         let image_bytes = pe32_plus_writable_import_fixture();
         let mut runtime = Runtime::new(RuntimeConfig {
-            memory_budget_bytes: 0x20_000,
+            // The execution probe maps a 1 MiB data region and 1 MiB stack.
+            memory_budget_bytes: 4 * 1024 * 1024,
             resource_cache_bytes: 0x1000,
         });
         runtime.bootstrap().unwrap();
