@@ -2382,7 +2382,7 @@ fn execute_x86_64_inner(
                 }
                 if state.gpr[1] == 0 {
                     state.rip =
-                        checked_branch_target(ip, instruction.near_branch_target(), code.len())?;
+                        checked_branch_target(ip, instruction.near_branch_target(), code_base, code_length)?;
                 } else {
                     state.rip = next_ip;
                 }
@@ -2400,7 +2400,7 @@ fn execute_x86_64_inner(
                 };
                 if should_branch {
                     state.rip =
-                        checked_branch_target(ip, instruction.near_branch_target(), code.len())?;
+                        checked_branch_target(ip, instruction.near_branch_target(), code_base, code_length)?;
                 } else {
                     state.rip = next_ip;
                 }
@@ -2424,7 +2424,7 @@ fn execute_x86_64_inner(
                 let take = condition(&state, mnemonic).unwrap_or(false);
                 if take {
                     state.rip =
-                        checked_branch_target(ip, instruction.near_branch_target(), code.len())?;
+                        checked_branch_target(ip, instruction.near_branch_target(), code_base, code_length)?;
                 } else {
                     state.rip = next_ip;
                 }
@@ -2481,7 +2481,7 @@ fn execute_x86_64_inner(
                     return Err(CpuError::UnsupportedInstruction { ip, mnemonic });
                 }
                 let target =
-                    checked_branch_target(ip, instruction.near_branch_target(), code.len())?;
+                    checked_branch_target(ip, instruction.near_branch_target(), code_base, code_length)?;
                 push_u64(&mut state, ip, next_ip)?;
                 state.call_depth = state.call_depth.checked_add(1).ok_or(CpuError::StepLimit)?;
                 state.rip = target;
