@@ -8,10 +8,10 @@ pub mod hle;
 
 use ixr_cpu::{execute_x86_64_mapped_in_place, CpuError, CpuState};
 use ixr_loader::{
-    pe::{parse_pe32_plus, Pe32PlusImage, PeDataDirectory, PeError, PeImportError, PeMapError},
+    pe::{parse_pe32_plus, Pe32PlusImage, PeDataDirectory, PeError, PeImportError, PeImportResolutionError, PeImportResolutionReport, PeMapError},
     read_cached_range_scoped, read_decoded_range_cached_scoped, CachedDecodeError, CachedRead, DecodedRangeRead,
 };
-use ixr_memory::{GuestAddressSpace, GuestMemoryError, GuestPageProtection, MemoryBudget, ReserveError};
+use ixr_memory::{GuestAddressSpace, GuestMemoryAccess, GuestMemoryError, GuestPageProtection, MemoryBudget, ReserveError};
 use ixr_resource::chunks::{ChunkDescriptor, ChunkTable, ChunkTableError};
 use ixr_resource::decompression::{DecompressionWorkspace, WorkspaceError};
 use ixr_resource::stream::{PackageReader, StreamError};
@@ -131,6 +131,43 @@ impl core::fmt::Display for RuntimeError {
 impl std::error::Error for RuntimeError {}
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum RuntimeHleError {
+    GuestMemoryUnavailable,
+    ShimAddressNotExecutable { address: u64 },
+    ShimTable(hle::HleShimError),
+}
+
+impl core::fmt::Display for RuntimeHleError {
+    fn fmt(&self, f: &mut core::fmt::Formatter<'_>) -> core::fmt::Result {
+        match self {
+            Self::GuestMemoryUnavailable => f.write_str("guest memory is not available"),
+            Self::ShimAddressNotExecutable { address } =>
+                write!(f, "HLE shim address {address:#x} is not executable guest memory"),
+            Self::ShimTable(error) => write!(f, "HLE shim registration failed: {error}"),
+        }
+    }
+}
+impl std::error::Error for RuntimeHleError {}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum RuntimePeImportError {
+    InvalidImage(PeError),
+    GuestMemoryUnavailable,
+    Resolution(PeImportResolutionError),
+}
+
+impl core::fmt::Display for RuntimePeImportError {
+    fn fmt(&self, f: &mut core::fmt::Formatter<'_>) -> core::fmt::Result {
+        match self {
+            Self::InvalidImage(error) => write!(f, "invalid PE32+ image: {error:?}"),
+            Self::GuestMemoryUnavailable => f.write_str("guest memory is not available for PE import resolution"),
+            Self::Resolution(error) => write!(f, "PE import resolution failed: {error}"),
+        }
+    }
+}
+impl std::error::Error for RuntimePeImportError {}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct RuntimeStatus {
     pub state: RuntimeState,
     pub memory_ready: bool,
@@ -239,6 +276,7 @@ pub struct Runtime {
     chunk_tables_v2: Vec<RuntimeChunkTableV2>,
     guest_memory: Option<GuestAddressSpace>,
     hle_registry: hle::HleRegistry,
+    hle_shims: hle::HleShimTable,
 }
 
 fn section_end(section: &ixr_loader::pe::PeSection) -> u64 {
@@ -258,6 +296,7 @@ impl Runtime {
             chunk_tables_v2: Vec::new(),
             guest_memory: None,
             hle_registry: hle::HleRegistry::new(),
+            hle_shims: hle::HleShimTable::new(),
         }
     }
 
@@ -299,10 +338,43 @@ impl Runtime {
     pub fn guest_memory(&self) -> Option<&GuestAddressSpace> { self.guest_memory.as_ref() }
     pub fn guest_memory_mut(&mut self) -> Option<&mut GuestAddressSpace> { self.guest_memory.as_mut() }
 
-    /// Runtime-owned import metadata registry. Entries are IDs only; no host API
-    /// behavior or guest executable shim is installed by this registry.
+    /// Runtime-owned import metadata registry. Entries are IDs only; host API
+    /// behavior is not implemented by registering an import.
     pub fn hle_registry(&self) -> &hle::HleRegistry { &self.hle_registry }
     pub fn hle_registry_mut(&mut self) -> &mut hle::HleRegistry { &mut self.hle_registry }
+
+    /// Maps an HLE API ID to an already-mapped executable guest shim.
+    /// The address is checked against the current guest page protections.
+    pub fn register_hle_shim(
+        &mut self,
+        api_id: hle::HleApiId,
+        guest_address: u64,
+    ) -> Result<(), RuntimeHleError> {
+        let memory = self.guest_memory.as_ref().ok_or(RuntimeHleError::GuestMemoryUnavailable)?;
+        if memory.check_access(guest_address, 1, GuestMemoryAccess::Execute).is_err() {
+            return Err(RuntimeHleError::ShimAddressNotExecutable { address: guest_address });
+        }
+        self.hle_shims.register(api_id, guest_address)
+            .map_err(RuntimeHleError::ShimTable)
+    }
+
+    pub fn hle_shims(&self) -> &hle::HleShimTable { &self.hle_shims }
+
+    /// Resolves a mapped PE32+ image's imports through the Runtime-owned HLE
+    /// registry and shim table. IAT patching remains transactional. This only
+    /// installs guest function pointers; it does not execute or emulate host APIs.
+    pub fn resolve_pe32_plus_imports(
+        &mut self,
+        image_bytes: &[u8],
+        load_base: u64,
+    ) -> Result<PeImportResolutionReport, RuntimePeImportError> {
+        let image = parse_pe32_plus(image_bytes).map_err(RuntimePeImportError::InvalidImage)?;
+        let resolver = hle::HleImportResolver::new(&self.hle_registry, &self.hle_shims);
+        let memory = self.guest_memory.as_mut()
+            .ok_or(RuntimePeImportError::GuestMemoryUnavailable)?;
+        image.resolve_imports_into(memory, load_base, &resolver)
+            .map_err(RuntimePeImportError::Resolution)
+    }
 
     /// Validates and maps one AMD64 PE32+ image at its preferred ImageBase.
     pub fn load_pe32_plus(&mut self, bytes: &[u8]) -> Result<Pe32PlusLoadReport, RuntimeError> {
@@ -896,6 +968,7 @@ impl Runtime {
     pub fn stop(&mut self) -> Result<(), RuntimeError> {
         self.status.transition(RuntimeState::Stopped)?;
         self.guest_memory = None;
+        self.hle_shims = hle::HleShimTable::new();
         self.chunk_tables.clear();
         self.chunk_tables_v2.clear();
         self.packages.clear();
@@ -1022,6 +1095,74 @@ mod tests {
         bytes[SECTION_OFFSET + 36..SECTION_OFFSET + 40].copy_from_slice(&0x6000_0000u32.to_le_bytes());
         bytes[0x200..0x400].fill(0xA5);
         bytes
+    }
+
+    fn pe32_plus_writable_import_fixture() -> Vec<u8> {
+        const PE_OFFSET: usize = 0x80;
+        const COFF_OFFSET: usize = PE_OFFSET + 4;
+        const OPTIONAL_OFFSET: usize = COFF_OFFSET + 20;
+        const SECTION_OFFSET: usize = OPTIONAL_OFFSET + 0xf0;
+        let mut bytes = vec![0u8; 0x800];
+        let base = pe32_plus_fixture();
+        bytes[..base.len()].copy_from_slice(&base);
+
+        bytes[COFF_OFFSET + 2..COFF_OFFSET + 4].copy_from_slice(&2u16.to_le_bytes());
+        bytes[OPTIONAL_OFFSET + 56..OPTIONAL_OFFSET + 60].copy_from_slice(&0x3000u32.to_le_bytes());
+        bytes[OPTIONAL_OFFSET + 112 + 8..OPTIONAL_OFFSET + 112 + 12].copy_from_slice(&0x2040u32.to_le_bytes());
+        bytes[OPTIONAL_OFFSET + 112 + 12..OPTIONAL_OFFSET + 112 + 16].copy_from_slice(&0x28u32.to_le_bytes());
+
+        let idata = SECTION_OFFSET + 40;
+        bytes[idata..idata + 8].copy_from_slice(b".idata\\0\\0");
+        bytes[idata + 8..idata + 12].copy_from_slice(&0x400u32.to_le_bytes());
+        bytes[idata + 12..idata + 16].copy_from_slice(&0x2000u32.to_le_bytes());
+        bytes[idata + 16..idata + 20].copy_from_slice(&0x400u32.to_le_bytes());
+        bytes[idata + 20..idata + 24].copy_from_slice(&0x400u32.to_le_bytes());
+        bytes[idata + 36..idata + 40].copy_from_slice(&0xC000_0040u32.to_le_bytes());
+
+        // Import descriptor and its all-zero terminator.
+        bytes[0x440..0x468].fill(0);
+        bytes[0x440..0x444].copy_from_slice(&0x2080u32.to_le_bytes());
+        bytes[0x44c..0x450].copy_from_slice(&0x20C0u32.to_le_bytes());
+        bytes[0x450..0x454].copy_from_slice(&0x20A0u32.to_le_bytes());
+
+        // Name import, ordinal import, then thunk terminator.
+        bytes[0x480..0x488].copy_from_slice(&0x2100u64.to_le_bytes());
+        bytes[0x488..0x490].copy_from_slice(&((1u64 << 63) | 7).to_le_bytes());
+        bytes[0x490..0x498].copy_from_slice(&0u64.to_le_bytes());
+        bytes[0x4C0..0x4CD].copy_from_slice(b"KERNEL32.dll\\0");
+        bytes[0x500..0x502].copy_from_slice(&0x42u16.to_le_bytes());
+        bytes[0x502..0x508].copy_from_slice(b"Sleep\\0");
+        bytes
+    }
+
+    fn runtime_with_import_fixture(register_ordinal_shim: bool) -> (Runtime, Vec<u8>) {
+        let bytes = pe32_plus_writable_import_fixture();
+        let mut runtime = Runtime::new(RuntimeConfig {
+            memory_budget_bytes: 0x20_000,
+            resource_cache_bytes: 0x1000,
+        });
+        runtime.bootstrap().unwrap();
+        runtime.load_pe32_plus(&bytes).unwrap();
+
+        let shim_base = 0x5000_0000;
+        {
+            let budget = runtime.memory_budget().unwrap().clone();
+            let memory = runtime.guest_memory_mut().unwrap();
+            let shim = memory.map_region(&budget, shim_base, 0x1000).unwrap();
+            shim.write(shim_base + 0x10, &[0xC3]).unwrap();
+            shim.write(shim_base + 0x20, &[0xC3]).unwrap();
+            memory.protect_range(shim_base, 0x1000, GuestPageProtection::READ_EXECUTE).unwrap();
+        }
+
+        runtime.hle_registry_mut()
+            .register_name(b"KERNEL32.dll", b"Sleep", hle::HleApiId(11)).unwrap();
+        runtime.hle_registry_mut()
+            .register_ordinal(b"KERNEL32.dll", 7, hle::HleApiId(12)).unwrap();
+        runtime.register_hle_shim(hle::HleApiId(11), shim_base + 0x10).unwrap();
+        if register_ordinal_shim {
+            runtime.register_hle_shim(hle::HleApiId(12), shim_base + 0x20).unwrap();
+        }
+        (runtime, bytes)
     }
 
     #[test]
@@ -1357,6 +1498,46 @@ mod tests {
 
         runtime.stop().unwrap();
         assert_eq!(budget.used_bytes(), 0);
+    }
+
+    #[test]
+    fn runtime_hle_registry_resolves_pe_imports_into_guest_iat() {
+        let (mut runtime, image_bytes) = runtime_with_import_fixture(true);
+        let report = runtime.resolve_pe32_plus_imports(&image_bytes, 0x1_4000_0000).unwrap();
+        assert_eq!(report, PeImportResolutionReport {
+            modules_resolved: 1,
+            symbols_resolved: 2,
+        });
+
+        let memory = runtime.guest_memory().unwrap();
+        let mut named = [0u8; 8];
+        let mut ordinal = [0u8; 8];
+        memory.read(0x1_4000_0000 + 0x20A0, &mut named).unwrap();
+        memory.read(0x1_4000_0000 + 0x20A8, &mut ordinal).unwrap();
+        assert_eq!(u64::from_le_bytes(named), 0x5000_0010);
+        assert_eq!(u64::from_le_bytes(ordinal), 0x5000_0020);
+        assert!(memory.check_access(0x5000_0010, 1, GuestMemoryAccess::Execute).is_ok());
+        assert!(memory.check_access(0x5000_0020, 1, GuestMemoryAccess::Execute).is_ok());
+    }
+
+    #[test]
+    fn missing_hle_shim_does_not_partially_patch_pe_iat() {
+        let (mut runtime, image_bytes) = runtime_with_import_fixture(false);
+        assert!(matches!(
+            runtime.resolve_pe32_plus_imports(&image_bytes, 0x1_4000_0000),
+            Err(RuntimePeImportError::Resolution(PeImportResolutionError::UnresolvedImport {
+                symbol: ixr_loader::pe::PeImportSymbol::Ordinal { ordinal: 7 },
+                ..
+            }))
+        ));
+
+        let memory = runtime.guest_memory().unwrap();
+        let mut named = [0xFFu8; 8];
+        let mut ordinal = [0xFFu8; 8];
+        memory.read(0x1_4000_0000 + 0x20A0, &mut named).unwrap();
+        memory.read(0x1_4000_0000 + 0x20A8, &mut ordinal).unwrap();
+        assert_eq!(named, [0; 8]);
+        assert_eq!(ordinal, [0; 8]);
     }
 
     #[test]
