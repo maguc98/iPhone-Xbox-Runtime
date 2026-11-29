@@ -1,3 +1,5 @@
+pub mod hle;
+
 //! IXR runtime lifecycle and bootstrap primitives.
 //!
 //! Bootstrap is deliberately conservative: it creates shared memory accounting
@@ -236,6 +238,7 @@ pub struct Runtime {
     chunk_tables: Vec<RuntimeChunkTable>,
     chunk_tables_v2: Vec<RuntimeChunkTableV2>,
     guest_memory: Option<GuestAddressSpace>,
+    hle_registry: hle::HleRegistry,
 }
 
 fn section_end(section: &ixr_loader::pe::PeSection) -> u64 {
@@ -254,6 +257,7 @@ impl Runtime {
             chunk_tables: Vec::new(),
             chunk_tables_v2: Vec::new(),
             guest_memory: None,
+            hle_registry: hle::HleRegistry::new(),
         }
     }
 
@@ -294,6 +298,11 @@ impl Runtime {
 
     pub fn guest_memory(&self) -> Option<&GuestAddressSpace> { self.guest_memory.as_ref() }
     pub fn guest_memory_mut(&mut self) -> Option<&mut GuestAddressSpace> { self.guest_memory.as_mut() }
+
+    /// Runtime-owned import metadata registry. Entries are IDs only; no host API
+    /// behavior or guest executable shim is installed by this registry.
+    pub fn hle_registry(&self) -> &hle::HleRegistry { &self.hle_registry }
+    pub fn hle_registry_mut(&mut self) -> &mut hle::HleRegistry { &mut self.hle_registry }
 
     /// Validates and maps one AMD64 PE32+ image at its preferred ImageBase.
     pub fn load_pe32_plus(&mut self, bytes: &[u8]) -> Result<Pe32PlusLoadReport, RuntimeError> {
