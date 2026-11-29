@@ -2558,6 +2558,39 @@ mod tests {
     }
 
     #[test]
+    fn interpreter_reads_and_writes_across_separate_high_virtual_memory_regions() {
+        use ixr_memory::{GuestAddressSpace, MemoryBudget};
+
+        const IMAGE_DATA_BASE: u64 = 0x1_4000_0000;
+        const STACK_BASE: u64 = 0x7000_0000;
+        let budget = MemoryBudget::new(0x3000);
+        let mut space = GuestAddressSpace::new();
+        space.map_region(&budget, IMAGE_DATA_BASE, 0x2000).unwrap();
+        space.map_region(&budget, STACK_BASE, 0x1000).unwrap();
+
+        // mov rbx,0x140001000 ; mov eax,42 ; mov [rbx],eax ; ret
+        let code = [
+            0x48, 0xBB, 0x00, 0x10, 0x00, 0x40, 0x01, 0x00, 0x00, 0x00,
+            0xB8, 0x2A, 0x00, 0x00, 0x00,
+            0x89, 0x03,
+            0xC3,
+        ];
+        let state = CpuState::try_with_address_space(space, STACK_BASE + 0x1000).unwrap();
+        let result = execute_x86_64(&code, state, 16).unwrap();
+        assert_eq!(result.rax(), 42);
+        assert_eq!(result.instruction_pointer(), code.len() as u64);
+        assert_eq!(result.guest_region_count(), 2);
+
+        let mut retained_space = result.into_address_space();
+        let mut stored = [0_u8; 4];
+        retained_space.read(IMAGE_DATA_BASE + 0x1000, &mut stored).unwrap();
+        assert_eq!(u32::from_le_bytes(stored), 42);
+        assert_eq!(budget.used_bytes(), 0x3000);
+        drop(retained_space);
+        assert_eq!(budget.used_bytes(), 0);
+    }
+
+    #[test]
     fn windows_x64_call_frame_uses_registers_shadow_space_stack_args_and_alignment() {
         // Sum RCX/RDX/R8/R9 and three stack arguments at +0x28/+0x30/+0x38.
         // Load each stack value with MOV, then add through R10; the final RET
