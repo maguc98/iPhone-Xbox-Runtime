@@ -293,6 +293,7 @@ pub struct Runtime {
     hle_registry: hle::HleRegistry,
     hle_shims: hle::HleShimTable,
     hle_functions: hle::HleFunctionTable,
+    hle_virtual_memory: hle::HleVirtualMemory,
 }
 
 fn section_end(section: &ixr_loader::pe::PeSection) -> u64 {
@@ -314,6 +315,7 @@ impl Runtime {
             hle_registry: hle::HleRegistry::new(),
             hle_shims: hle::HleShimTable::new(),
             hle_functions: hle::HleFunctionTable::new(),
+            hle_virtual_memory: hle::HleVirtualMemory::new(),
         }
     }
 
@@ -585,6 +587,8 @@ impl Runtime {
         let mut dispatcher = hle::HleCallDispatcher::new(
             &self.hle_shims,
             &self.hle_functions,
+            &budget,
+            &mut self.hle_virtual_memory,
         );
         let execution = execute_x86_64_mapped_in_place_with_handler(
             entry_point,
@@ -1083,6 +1087,7 @@ impl Runtime {
         self.hle_registry = hle::HleRegistry::new();
         self.hle_shims = hle::HleShimTable::new();
         self.hle_functions = hle::HleFunctionTable::new();
+        self.hle_virtual_memory = hle::HleVirtualMemory::new();
         self.chunk_tables.clear();
         self.chunk_tables_v2.clear();
         self.packages.clear();
@@ -1656,8 +1661,8 @@ mod tests {
 
     #[test]
     fn runtime_executes_pe_iat_call_through_registered_hle_function() {
-        fn return_rcx(state: &mut CpuState) -> Result<u64, CpuError> {
-            Ok(state.windows_x64_integer_argument(0).unwrap_or(0))
+        fn return_rcx(context: &mut hle::HleExecutionContext<'_>) -> Result<u64, CpuError> {
+            Ok(context.argument(0).unwrap_or(0))
         }
 
         // Self-authored PE code:
@@ -1733,10 +1738,10 @@ mod tests {
             resource_cache_bytes: 0x100,
         });
         runtime.bootstrap().unwrap();
-        assert_eq!(runtime.install_kernel32_baseline_hle().unwrap(), 6);
-        assert_eq!(runtime.hle_registry().len(), 6);
-        assert_eq!(runtime.hle_shims().len(), 6);
-        assert_eq!(runtime.hle_functions().len(), 6);
+        assert_eq!(runtime.install_kernel32_baseline_hle().unwrap(), 9);
+        assert_eq!(runtime.hle_registry().len(), 9);
+        assert_eq!(runtime.hle_shims().len(), 9);
+        assert_eq!(runtime.hle_functions().len(), 9);
 
         runtime.mark_graphics_ready().unwrap();
         runtime.start().unwrap();
