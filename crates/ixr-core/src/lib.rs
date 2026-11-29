@@ -1572,6 +1572,70 @@ mod tests {
     }
 
     #[test]
+    fn runtime_executes_pe_iat_call_through_registered_hle_function() {
+        fn return_rcx(state: &mut CpuState) -> Result<u64, CpuError> {
+            Ok(state.windows_x64_integer_argument(0).unwrap_or(0))
+        }
+
+        // Self-authored PE code:
+        // mov ecx, 0x55 ; call qword ptr [rip + 0x1095] ; ret
+        // The IAT slot at RVA 0x20A0 is populated with the HLE shim address.
+        let mut bytes = pe32_plus_writable_import_fixture();
+        bytes[0x200..0x20C].copy_from_slice(&[
+            0xB9, 0x55, 0x00, 0x00, 0x00,
+            0xFF, 0x15, 0x95, 0x10, 0x00, 0x00,
+            0xC3,
+        ]);
+
+        let mut runtime = Runtime::new(RuntimeConfig {
+            memory_budget_bytes: 4 * 1024 * 1024,
+            resource_cache_bytes: 0x100,
+        });
+        runtime.bootstrap().unwrap();
+
+        const SHIM_BASE: u64 = 0x5000_0000;
+        runtime.allocate_guest_memory(SHIM_BASE, 0x1000).unwrap();
+        {
+            let memory = runtime.guest_memory_mut().unwrap();
+            memory.write(SHIM_BASE + 0x10, &[0xC3]).unwrap();
+            memory.write(SHIM_BASE + 0x20, &[0xC3]).unwrap();
+            memory.protect_range(
+                SHIM_BASE,
+                0x1000,
+                GuestPageProtection::READ_EXECUTE,
+            ).unwrap();
+        }
+
+        runtime.hle_registry_mut()
+            .register_name(b"KERNEL32.dll", b"Sleep", hle::HleApiId(11)).unwrap();
+        runtime.hle_registry_mut()
+            .register_ordinal(b"KERNEL32.dll", 7, hle::HleApiId(12)).unwrap();
+        runtime.register_hle_shim(hle::HleApiId(11), SHIM_BASE + 0x10).unwrap();
+        runtime.register_hle_shim(hle::HleApiId(12), SHIM_BASE + 0x20).unwrap();
+        runtime.register_hle_function(hle::HleApiId(11), return_rcx).unwrap();
+        runtime.register_hle_function(hle::HleApiId(12), return_rcx).unwrap();
+
+        runtime.mark_graphics_ready().unwrap();
+        runtime.start().unwrap();
+
+        let report = runtime.load_and_execute_pe32_plus(&bytes, 32).unwrap();
+        assert_eq!(report.entry_point, 0x1_4000_1000);
+        assert_eq!(report.rax, 0x55);
+        assert_eq!(report.final_instruction_pointer, 0x1_4000_100C);
+
+        let memory = runtime.guest_memory().unwrap();
+        let mut named_iat = [0u8; 8];
+        let mut ordinal_iat = [0u8; 8];
+        memory.read(0x1_4000_20A0, &mut named_iat).unwrap();
+        memory.read(0x1_4000_20A8, &mut ordinal_iat).unwrap();
+        assert_eq!(u64::from_le_bytes(named_iat), SHIM_BASE + 0x10);
+        assert_eq!(u64::from_le_bytes(ordinal_iat), SHIM_BASE + 0x20);
+        assert_eq!(memory.region_count(), 4, "shim, image, data and stack must coexist");
+
+        runtime.stop().unwrap();
+    }
+
+    #[test]
     fn runtime_maps_and_executes_a_synthetic_pe_entry_point() {
         // The PE .text entry point contains self-authored x86-64:
         // mov eax, 42 ; ret. No external imports or game code are involved.
