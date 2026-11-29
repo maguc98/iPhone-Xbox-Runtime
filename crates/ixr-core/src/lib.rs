@@ -2045,7 +2045,7 @@ mod tests {
         memory.read(0x1_4000_20A0, &mut get_proc_address_iat).unwrap();
         assert_eq!(u64::from_le_bytes(get_proc_address_iat), 0x6000_0140);
         assert_eq!(
-            runtime.hle_virtual_memory.main_module_base,
+            runtime.hle_virtual_memory.main_module_base(),
             Some(0x1_4000_0000),
         );
 
