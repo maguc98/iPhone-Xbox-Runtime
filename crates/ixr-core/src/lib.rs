@@ -201,6 +201,16 @@ pub struct Pe32PlusLoadReport {
     pub absolute_relocations_skipped: u32,
 }
 
+/// Result of mapping a PE32+ image and executing its bounded entry-point code.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct PeExecutionReport {
+    pub load: Pe32PlusLoadReport,
+    pub entry_point: u64,
+    pub executable_bytes: usize,
+    pub final_instruction_pointer: u64,
+    pub rax: u64,
+}
+
 #[derive(Debug)]
 struct RuntimeChunkTable {
     package_index: usize,
@@ -226,6 +236,10 @@ pub struct Runtime {
     chunk_tables: Vec<RuntimeChunkTable>,
     chunk_tables_v2: Vec<RuntimeChunkTableV2>,
     guest_memory: Option<GuestAddressSpace>,
+}
+
+fn section_end(section: &ixr_loader::pe::PeSection) -> u64 {
+    section.virtual_end()
 }
 
 impl Runtime {
@@ -298,6 +312,103 @@ impl Runtime {
     ) -> Result<Pe32PlusLoadReport, RuntimeError> {
         let image = parse_pe32_plus(bytes).map_err(RuntimeError::PeImage)?;
         self.load_parsed_pe32_plus(image, load_base)
+    }
+
+    /// Maps a PE32+ image at its preferred base and executes the bounded code
+    /// span containing its declared entry point. This is a loader/interpreter
+    /// integration probe: imports are not resolved and this is not a Windows
+    /// process environment.
+    pub fn load_and_execute_pe32_plus(
+        &mut self,
+        bytes: &[u8],
+        max_steps: usize,
+    ) -> Result<PeExecutionReport, RuntimeError> {
+        if self.status.state != RuntimeState::Running {
+            return Err(RuntimeError::InvalidTransition {
+                from: self.status.state,
+                to: RuntimeState::Running,
+            });
+        }
+
+        let image = parse_pe32_plus(bytes).map_err(RuntimeError::PeImage)?;
+        let entry_point_rva = image.entry_point_rva;
+        if entry_point_rva == 0 {
+            return Err(RuntimeError::PeImage(PeError::InvalidEntryPoint {
+                address: entry_point_rva,
+            }));
+        }
+        let entry_section = image.sections.iter().find(|section| {
+            section.is_executable()
+                && u64::from(entry_point_rva) >= u64::from(section.virtual_address)
+                && u64::from(entry_point_rva) < section.virtual_end()
+        }).ok_or(RuntimeError::PeImage(PeError::InvalidEntryPoint {
+            address: entry_point_rva,
+        }))?;
+        let executable_bytes = usize::try_from(
+            section_end(entry_section) - u64::from(entry_point_rva),
+        ).map_err(|_| RuntimeError::PeImage(PeError::InvalidEntryPoint {
+            address: entry_point_rva,
+        }))?;
+        if executable_bytes == 0 {
+            return Err(RuntimeError::PeImage(PeError::InvalidEntryPoint {
+                address: entry_point_rva,
+            }));
+        }
+
+        let load = self.load_parsed_pe32_plus(image, image.image_base)?;
+        let entry_point = load.mapped_base.checked_add(u64::from(entry_point_rva))
+            .ok_or(RuntimeError::PeImage(PeError::InvalidEntryPoint {
+                address: entry_point_rva,
+            }))?;
+
+        let budget = self.memory_budget.as_ref().ok_or(RuntimeError::InvalidTransition {
+            from: self.status.state,
+            to: RuntimeState::Running,
+        })?.clone();
+        let mut address_space = self.guest_memory.take()
+            .unwrap_or_else(GuestAddressSpace::new);
+
+        for (base, size) in [
+            (DEFAULT_GUEST_DATA_BASE, DEFAULT_GUEST_DATA_SIZE),
+            (DEFAULT_GUEST_STACK_BASE, DEFAULT_GUEST_STACK_SIZE),
+        ] {
+            if address_space.contains(base, size) {
+                continue;
+            }
+            if address_space.overlaps(base, size) {
+                self.guest_memory = Some(address_space);
+                return Err(RuntimeError::GuestMemory(GuestMemoryError::RegionOverlap {
+                    address: base,
+                    size,
+                }));
+            }
+            if let Err(error) = address_space.map_region(&budget, base, size) {
+                self.guest_memory = Some(address_space);
+                return Err(RuntimeError::GuestMemory(error));
+            }
+        }
+
+        let stack_top = DEFAULT_GUEST_STACK_BASE + DEFAULT_GUEST_STACK_SIZE as u64;
+        let mut state = match CpuState::try_with_address_space(address_space, stack_top) {
+            Ok(state) => state,
+            Err(error) => return Err(RuntimeError::Cpu(error)),
+        };
+        let execution = execute_x86_64_mapped_in_place(
+            entry_point,
+            executable_bytes,
+            &mut state,
+            max_steps,
+        );
+        let report = PeExecutionReport {
+            load,
+            entry_point,
+            executable_bytes,
+            final_instruction_pointer: state.instruction_pointer(),
+            rax: state.rax(),
+        };
+        self.guest_memory = Some(state.into_address_space());
+        execution.map_err(RuntimeError::Cpu)?;
+        Ok(report)
     }
 
     fn load_parsed_pe32_plus(
@@ -1186,6 +1297,44 @@ mod tests {
         assert_eq!(&memory.as_slice()[..0x200], &bytes[..0x200]);
         assert_eq!(&memory.as_slice()[0x1000..0x1200], &bytes[0x200..0x400]);
         assert!(memory.as_slice()[0x1200..0x1300].iter().all(|byte| *byte == 0));
+
+        runtime.stop().unwrap();
+        assert_eq!(budget.used_bytes(), 0);
+    }
+
+    #[test]
+    fn runtime_maps_and_executes_a_synthetic_pe_entry_point() {
+        // The PE .text entry point contains self-authored x86-64:
+        // mov eax, 42 ; ret. No external imports or game code are involved.
+        let mut bytes = pe32_plus_fixture();
+        bytes[0x200..0x206].copy_from_slice(&[
+            0xB8, 0x2A, 0x00, 0x00, 0x00, 0xC3,
+        ]);
+
+        let mut runtime = Runtime::new(RuntimeConfig {
+            memory_budget_bytes: 4 * 1024 * 1024,
+            resource_cache_bytes: 0x100,
+        });
+        runtime.bootstrap().unwrap();
+        runtime.mark_graphics_ready().unwrap();
+        runtime.start().unwrap();
+        let budget = runtime.memory_budget().unwrap().clone();
+
+        let report = runtime.load_and_execute_pe32_plus(&bytes, 16).unwrap();
+        assert_eq!(report.load.image_base, 0x1_4000_0000);
+        assert_eq!(report.load.mapped_base, 0x1_4000_0000);
+        assert_eq!(report.load.entry_point_rva, 0x1000);
+        assert_eq!(report.entry_point, 0x1_4000_1000);
+        assert_eq!(report.executable_bytes, 0x300);
+        assert_eq!(report.rax, 42);
+        assert_eq!(report.final_instruction_pointer, 0x1_4000_1006);
+
+        let memory = runtime.guest_memory().unwrap();
+        let mut entry_bytes = [0_u8; 6];
+        memory.read(report.entry_point, &mut entry_bytes).unwrap();
+        assert_eq!(entry_bytes, [0xB8, 0x2A, 0x00, 0x00, 0x00, 0xC3]);
+        assert_eq!(memory.region_count(), 3, "PE image, data and stack must share one retained guest address space");
+        assert_eq!(budget.used_bytes(), 0x2000 + DEFAULT_GUEST_DATA_SIZE + DEFAULT_GUEST_STACK_SIZE);
 
         runtime.stop().unwrap();
         assert_eq!(budget.used_bytes(), 0);
