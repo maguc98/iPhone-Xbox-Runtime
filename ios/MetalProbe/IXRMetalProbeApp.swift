@@ -14,6 +14,7 @@ struct ProbeView: View {
     @State private var streamMetalProbeCompleted = false
     @State private var v2AssetProbeCompleted = false
     @State private var cpuInterpreterProbeCompleted = false
+    @State private var selectedGuestMemoryKiB = 128
     @State private var rpf9HeaderProbeCompleted = false
     @State private var runtimeHandle: OpaquePointer?
 
@@ -92,6 +93,32 @@ struct ProbeView: View {
 
     private var controls: some View {
         ScrollView {
+            Menu {
+                ForEach([128, 256, 512, 1024], id: \.self) { size in
+                    Button("\(size) KiB") {
+                        selectedGuestMemoryKiB = size
+                        cpuInterpreterProbeCompleted = false
+                    }
+                }
+            } label: {
+                HStack(spacing: 10) {
+                    Label("CPU Guest Memory", systemImage: "memorychip")
+                        .font(.subheadline.weight(.semibold))
+                    Spacer()
+                    Text("\(selectedGuestMemoryKiB) KiB")
+                        .font(.subheadline.monospacedDigit().weight(.semibold))
+                    Image(systemName: "chevron.down")
+                        .font(.caption.weight(.bold))
+                        .foregroundStyle(.secondary)
+                }
+                .padding(.horizontal, 12)
+                .padding(.vertical, 12)
+                .background(Color(uiColor: .secondarySystemBackground), in: RoundedRectangle(cornerRadius: 12))
+                .overlay(RoundedRectangle(cornerRadius: 12).stroke(.quaternary, lineWidth: 1))
+            }
+            .disabled(running || !runtimeStarted || runtimeHandle == nil)
+            .padding(.bottom, 2)
+
             LazyVGrid(columns: [GridItem(.flexible(), spacing: 10), GridItem(.flexible(), spacing: 10)], spacing: 10) {
                 probeButton("Start Runtime", icon: "play.fill", emphasized: true, disabled: running || runtimeStarted) {
                     startPersistentRuntime()
@@ -111,7 +138,7 @@ struct ProbeView: View {
                 probeButton("V2 Asset Stream", icon: "shippingbox", disabled: running || !runtimeStarted || v2AssetProbeCompleted || runtimeHandle == nil) {
                     runV2AssetStreamProbe()
                 }
-                probeButton("x86-64 CPU Probe", icon: "cpu", disabled: running || !runtimeStarted || cpuInterpreterProbeCompleted || runtimeHandle == nil) {
+                probeButton("x86-64 · \(selectedGuestMemoryKiB) KiB", icon: "cpu", disabled: running || !runtimeStarted || cpuInterpreterProbeCompleted || runtimeHandle == nil) {
                     runX86ExecutionProbe()
                 }
                 probeButton("RPF9 Header Probe", icon: "doc.text.magnifyingglass", disabled: running || !runtimeStarted || rpf9HeaderProbeCompleted) {
@@ -700,26 +727,34 @@ struct ProbeView: View {
             return
         }
 
-        // Self-authored x86-64 fixture: mov eax, 42; ret.
-        // It validates the bounded Rust interpreter bridge only; it is not game code.
-        let program: [UInt8] = [0xB8, 0x2A, 0x00, 0x00, 0x00, 0xC3]
+        let guestMemoryKiB = selectedGuestMemoryKiB
+        let guestMemoryBytes = guestMemoryKiB * 1024
+        // Self-authored fixture: write 42 to guest offset 0x10000, read it back, and RET.
+        // This deliberately crosses the old 64 KiB boundary; it is not game code.
+        let program: [UInt8] = [
+            0x48, 0xBB, 0x00, 0x00, 0x01, 0x00, 0x00, 0x00, 0x00, 0x00,
+            0xB8, 0x2A, 0x00, 0x00, 0x00,
+            0x89, 0x03,
+            0x8B, 0x03,
+            0xC3
+        ]
         var package = Data()
         package.append(contentsOf: [0x49, 0x58, 0x52, 0x50]) // IXRP
         func appendLittleEndian<T: FixedWidthInteger>(_ value: T, to data: inout Data) {
             var littleEndian = value.littleEndian
             withUnsafeBytes(of: &littleEndian) { data.append(contentsOf: $0) }
         }
-        appendLittleEndian(UInt16(1), to: &package) // version
-        appendLittleEndian(UInt16(0), to: &package) // reserved
-        appendLittleEndian(UInt32(1), to: &package) // one resource
-        appendLittleEndian(UInt32(16), to: &package) // index offset
-        appendLittleEndian(UInt64(7), to: &package) // resource ID
-        appendLittleEndian(UInt64(40), to: &package) // payload offset
+        appendLittleEndian(UInt16(1), to: &package)
+        appendLittleEndian(UInt16(0), to: &package)
+        appendLittleEndian(UInt32(1), to: &package)
+        appendLittleEndian(UInt32(16), to: &package)
+        appendLittleEndian(UInt64(7), to: &package)
+        appendLittleEndian(UInt64(40), to: &package)
         appendLittleEndian(UInt64(program.count), to: &package)
         package.append(contentsOf: program)
 
         let packageURL = FileManager.default.temporaryDirectory
-            .appendingPathComponent("ixr-x86-probe-\(UUID().uuidString).ixrp")
+            .appendingPathComponent("ixr-x86-memory-probe-\(UUID().uuidString).ixrp")
         do {
             try package.write(to: packageURL, options: .atomic)
         } catch {
@@ -728,7 +763,7 @@ struct ProbeView: View {
         }
 
         running = true
-        report = "Opening a self-authored IXRP resource and executing six bytes through the bounded Rust x86-64 interpreter…"
+        report = "Testing guest offset 0x10000 with \(guestMemoryKiB) KiB of budgeted guest memory…"
         DispatchQueue.global(qos: .userInitiated).async {
             var packageIndex = UInt32.max
             var message = [CChar](repeating: 0, count: 1024)
@@ -757,11 +792,12 @@ struct ProbeView: View {
                     withUnsafeMutablePointer(to: &resultRAX) { raxPointer in
                         withUnsafeMutablePointer(to: &resultRIP) { ripPointer in
                             withUnsafeMutablePointer(to: &resultBytes) { bytesPointer in
-                                ixr_runtime_execute_x86_64_resource(
+                                ixr_runtime_execute_x86_64_resource_with_memory_size(
                                     handle,
                                     packageIndex,
                                     7,
-                                    16,
+                                    32,
+                                    guestMemoryBytes,
                                     raxPointer,
                                     ripPointer,
                                     bytesPointer,
@@ -777,8 +813,9 @@ struct ProbeView: View {
             lines.append("Interpreter status: \(executeStatus)")
             lines.append(String(cString: message))
             lines.append("Result: RAX=\(resultRAX) | RIP=\(resultRIP) | program_bytes=\(resultBytes)")
-            lines.append("Expected: RAX=42 | RIP=6 | program_bytes=6")
-            lines.append("Fixture provenance: SELF-AUTHORED TEST PROGRAM")
+            lines.append("Guest memory request: \(guestMemoryKiB) KiB (\(guestMemoryBytes) bytes)")
+            lines.append("Expected: RAX=42 | RIP=\(program.count) | program_bytes=\(program.count)")
+            lines.append("Memory probe address: 0x10000 | Fixture: SELF-AUTHORED TEST PROGRAM")
             lines.append("GTA VI code executed: NO")
 
             try? FileManager.default.removeItem(at: packageURL)
