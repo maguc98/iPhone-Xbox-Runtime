@@ -5,7 +5,7 @@
 //! Mapping is explicit and separate: callers must invoke `map_into` only after
 //! validation and after allocating a bounded guest memory region.
 
-use ixr_memory::{GuestMemory, GuestMemoryError, GuestPageProtection};
+use ixr_memory::{GuestAddressSpace, GuestMemory, GuestMemoryAccess, GuestMemoryError, GuestPageProtection};
 
 const DOS_HEADER_MIN_SIZE: usize = 64;
 const COFF_HEADER_SIZE: usize = 20;
@@ -124,6 +124,60 @@ pub enum PeImportError {
     TooManySymbols { module_rva: u32 },
     AllocationFailed,
 }
+
+/// Resolves one imported DLL symbol to an executable address in GuestAddressSpace.
+/// Module and symbol bytes are passed exactly as stored in the PE; callers decide
+/// how to normalize DLL names and how to expose host-implemented APIs.
+pub trait PeImportResolver {
+    fn resolve(&self, module_name: &[u8], symbol: &PeImportSymbol) -> Option<u64>;
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub struct PeImportResolutionReport {
+    pub modules_resolved: usize,
+    pub symbols_resolved: usize,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum PeImportResolutionError {
+    ImportTable(PeImportError),
+    GuestMemory(GuestMemoryError),
+    GuestImageNotMapped { base: u64, size: usize },
+    GuestBaseMismatch { expected: u64, actual: u64 },
+    IatSlotOutsideImage { rva: u32 },
+    UnresolvedImport { module_name: Vec<u8>, symbol: PeImportSymbol },
+    InvalidResolvedAddress { address: u64 },
+    ResolvedAddressNotExecutable { address: u64 },
+    AddressOverflow { rva: u32 },
+}
+
+impl std::fmt::Display for PeImportResolutionError {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        match self {
+            Self::ImportTable(error) => write!(f, "invalid PE import table: {error:?}"),
+            Self::GuestMemory(error) => write!(f, "guest memory error during import resolution: {error}"),
+            Self::GuestImageNotMapped { base, size } => {
+                write!(f, "PE image range {base:#x}+{size:#x} is not mapped")
+            }
+            Self::GuestBaseMismatch { expected, actual } => {
+                write!(f, "PE image base {actual:#x} does not match requested load base {expected:#x}")
+            }
+            Self::IatSlotOutsideImage { rva } => write!(f, "IAT slot at RVA {rva:#x} is outside the PE image"),
+            Self::UnresolvedImport { module_name, symbol } => {
+                write!(f, "unresolved import {module_name:?}!{symbol:?}")
+            }
+            Self::InvalidResolvedAddress { address } => {
+                write!(f, "resolved import address {address:#x} is not a valid user-mode address")
+            }
+            Self::ResolvedAddressNotExecutable { address } => {
+                write!(f, "resolved import address {address:#x} is not in executable guest memory")
+            }
+            Self::AddressOverflow { rva } => write!(f, "guest address overflow at IAT RVA {rva:#x}"),
+        }
+    }
+}
+
+impl std::error::Error for PeImportResolutionError {}
 
 const MAX_IMPORT_MODULES: usize = 256;
 /// Maximum across the entire import graph, not per DLL.
@@ -353,6 +407,93 @@ impl<'a> Pe32PlusImage<'a> {
             return Err(PeImportError::MissingDescriptorTerminator);
         }
         Ok(modules)
+    }
+
+    /// Resolves parsed imports and writes their guest function addresses into
+    /// the mapped image's IAT. Every module/symbol and every IAT destination is
+    /// validated before the first write, so unresolved imports do not leave a
+    /// partially patched table.
+    ///
+    /// The resolver must return addresses that already refer to executable
+    /// guest shim code. This method does not emulate Windows APIs or invoke host
+    /// functions; it only validates and patches guest-visible function pointers.
+    pub fn resolve_imports_into(
+        &self,
+        address_space: &mut GuestAddressSpace,
+        load_base: u64,
+        resolver: &dyn PeImportResolver,
+    ) -> Result<PeImportResolutionReport, PeImportResolutionError> {
+        if !address_space.contains(load_base, self.size_of_image as usize) {
+            return Err(PeImportResolutionError::GuestImageNotMapped {
+                base: load_base,
+                size: self.size_of_image as usize,
+            });
+        }
+        if !address_space.check_access(load_base, 1, GuestMemoryAccess::Read).is_ok() {
+            return Err(PeImportResolutionError::GuestImageNotMapped {
+                base: load_base,
+                size: self.size_of_image as usize,
+            });
+        }
+        if load_base.checked_add(u64::from(self.size_of_image)).is_none() {
+            return Err(PeImportResolutionError::GuestImageNotMapped {
+                base: load_base,
+                size: self.size_of_image as usize,
+            });
+        }
+
+        let imports = self.parse_imports()
+            .map_err(PeImportResolutionError::ImportTable)?;
+        let symbol_count = imports.iter().try_fold(0usize, |total, module| {
+            total.checked_add(module.symbols.len())
+        }).ok_or(PeImportResolutionError::AddressOverflow { rva: 0 })?;
+        let mut patches = Vec::new();
+        patches.try_reserve_exact(symbol_count)
+            .map_err(|_| PeImportResolutionError::ImportTable(PeImportError::AllocationFailed))?;
+
+        for module in &imports {
+            for (index, symbol) in module.symbols.iter().enumerate() {
+                let slot_delta = index.checked_mul(8)
+                    .and_then(|value| u32::try_from(value).ok())
+                    .ok_or(PeImportResolutionError::IatSlotOutsideImage { rva: module.iat_rva })?;
+                let slot_rva = module.iat_rva.checked_add(slot_delta)
+                    .ok_or(PeImportResolutionError::IatSlotOutsideImage { rva: module.iat_rva })?;
+                let slot_end = u64::from(slot_rva) + 8;
+                if slot_end > u64::from(self.size_of_image) {
+                    return Err(PeImportResolutionError::IatSlotOutsideImage { rva: slot_rva });
+                }
+                let slot_address = load_base.checked_add(u64::from(slot_rva))
+                    .ok_or(PeImportResolutionError::AddressOverflow { rva: slot_rva })?;
+
+                let resolved = resolver.resolve(&module.name, symbol).ok_or_else(|| {
+                    PeImportResolutionError::UnresolvedImport {
+                        module_name: module.name.clone(),
+                        symbol: symbol.clone(),
+                    }
+                })?;
+                // Restrict resolutions to non-null canonical user-mode pointers.
+                if resolved == 0 || resolved > 0x0000_7fff_ffff_ffff {
+                    return Err(PeImportResolutionError::InvalidResolvedAddress { address: resolved });
+                }
+                if !address_space.check_access(resolved, 1, GuestMemoryAccess::Execute).is_ok() {
+                    return Err(PeImportResolutionError::ResolvedAddressNotExecutable { address: resolved });
+                }
+                address_space.check_access(slot_address, 8, GuestMemoryAccess::Write)
+                    .map_err(PeImportResolutionError::GuestMemory)?;
+
+                patches.push((slot_address, resolved.to_le_bytes()));
+            }
+        }
+
+        for (slot_address, value) in &patches {
+            address_space.write(*slot_address, value)
+                .map_err(PeImportResolutionError::GuestMemory)?;
+        }
+
+        Ok(PeImportResolutionReport {
+            modules_resolved: imports.len(),
+            symbols_resolved: patches.len(),
+        })
     }
 
     fn read_import_string(&self, rva: u32) -> Result<Option<Vec<u8>>, PeImportError> {
