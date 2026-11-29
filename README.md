@@ -96,6 +96,12 @@ Supported page protections are `PAGE_NOACCESS`, `PAGE_READONLY`,
 `PAGE_READWRITE`, `PAGE_EXECUTE`, and `PAGE_EXECUTE_READ`; modifier flags
 and `PAGE_EXECUTE_READWRITE` are not implemented.
 
+The kernel32 baseline additionally models `GetSystemInfo` and
+`GetNativeSystemInfo` for a fixed virtual AMD64 machine (one virtual processor,
+4 KiB pages and 64 KiB allocation granularity), plus one virtual thread's
+`GetLastError`/`SetLastError` state. These values describe the guest model,
+not the iOS host.
+
 The identity handlers model only one virtual process, its initial thread, and
 one virtual processor. They are not backed by host process/thread handles and
 do not provide process creation, thread scheduling, TLS, or debugger services.
