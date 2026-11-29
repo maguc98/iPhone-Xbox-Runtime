@@ -1294,6 +1294,22 @@ mod tests {
         panic!("unterminated test UTF-16 string");
     }
 
+    fn read_test_utf16_block(state: &CpuState, address: u64, max_units: usize) -> String {
+        let mut units = Vec::new();
+        let mut previous_was_nul = false;
+        for index in 0..max_units {
+            let mut pair = [0u8; 2];
+            assert!(state.read_memory(address + (index * 2) as u64, &mut pair));
+            let unit = u16::from_le_bytes(pair);
+            if unit == 0 && previous_was_nul {
+                break;
+            }
+            units.push(unit);
+            previous_was_nul = unit == 0;
+        }
+        String::from_utf16(&units).unwrap()
+    }
+
     #[test]
     fn get_command_line_w_returns_a_stable_guest_pointer_owned_by_the_process() {
         let mut state = CpuState::try_new().unwrap();
@@ -1343,7 +1359,7 @@ mod tests {
             api_get_environment_strings_w(&mut context).unwrap()
         };
         assert_ne!(address, 0);
-        let content = read_test_utf16(&state, address, 512);
+        let content = read_test_utf16_block(&state, address, 512);
         assert!(content.contains("COMSPEC=C:\\Windows\\System32\\cmd.exe"));
         assert!(content.contains("PATH=C:\\Windows\\System32"));
         assert!(virtual_memory.environment_string_blocks.contains(&address));
