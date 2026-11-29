@@ -1814,7 +1814,7 @@ mod tests {
             resource_cache_bytes: 0x100,
         });
         runtime.bootstrap().unwrap();
-        assert_eq!(runtime.install_kernel32_baseline_hle().unwrap(), 9);
+        assert_eq!(runtime.install_kernel32_baseline_hle().unwrap(), 13);
         runtime.mark_graphics_ready().unwrap();
         runtime.start().unwrap();
 
