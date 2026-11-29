@@ -22,6 +22,7 @@ int32_t ixr_runtime_stop(IXRRuntimeHandle *handle, char *message_out, size_t mes
 int32_t ixr_runtime_status(const IXRRuntimeHandle *handle, char *message_out, size_t message_capacity);
 int32_t ixr_runtime_open_package(IXRRuntimeHandle *handle, const char *path, uint32_t *package_index_out, char *message_out, size_t message_capacity);
 int32_t ixr_runtime_execute_x86_64_resource(IXRRuntimeHandle *handle, uint32_t package_index, uint64_t resource_id, size_t max_steps, uint64_t *rax_out, uint64_t *instruction_pointer_out, size_t *program_bytes_out, char *message_out, size_t message_capacity);
+int32_t ixr_runtime_execute_pe32_plus_image(IXRRuntimeHandle *handle, const uint8_t *image, size_t image_len, size_t max_steps, uint64_t *entry_point_out, uint64_t *final_instruction_pointer_out, uint64_t *rax_out, size_t *executable_bytes_out, char *message_out, size_t message_capacity);
 int32_t ixr_runtime_open_package_v2(IXRRuntimeHandle *handle, const char *path, uint32_t *package_index_out, char *message_out, size_t message_capacity);
 int32_t ixr_runtime_read_decoded_range_v2(IXRRuntimeHandle *handle, uint32_t package_index, uint64_t resource_id, uint64_t decoded_offset, uint8_t *output_buffer, size_t output_capacity, char *message_out, size_t message_capacity);
 int32_t ixr_runtime_read_resource_range(IXRRuntimeHandle *handle, uint32_t package_index, uint64_t resource_id, uint64_t relative_offset, uint8_t *output_buffer, size_t output_capacity, char *message_out, size_t message_capacity);
