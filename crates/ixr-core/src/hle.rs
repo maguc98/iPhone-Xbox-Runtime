@@ -154,6 +154,20 @@ impl<'a> HleExecutionContext<'a> {
 
     pub fn cpu(&mut self) -> &mut CpuState { self.cpu }
 
+    pub fn last_error(&self) -> u32 { self.virtual_memory.last_error }
+    pub fn set_last_error(&mut self, error: u32) {
+        self.virtual_memory.last_error = error;
+    }
+
+    fn write_guest_bytes(&mut self, address: u64, bytes: &[u8]) -> bool {
+        if self.cpu.check_guest_memory_access(
+            address, bytes.len(), GuestMemoryAccess::Write,
+        ).is_err() {
+            return false;
+        }
+        self.cpu.write_memory(address, bytes)
+    }
+
     fn allocate_region(
         &mut self,
         requested_address: u64,
@@ -284,15 +298,21 @@ pub type HleApiFunction = for<'a> fn(&mut HleExecutionContext<'a>) -> Result<u64
 pub struct HleVirtualMemory {
     next_base: u64,
     allocations: BTreeMap<u64, usize>,
+    last_error: u32,
 }
 
 impl HleVirtualMemory {
     pub const fn new() -> Self {
-        Self { next_base: 0x2_0000_0000, allocations: BTreeMap::new() }
+        Self {
+            next_base: 0x2_0000_0000,
+            allocations: BTreeMap::new(),
+            last_error: 0,
+        }
     }
 
     pub fn allocation_count(&self) -> usize { self.allocations.len() }
     pub fn allocated_bytes(&self) -> usize { self.allocations.values().copied().sum() }
+    pub fn last_error(&self) -> u32 { self.last_error }
 }
 
 impl Default for HleVirtualMemory {
@@ -335,6 +355,10 @@ pub const API_GET_CURRENT_PROCESSOR_NUMBER: HleApiId = HleApiId(0x1005);
 pub const API_VIRTUAL_ALLOC: HleApiId = HleApiId(0x1100);
 pub const API_VIRTUAL_FREE: HleApiId = HleApiId(0x1101);
 pub const API_VIRTUAL_PROTECT: HleApiId = HleApiId(0x1102);
+pub const API_GET_SYSTEM_INFO: HleApiId = HleApiId(0x1006);
+pub const API_GET_NATIVE_SYSTEM_INFO: HleApiId = HleApiId(0x1007);
+pub const API_GET_LAST_ERROR: HleApiId = HleApiId(0x1008);
+pub const API_SET_LAST_ERROR: HleApiId = HleApiId(0x1009);
 
 /// One named export and its host implementation for a built-in HLE module.
 #[derive(Clone, Copy)]
@@ -358,10 +382,20 @@ fn api_virtual_alloc(context: &mut HleExecutionContext<'_>) -> Result<u64, CpuEr
     let allocation_type = context.argument(2).unwrap_or(0);
     let protection = context.argument(3).and_then(protection_from_windows);
     if allocation_type != MEM_RESERVE_COMMIT {
+        context.set_last_error(87); // ERROR_INVALID_PARAMETER
         return Ok(0);
     }
-    let Some(protection) = protection else { return Ok(0); };
-    Ok(context.allocate_region(address, size, protection).unwrap_or(0))
+    let Some(protection) = protection else {
+        context.set_last_error(87);
+        return Ok(0);
+    };
+    match context.allocate_region(address, size, protection) {
+        Ok(address) => Ok(address),
+        Err(_) => {
+            context.set_last_error(8); // ERROR_NOT_ENOUGH_MEMORY
+            Ok(0)
+        }
+    }
 }
 
 fn api_virtual_free(context: &mut HleExecutionContext<'_>) -> Result<u64, CpuError> {
@@ -370,9 +404,15 @@ fn api_virtual_free(context: &mut HleExecutionContext<'_>) -> Result<u64, CpuErr
     let size = context.argument(1).unwrap_or(u64::MAX);
     let free_type = context.argument(2).unwrap_or(0);
     if free_type != MEM_RELEASE || size != 0 {
+        context.set_last_error(87);
         return Ok(0);
     }
-    Ok(if context.release_region(address) { 1 } else { 0 })
+    if context.release_region(address) {
+        Ok(1)
+    } else {
+        context.set_last_error(87);
+        Ok(0)
+    }
 }
 
 fn api_virtual_protect(context: &mut HleExecutionContext<'_>) -> Result<u64, CpuError> {
@@ -380,14 +420,55 @@ fn api_virtual_protect(context: &mut HleExecutionContext<'_>) -> Result<u64, Cpu
     let size = context.argument(1).unwrap_or(0);
     let protection = context.argument(2).and_then(protection_from_windows);
     let old_pointer = context.argument(3).unwrap_or(0);
-    let Some(protection) = protection else { return Ok(0); };
-    Ok(if context.protect_region(address, size, protection, old_pointer) { 1 } else { 0 })
+    let Some(protection) = protection else {
+        context.set_last_error(87); // ERROR_INVALID_PARAMETER
+        return Ok(0);
+    };
+    if context.protect_region(address, size, protection, old_pointer) {
+        Ok(1)
+    } else {
+        context.set_last_error(87);
+        Ok(0)
+    }
+}
+
+fn api_get_last_error(context: &mut HleExecutionContext<'_>) -> Result<u64, CpuError> {
+    Ok(context.last_error() as u64)
+}
+
+fn api_set_last_error(context: &mut HleExecutionContext<'_>) -> Result<u64, CpuError> {
+    context.set_last_error(context.argument(0).unwrap_or(0) as u32);
+    Ok(0)
+}
+
+fn system_info_bytes() -> [u8; 48] {
+    let mut bytes = [0u8; 48];
+    bytes[0..2].copy_from_slice(&9u16.to_le_bytes()); // PROCESSOR_ARCHITECTURE_AMD64
+    bytes[2..4].copy_from_slice(&0u16.to_le_bytes());
+    bytes[4..8].copy_from_slice(&(GUEST_PAGE_SIZE as u32).to_le_bytes());
+    bytes[8..16].copy_from_slice(&0x0000_0000_0001_0000u64.to_le_bytes());
+    bytes[16..24].copy_from_slice(&0x0000_7FFF_FFFE_FFFFu64.to_le_bytes());
+    bytes[24..32].copy_from_slice(&1u64.to_le_bytes()); // one virtual processor
+    bytes[32..36].copy_from_slice(&1u32.to_le_bytes());
+    bytes[36..40].copy_from_slice(&8664u32.to_le_bytes()); // PROCESSOR_AMD_X8664
+    bytes[40..44].copy_from_slice(&0x1_0000u32.to_le_bytes()); // allocation granularity
+    bytes[44..46].copy_from_slice(&6u16.to_le_bytes());
+    bytes[46..48].copy_from_slice(&0u16.to_le_bytes());
+    bytes
+}
+
+fn api_get_system_info(context: &mut HleExecutionContext<'_>) -> Result<u64, CpuError> {
+    let output = context.argument(0).unwrap_or(0);
+    if output == 0 || !context.write_guest_bytes(output, &system_info_bytes()) {
+        context.set_last_error(87); // ERROR_INVALID_PARAMETER
+    }
+    Ok(0)
 }
 
 /// Minimal, deterministic kernel32 surface for a single virtual process and
 /// its initial thread. These APIs do not imply support for process creation,
 /// multi-threading, debugger services, or real host process handles.
-pub const fn kernel32_baseline_api_definitions() -> [HleApiDefinition; 9] {
+pub const fn kernel32_baseline_api_definitions() -> [HleApiDefinition; 13] {
     [
         HleApiDefinition {
             name: b"GetCurrentProcessId",
@@ -433,6 +514,26 @@ pub const fn kernel32_baseline_api_definitions() -> [HleApiDefinition; 9] {
             name: b"VirtualProtect",
             api_id: API_VIRTUAL_PROTECT,
             function: api_virtual_protect,
+        },
+        HleApiDefinition {
+            name: b"GetSystemInfo",
+            api_id: API_GET_SYSTEM_INFO,
+            function: api_get_system_info,
+        },
+        HleApiDefinition {
+            name: b"GetNativeSystemInfo",
+            api_id: API_GET_NATIVE_SYSTEM_INFO,
+            function: api_get_system_info,
+        },
+        HleApiDefinition {
+            name: b"GetLastError",
+            api_id: API_GET_LAST_ERROR,
+            function: api_get_last_error,
+        },
+        HleApiDefinition {
+            name: b"SetLastError",
+            api_id: API_SET_LAST_ERROR,
+            function: api_set_last_error,
         },
     ]
 }
