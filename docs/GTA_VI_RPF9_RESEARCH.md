@@ -75,6 +75,33 @@ Tests cover a file exactly one header long, a larger file, a truncated file,
 and checked end-offset arithmetic. Until a reproducible permitted fixture
 settles the disputed fields, the opaque remainder must stay unclassified.
 
+## Sample-free development track
+
+A local RPF/RPF9 archive is not currently available to the project owner. This
+is not a blocker for the UI, file-selection, report-export, bounds-checking,
+and synthetic-fixture regression work. It is a blocker for making new claims
+about real archive field semantics or resource layout.
+
+The iOS inspector now includes a clearly labeled **Synthetic Test** action. It
+uses an in-memory 64-byte header with invented test values and a simulated
+4096-byte file size. Its report explicitly identifies the source as synthetic;
+it must never be cited as evidence about a real GTA VI archive. The action is
+intended to validate report formatting, region-map display, and ShareLink export
+without requiring a game archive.
+
+Sample-free tasks that can proceed:
+
+- Verify file-picker cancellation and error handling.
+- Test empty, truncated, invalid-magic, header-only, and larger synthetic inputs.
+- Verify raw-header formatting and checked region boundaries.
+- Verify report sharing and file-name/source labels.
+- Keep parser hypotheses documented separately from synthetic test values.
+
+Tasks still gated on a permitted real sample or reproducible public fixture:
+- Confirm header field meanings and cross-file relationships.
+- Determine semantic TOC/payload/trailer boundaries.
+- Validate any payload/resource signatures against real data.
+
 ## Resource and rendering implications
 
 Public RPF9 research reports zlib streams and nested containers in the data area, while public viewer notes report TTPF texture stores and Xbox-oriented texture decoding paths such as BC formats and BCPack. These are useful leads for designing future format-specific modules, but they do not mean our existing IXRP zlib codec can decode all GTA VI resources.
