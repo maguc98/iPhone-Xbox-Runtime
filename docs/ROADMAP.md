@@ -114,9 +114,16 @@
 - [x] Add a bounded Windows x64 integer-call entry frame: RCX/RDX/R8/R9, 32-byte shadow space, fifth-and-later stack arguments, callee-entry RSP alignment, and guest return address; validate with a seven-argument synthetic function.
 - [x] Replace the interpreter's private fixed-size byte vector with a shared-budget multi-region GuestAddressSpace supplied by ixr-memory; all CPU data and stack accesses now resolve through mapped guest virtual-address ranges.
 - [x] Let Runtime retain a 1 MiB data region and a separate 1 MiB stack region across interpreter calls; self-authored tests verify high-VA reads/writes, repeated-run reuse, allocation rollback and release on stop.
-- [ ] Map executable resource bytes into the guest address space and fetch instructions from mapped executable regions; connect PE image entry points to the CPU execution path.
-- [ ] Add page-level protection, heap allocation, guard regions, relocations/import resolution and the minimum Windows API compatibility needed by the target engine.
+- [x] Map raw x86-64 resource bytes into a bounded guest code region and fetch instruction bytes from GuestAddressSpace rather than a host-side code slice.
+- [x] Map validated PE32+ image headers and sections into the shared guest address space; connect the declared executable-section entry point to the interpreter and validate it with a self-authored PE fixture.
+- [x] Add budgeted 4 KiB guest-page R/W/X metadata. New pages are read/write and non-executable; PE headers and sections receive rights from their section characteristics.
+- [x] Enforce guest W^X: reject any protection update or section-permission merge that would make a page both writable and executable; failed range updates are transactional.
+- [x] Apply the supported AMD64 DIR64 base-relocation entries and skip ABSOLUTE padding entries; validate relocation and failure-before-mutation cases with synthetic fixtures.
+- [x] Parse PE import descriptors and symbol names/ordinals as metadata. Import Address Table resolution and Windows API emulation are not yet implemented.
+- [ ] Add a bounded guest heap allocator and guard regions.
+- [ ] Resolve PE imports to guest HLE shims and implement the minimum Windows APIs required by the target engine.
 - [ ] Extend ABI coverage to floating-point/vector arguments, aggregate classification, unwind metadata, and exceptions before claiming broader Windows x64 ABI compatibility.
+- [x] Verify Phase 10.6 with CI Run #518: Rust host tests, iOS ARM64 and simulator builds, SwiftUI Metal Probe builds, and unsigned device IPA packaging all passed. This is build verification only; a physical iPhone launch and GTA VI compatibility test remain pending.
 
 ## Phase 9 — RPF9 Header Inspection Bridge (Synthetic Probe)
 - [x] Expose the conservative 64-byte RPF9 header recognizer through the iOS C ABI.

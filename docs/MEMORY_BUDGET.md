@@ -12,15 +12,18 @@ The first hardware target is iPhone 12 mini (A14, approximately 4 GB physical RA
 - Cache insertion evicts least-recently-used local entries to satisfy both its own capacity and the shared budget. Failed replacement preserves the previous chunk.
 - `clear` and `evict_to` explicitly release cache reservations.
 - `ixr-resource::DecompressionWorkspace` reserves compressed-input and decoded-output capacities together before allocating either buffer. It uses fallible reserve calls and releases the complete reservation when the workspace is dropped.
+- `ixr-memory::GuestMemory` reserves each guest region's byte count plus one byte of page-protection metadata per 4 KiB page. The metadata is charged to the same shared budget and released with its region.
+- Guest pages default to read/write and non-executable. PE headers and sections receive rights from their characteristics; CPU data reads/writes and instruction fetches are checked separately. Write+execute page combinations are rejected.
 - A decoder receives an immutable input slice and a fixed-size mutable output slice. Input lengths larger than the input capacity and reported output lengths larger than the output capacity are rejected.
 
-Accounting covers requested buffer sizes represented by live reservations, not all process memory, allocator metadata, any allocator capacity slack, framework allocations or OS memory. The codec callback must not allocate hidden scratch/output buffers outside this workspace if those allocations are to be accounted for. Components must reserve before allocating large transient buffers if those allocations are to be included.
+Guest page permissions are enforced by the Rust guest-memory/interpreter layer; they are not host Mach virtual-memory mappings or a claim that iOS enforces these flags on native pages. Accounting covers requested buffer sizes and page metadata represented by live reservations, not all process memory, allocator metadata, any allocator capacity slack, framework allocations or OS memory. The codec callback must not allocate hidden scratch/output buffers outside this workspace if those allocations are to be accounted for. Components must reserve before allocating large transient buffers if those allocations are to be included.
 
 ## Categories to account for
 
 | Category | Planned owner |
 |---|---|
 | Runtime/core | Runtime subsystem reservations |
+| Guest virtual memory | `GuestAddressSpace` image/code/data/stack regions plus per-page protection metadata |
 | Resource cache | `ixr-resource::ChunkCache` shared budget |
 | Decompression | `DecompressionWorkspace` input/output reservation |
 | Graphics | Metal texture/buffer reservations |
