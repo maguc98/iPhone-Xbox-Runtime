@@ -37,6 +37,7 @@ pub enum CpuError {
     DivideOverflow { ip: u64 },
     MemoryAllocationFailed { requested_bytes: usize },
     CallFrameTooLarge { argument_count: usize },
+    GuestCallDepthUnderflow { ip: u64 },
 }
 
 impl std::fmt::Display for CpuError {
@@ -64,6 +65,7 @@ impl std::fmt::Display for CpuError {
             Self::DivideOverflow { ip } => write!(f, "x86 division quotient overflow at {ip:#x}"),
             Self::MemoryAllocationFailed { requested_bytes } => write!(f, "could not allocate {requested_bytes} bytes for x86 guest memory"),
             Self::CallFrameTooLarge { argument_count } => write!(f, "Windows x64 call frame for {argument_count} arguments does not fit guest memory"),
+            Self::GuestCallDepthUnderflow { ip } => write!(f, "guest HLE return without an active call at {ip:#x}"),
         }
     }
 }
@@ -201,6 +203,26 @@ impl CpuState {
     /// this bounded guest-only buffer, never a host pointer.
     pub fn write_memory(&mut self, address: u64, bytes: &[u8]) -> bool {
         self.memory.write(address, bytes).is_ok()
+    }
+
+    /// Reads guest bytes without exposing the backing host allocation.
+    pub fn read_memory(&self, address: u64, output: &mut [u8]) -> bool {
+        self.memory.read(address, output).is_ok()
+    }
+
+    /// Completes a guest CALL intercepted by an HLE dispatcher.
+    /// The return address is popped from the guest stack and RAX receives the
+    /// integer/pointer result according to the Windows x64 ABI.
+    pub fn complete_guest_call(&mut self, return_value: u64) -> Result<(), CpuError> {
+        let ip = self.rip;
+        if self.call_depth == 0 {
+            return Err(CpuError::GuestCallDepthUnderflow { ip });
+        }
+        let return_ip = pop_u64(self, ip)?;
+        self.call_depth -= 1;
+        self.gpr[0] = return_value;
+        self.rip = return_ip;
+        Ok(())
     }
 
     /// Prepares an interpreter entry as a Windows x64 function call.
