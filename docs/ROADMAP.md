@@ -133,7 +133,9 @@
 - [x] Extend the bounded x86-64 interpreter to dispatch indirect CALL r/m64 targets into separately mapped executable guest pages, fetch from guest RX memory, and return through RET under the existing instruction-step limit.
 - [x] Add a synthetic PE end-to-end probe: resolve named and ordinal imports, patch both IAT slots, call an external guest shim, and verify the shim's RAX result returns to the PE entry point. The test shim returns a sentinel value; it does not implement Windows Sleep semantics.
 - [x] Verify Phase 10.10 with CI Run #538: Host tests, iOS ARM64, simulator ARM64/x86_64, SwiftUI Metal Probe builds, and unsigned device IPA packaging all passed. This is CI build/test verification only, not physical-device execution or GTA VI compatibility.
-- [ ] Expose controlled HLE registry/shim registration and PE import-execution controls through the iOS C ABI.
+- [x] Expose HLE named/ordinal registration, bounded guest-shim installation, and PE execution with automatic import resolution through the iOS C ABI. Shim bytecode is capped at 512 bytes per shim, each shim gets a dedicated 4 KiB RW→RX page, and the C ABI page pool is capped at 32 shims.
+- [x] Verify HLE C ABI entry points with host tests and CI Run #543: iOS ARM64/simulator Rust builds, SwiftUI Metal Probe builds, and unsigned device IPA packaging all passed.
+- [ ] Add a SwiftUI synthetic HLE-call probe and execute it on a physical iPhone 12 mini; CI compilation does not verify runtime behavior on device.
 - [ ] Add import forwarding, delay-load import handling, TLS callbacks, and process-startup ordering only as required by verified target binaries.
 - [ ] Run the updated IPA on a physical iPhone and validate guest import-call behavior; no GTA VI execution claim is made.
 
