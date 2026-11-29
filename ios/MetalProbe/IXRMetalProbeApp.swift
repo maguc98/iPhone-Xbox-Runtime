@@ -607,78 +607,86 @@ struct ProbeView: View {
     }
 
     private func runRpf9HeaderProbe() {
-        // Self-authored synthetic bytes: this is an ABI/parser regression probe,
-        // not a GTA VI archive sample. Only length and magic are validated.
-        var validFixture = [UInt8](repeating: 0, count: 64)
-        validFixture[0] = 0x39
-        validFixture[1] = 0x46
-        validFixture[2] = 0x50
-        validFixture[3] = 0x52
-        for index in 4..<64 { validFixture[index] = UInt8((index * 7) % 256) }
+        // This creates temporary self-authored files and sends each through
+        // the same URL/FileHandle/Rust path used by the real document picker.
+        // It is a file-I/O regression test, not a GTA VI archive sample.
+        var valid = [UInt8](repeating: 0, count: 64)
+        valid[0] = 0x39
+        valid[1] = 0x46
+        valid[2] = 0x50
+        valid[3] = 0x52
+        for index in 4..<64 { valid[index] = UInt8((index * 7) % 256) }
 
-        var rawOut = [UInt8](repeating: 0, count: 64)
-        var validMessage = [CChar](repeating: 0, count: 512)
-        let validStatus = validFixture.withUnsafeBufferPointer { input in
-            rawOut.withUnsafeMutableBufferPointer { raw in
-                validMessage.withUnsafeMutableBufferPointer { message in
-                    ixr_rpf9_inspect_header(
-                        input.baseAddress!, input.count,
-                        raw.baseAddress!, raw.count,
-                        message.baseAddress!, message.count
+        var invalidMagic = valid
+        invalidMagic[0] = 0x52
+        invalidMagic[1] = 0x50
+        invalidMagic[2] = 0x46
+        invalidMagic[3] = 0x37
+
+        let fixtures: [(name: String, bytes: [UInt8], expectedStatus: Int32)] = [
+            ("valid-rpf9-fixture.rpf", valid, 0),
+            ("truncated-rpf9-fixture.rpf", Array(valid.prefix(63)), 1),
+            ("invalid-magic-fixture.rpf", invalidMagic, 2)
+        ]
+
+        running = true
+        report = "Writing temporary synthetic RPF9 fixtures and reading each file through the production file-inspection path…"
+
+        DispatchQueue.global(qos: .userInitiated).async {
+            var lines = ["RPF9 FILE I/O PROBE"]
+            var allPassed = true
+            var validFileReport: String?
+
+            for fixture in fixtures {
+                let url = FileManager.default.temporaryDirectory
+                    .appendingPathComponent("ixr-\(UUID().uuidString)-\(fixture.name)")
+                do {
+                    try Data(fixture.bytes).write(to: url, options: .atomic)
+                    let inspection = try RPF9FileInspector.inspect(url: url)
+                    let statusMatches = inspection.status == fixture.expectedStatus
+                    let bytesMatch = fixture.expectedStatus != 0 || inspection.rawHeader == fixture.bytes
+                    let passed = statusMatches && bytesMatch
+                    allPassed = allPassed && passed
+
+                    lines.append(
+                        "\(fixture.name): \(passed ? "PASS" : "FAIL")"
+                        + " | expected_status=\(fixture.expectedStatus)"
+                        + " | actual_status=\(inspection.status)"
+                        + " | bytes_match=\(bytesMatch)"
                     )
+                    lines.append(inspection.message)
+
+                    if fixture.expectedStatus == 0 {
+                        validFileReport = inspection.formattedReport
+                    }
+                } catch {
+                    allPassed = false
+                    lines.append("\(fixture.name): FAIL | \(error.localizedDescription)")
                 }
+                try? FileManager.default.removeItem(at: url)
+            }
+
+            lines.append(
+                "RPF9 FILE I/O \(allPassed ? "PASS" : "FAIL")"
+                + " | fixtures=\(fixtures.count)"
+                + " | path=FileHandle → Rust C ABI"
+            )
+            lines.append("Fixture provenance: SELF-AUTHORED TEST BYTES")
+            lines.append("Real GTA archive loaded: NO")
+            lines.append("TOC / field interpretation: NOT IMPLEMENTED")
+
+            if let validFileReport {
+                lines.append("")
+                lines.append("VALID FILE REPORT")
+                lines.append(validFileReport)
+            }
+
+            DispatchQueue.main.async {
+                report = lines.joined(separator: "\n")
+                rpf9HeaderProbeCompleted = allPassed
+                running = false
             }
         }
-        let validText = String(cString: validMessage)
-        let validBytesMatch = rawOut == validFixture
-
-        let truncatedFixture = Array(validFixture.prefix(63))
-        var truncatedMessage = [CChar](repeating: 0, count: 256)
-        let truncatedStatus = truncatedFixture.withUnsafeBufferPointer { input in
-            var output = [UInt8](repeating: 0, count: 64)
-            return output.withUnsafeMutableBufferPointer { raw in
-                truncatedMessage.withUnsafeMutableBufferPointer { message in
-                    ixr_rpf9_inspect_header(
-                        input.baseAddress!, input.count,
-                        raw.baseAddress!, raw.count,
-                        message.baseAddress!, message.count
-                    )
-                }
-            }
-        }
-        let truncatedText = String(cString: truncatedMessage)
-
-        var invalidMagicFixture = validFixture
-        invalidMagicFixture[0] = 0x52
-        invalidMagicFixture[1] = 0x50
-        invalidMagicFixture[2] = 0x46
-        invalidMagicFixture[3] = 0x37
-        var invalidMessage = [CChar](repeating: 0, count: 256)
-        let invalidStatus = invalidMagicFixture.withUnsafeBufferPointer { input in
-            var output = [UInt8](repeating: 0, count: 64)
-            return output.withUnsafeMutableBufferPointer { raw in
-                invalidMessage.withUnsafeMutableBufferPointer { message in
-                    ixr_rpf9_inspect_header(
-                        input.baseAddress!, input.count,
-                        raw.baseAddress!, raw.count,
-                        message.baseAddress!, message.count
-                    )
-                }
-            }
-        }
-        let invalidText = String(cString: invalidMessage)
-
-        let success = validStatus == 0 && validBytesMatch
-            && truncatedStatus == 1 && invalidStatus == 2
-        report = [
-            "RPF9 HEADER PROBE \(success ? "PASS" : "FAIL")",
-            "Valid synthetic header: status=\(validStatus) | bytes_match=\(validBytesMatch)",
-            validText,
-            "Truncated input: status=\(truncatedStatus) | \(truncatedText)",
-            "Invalid magic: status=\(invalidStatus) | \(invalidText)",
-            "Field interpretation: RAW ONLY | TOC parser: NOT IMPLEMENTED | Game archive: NOT LOADED"
-        ].joined(separator: "\n")
-        rpf9HeaderProbeCompleted = success
     }
 
     private func runGpuResourceAction(allocate: Bool, setCount: UInt32 = 1) {
