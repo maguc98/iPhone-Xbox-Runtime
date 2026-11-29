@@ -416,10 +416,10 @@ impl Runtime {
         self.load_parsed_pe32_plus(image, load_base)
     }
 
-    /// Maps a PE32+ image at its preferred base and executes the bounded code
-    /// span containing its declared entry point. This is a loader/interpreter
-    /// integration probe: imports are not resolved and this is not a Windows
-    /// process environment.
+    /// Maps a PE32+ image, resolves its imports through the registered HLE
+    /// shim table, and executes its bounded entry-point code. Calls reaching
+    /// those shim addresses are dispatched to registered HLE functions.
+    /// This is still not a complete Windows process environment.
     pub fn load_and_execute_pe32_plus(
         &mut self,
         bytes: &[u8],
@@ -459,6 +459,10 @@ impl Runtime {
 
         let load_base = image.image_base;
         let load = self.load_parsed_pe32_plus(image, load_base)?;
+        if load.import_module_count > 0 {
+            self.resolve_pe32_plus_imports(bytes, load_base)
+                .map_err(RuntimeError::PeImportResolution)?;
+        }
         let entry_point = load.mapped_base.checked_add(u64::from(entry_point_rva))
             .ok_or(RuntimeError::PeImage(PeError::InvalidEntryPoint {
                 address: entry_point_rva,
@@ -496,11 +500,16 @@ impl Runtime {
             Ok(state) => state,
             Err(error) => return Err(RuntimeError::Cpu(error)),
         };
-        let execution = execute_x86_64_mapped_in_place(
+        let mut dispatcher = hle::HleCallDispatcher::new(
+            &self.hle_shims,
+            &self.hle_functions,
+        );
+        let execution = execute_x86_64_mapped_in_place_with_handler(
             entry_point,
             executable_bytes,
             &mut state,
             max_steps,
+            &mut dispatcher,
         );
         let report = PeExecutionReport {
             load,
@@ -990,6 +999,7 @@ impl Runtime {
         self.status.transition(RuntimeState::Stopped)?;
         self.guest_memory = None;
         self.hle_shims = hle::HleShimTable::new();
+        self.hle_functions = hle::HleFunctionTable::new();
         self.chunk_tables.clear();
         self.chunk_tables_v2.clear();
         self.packages.clear();
