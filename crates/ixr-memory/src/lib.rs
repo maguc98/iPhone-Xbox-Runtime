@@ -272,6 +272,13 @@ impl GuestMemory {
         Ok(start..end)
     }
 
+    /// Returns the current protection of the page containing one guest address.
+    pub fn protection_at(&self, address: u64) -> Result<GuestPageProtection, GuestMemoryError> {
+        let range = self.range(address, 1)?;
+        let page = range.start / GUEST_PAGE_SIZE;
+        self.page_protections.get(page).copied().ok_or(GuestMemoryError::AddressOverflow)
+    }
+
     /// Checks every page touched by a range. A zero-length access touches no page.
     pub fn check_access(
         &self,
@@ -497,6 +504,10 @@ impl GuestAddressSpace {
         access: GuestMemoryAccess,
     ) -> Result<(), GuestMemoryError> {
         self.find_region(address, length)?.check_access(address, length, access)
+    }
+
+    pub fn protection_at(&self, address: u64) -> Result<GuestPageProtection, GuestMemoryError> {
+        self.find_region(address, 1)?.protection_at(address)
     }
 
     pub fn protect_range(
