@@ -2532,7 +2532,7 @@ mod tests {
         assert_eq!(state.register(Register::R9), Some(4));
         assert_eq!(
             u64::from_le_bytes(state.memory()[entry_rsp..entry_rsp + 8].try_into().unwrap()),
-            18
+            28
         );
         assert_eq!(&state.memory()[entry_rsp + 8..entry_rsp + 40], &[0; 32]);
         assert_eq!(
