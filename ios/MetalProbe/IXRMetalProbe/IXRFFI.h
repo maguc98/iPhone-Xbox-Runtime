@@ -20,6 +20,8 @@ IXRRuntimeHandle *ixr_runtime_create(void);
 int32_t ixr_runtime_start(IXRRuntimeHandle *handle, char *message_out, size_t message_capacity);
 int32_t ixr_runtime_stop(IXRRuntimeHandle *handle, char *message_out, size_t message_capacity);
 int32_t ixr_runtime_status(const IXRRuntimeHandle *handle, char *message_out, size_t message_capacity);
+int32_t ixr_runtime_open_rpf9_archive(IXRRuntimeHandle *handle, const char *path, uint32_t *archive_index_out, uint64_t *file_size_out, uint64_t *opaque_offset_out, uint64_t *opaque_length_out, char *message_out, size_t message_capacity);
+int32_t ixr_runtime_read_rpf9_opaque_range(IXRRuntimeHandle *handle, uint32_t archive_index, uint64_t offset, uint8_t *output_buffer, size_t output_capacity, size_t *bytes_read_out, char *message_out, size_t message_capacity);
 int32_t ixr_runtime_open_package(IXRRuntimeHandle *handle, const char *path, uint32_t *package_index_out, char *message_out, size_t message_capacity);
 int32_t ixr_runtime_execute_x86_64_resource(IXRRuntimeHandle *handle, uint32_t package_index, uint64_t resource_id, size_t max_steps, uint64_t *rax_out, uint64_t *instruction_pointer_out, size_t *program_bytes_out, char *message_out, size_t message_capacity);
 int32_t ixr_runtime_execute_pe32_plus_image(IXRRuntimeHandle *handle, const uint8_t *image, size_t image_len, size_t max_steps, uint64_t *entry_point_out, uint64_t *final_instruction_pointer_out, uint64_t *rax_out, size_t *executable_bytes_out, char *message_out, size_t message_capacity);
