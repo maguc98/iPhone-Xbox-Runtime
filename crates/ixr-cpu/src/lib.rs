@@ -1167,14 +1167,29 @@ fn execute_x86_64_inner(
                 &remaining[..count]
             }
             CodeSource::Mapped { base, length } => {
-                let offset = usize::try_from(ip.checked_sub(*base).ok_or(CpuError::MissingReturn)?)
-                    .map_err(|_| CpuError::MissingReturn)?;
-                if offset >= *length {
-                    return Err(CpuError::MissingReturn);
+                let primary_offset = ip.checked_sub(*base)
+                    .and_then(|value| usize::try_from(value).ok());
+                if let Some(offset) = primary_offset.filter(|offset| *offset < *length) {
+                    let count = (*length - offset).min(fetched.len());
+                    fetch_guest_memory(state, ip, ip, &mut fetched[..count])?;
+                    &fetched[..count]
+                } else {
+                    // Indirect guest calls may enter an HLE shim in another
+                    // mapped RX region. Fetch remains restricted to executable
+                    // guest pages and one contiguous mapped region.
+                    if !state.memory.contains(ip, 1) {
+                        return Err(CpuError::MemoryOutOfBounds { ip, address: ip, size: 1 });
+                    }
+                    if let Err(error) = state.memory.check_access(ip, 1, GuestMemoryAccess::Execute) {
+                        return Err(map_guest_memory_error(ip, ip, 1, error));
+                    }
+                    let count = (1..=fetched.len()).rev().find(|count| {
+                        state.memory.contains(ip, *count)
+                            && state.memory.check_access(ip, *count, GuestMemoryAccess::Execute).is_ok()
+                    }).unwrap_or(1);
+                    fetch_guest_memory(state, ip, ip, &mut fetched[..count])?;
+                    &fetched[..count]
                 }
-                let count = (*length - offset).min(fetched.len());
-                fetch_guest_memory(state, ip, ip, &mut fetched[..count])?;
-                &fetched[..count]
             }
         };
         if bytes.is_empty() {
@@ -2505,11 +2520,37 @@ fn execute_x86_64_inner(
                 state.rip = next_ip;
             }
             Mnemonic::Call => {
-                if instruction.op0_kind() != OpKind::NearBranch64 {
-                    return Err(CpuError::UnsupportedInstruction { ip, mnemonic });
+                let target = match instruction.op0_kind() {
+                    OpKind::NearBranch64 => {
+                        checked_branch_target(ip, instruction.near_branch_target(), code_base, code_length)?
+                    }
+                    OpKind::Register => {
+                        let register = instruction.op0_register();
+                        let Some(slice) = gpr_slice(register) else {
+                            return Err(CpuError::UnsupportedInstruction { ip, mnemonic });
+                        };
+                        if slice.width != 64 {
+                            return Err(CpuError::UnsupportedInstruction { ip, mnemonic });
+                        }
+                        read_gpr_register(&state, register)
+                            .ok_or(CpuError::UnsupportedInstruction { ip, mnemonic })?
+                    }
+                    OpKind::Memory => {
+                        let (address, width) = read_gpr_source(&state, &instruction, 0, ip)?;
+                        if width != 64 {
+                            return Err(CpuError::UnsupportedInstruction { ip, mnemonic });
+                        }
+                        address
+                    }
+                    _ => return Err(CpuError::UnsupportedInstruction { ip, mnemonic }),
+                };
+                if target < code_base || target >= code_end {
+                    if !state.memory.contains(target, 1) {
+                        return Err(CpuError::InvalidBranchTarget { ip, target });
+                    }
+                    state.memory.check_access(target, 1, GuestMemoryAccess::Execute)
+                        .map_err(|error| map_guest_memory_error(ip, target, 1, error))?;
                 }
-                let target =
-                    checked_branch_target(ip, instruction.near_branch_target(), code_base, code_length)?;
                 push_u64(&mut state, ip, next_ip)?;
                 state.call_depth = state.call_depth.checked_add(1).ok_or(CpuError::StepLimit)?;
                 state.rip = target;
@@ -2698,6 +2739,72 @@ mod tests {
         assert_eq!(budget.used_bytes(), 0x4004);
         drop(retained_space);
         assert_eq!(budget.used_bytes(), 0);
+    }
+
+    #[test]
+    fn indirect_call_executes_a_separate_executable_guest_shim() {
+        use ixr_memory::{GuestAddressSpace, GuestPageProtection, MemoryBudget};
+
+        const CODE_BASE: u64 = 0x4000_0000;
+        const IAT_BASE: u64 = 0x4100_0000;
+        const SHIM_BASE: u64 = 0x5000_0000;
+        const STACK_BASE: u64 = 0x7000_0000;
+
+        let budget = MemoryBudget::new(0x5000);
+        let mut space = GuestAddressSpace::new();
+        for base in [CODE_BASE, IAT_BASE, SHIM_BASE, STACK_BASE] {
+            space.map_region(&budget, base, 0x1000).unwrap();
+        }
+
+        let mut code = vec![0x48, 0xBB]; // mov rbx, IAT_BASE
+        code.extend_from_slice(&IAT_BASE.to_le_bytes());
+        code.extend_from_slice(&[0xFF, 0x13, 0xC3]); // call qword ptr [rbx] ; ret
+        space.write(CODE_BASE, &code).unwrap();
+        space.write(IAT_BASE, &SHIM_BASE.to_le_bytes()).unwrap();
+        space.write(SHIM_BASE, &[0xB8, 42, 0, 0, 0, 0xC3]).unwrap(); // mov eax,42 ; ret
+        space.protect_range(CODE_BASE, 0x1000, GuestPageProtection::READ_EXECUTE).unwrap();
+        space.protect_range(SHIM_BASE, 0x1000, GuestPageProtection::READ_EXECUTE).unwrap();
+
+        let stack_top = STACK_BASE + 0x1000;
+        let mut state = CpuState::try_with_address_space(space, stack_top).unwrap();
+        execute_x86_64_mapped_in_place(CODE_BASE, code.len(), &mut state, 16).unwrap();
+
+        assert_eq!(state.rax(), 42);
+        assert_eq!(state.instruction_pointer(), CODE_BASE + code.len() as u64);
+        assert_eq!(state.register(Register::RSP), Some(stack_top));
+    }
+
+    #[test]
+    fn indirect_call_rejects_a_non_executable_guest_target() {
+        use ixr_memory::{GuestAddressSpace, GuestPageProtection, MemoryBudget};
+
+        const CODE_BASE: u64 = 0x4000_0000;
+        const IAT_BASE: u64 = 0x4100_0000;
+        const STACK_BASE: u64 = 0x7000_0000;
+        let non_executable_target = IAT_BASE + 0x100;
+
+        let budget = MemoryBudget::new(0x4000);
+        let mut space = GuestAddressSpace::new();
+        for base in [CODE_BASE, IAT_BASE, STACK_BASE] {
+            space.map_region(&budget, base, 0x1000).unwrap();
+        }
+
+        let mut code = vec![0x48, 0xBB];
+        code.extend_from_slice(&IAT_BASE.to_le_bytes());
+        code.extend_from_slice(&[0xFF, 0x13, 0xC3]);
+        space.write(CODE_BASE, &code).unwrap();
+        space.write(IAT_BASE, &non_executable_target.to_le_bytes()).unwrap();
+        space.protect_range(CODE_BASE, 0x1000, GuestPageProtection::READ_EXECUTE).unwrap();
+
+        let mut state = CpuState::try_with_address_space(space, STACK_BASE + 0x1000).unwrap();
+        assert!(matches!(
+            execute_x86_64_mapped_in_place(CODE_BASE, code.len(), &mut state, 16),
+            Err(CpuError::MemoryProtectionViolation {
+                address,
+                access: GuestMemoryAccess::Execute,
+                ..
+            }) if address == non_executable_target
+        ));
     }
 
     #[test]
