@@ -1725,7 +1725,7 @@ mod persistent_runtime_tests {
             0,
         );
         assert_eq!(rax, 42);
-        assert_eq!(rip, 6);
+        assert_eq!(rip, 0x4000_0000 + program.len() as u64);
         assert_eq!(bytes, program.len());
         let execution_message = unsafe { CStr::from_ptr(message.as_ptr()) }
             .to_str().unwrap();
