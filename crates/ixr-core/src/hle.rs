@@ -1734,11 +1734,11 @@ mod tests {
         let budget = MemoryBudget::new(64 * 1024);
         let mut virtual_memory = HleVirtualMemory::new();
         virtual_memory.register_kernel32_export(b"GetCommandLineW", 0x6000_00E0);
-        assert!(state.write_memory(0x1000, b"GetCommandLineW\\0"));
+        assert!(state.write_memory(0x10000, b"GetCommandLineW\\0"));
 
         state.prepare_windows_x64_call(
             0x1000, 0x2000,
-            &[KERNEL32_VIRTUAL_MODULE_HANDLE, 0x1000],
+            &[KERNEL32_VIRTUAL_MODULE_HANDLE, 0x10000],
         ).unwrap();
         {
             let mut context = HleExecutionContext {
@@ -1747,10 +1747,10 @@ mod tests {
             assert_eq!(api_get_proc_address(&mut context).unwrap(), 0x6000_00E0);
         }
 
-        assert!(state.write_memory(0x1000, b"MissingExport\\0"));
+        assert!(state.write_memory(0x10000, b"MissingExport\\0"));
         state.prepare_windows_x64_call(
             0x1000, 0x2000,
-            &[KERNEL32_VIRTUAL_MODULE_HANDLE, 0x1000],
+            &[KERNEL32_VIRTUAL_MODULE_HANDLE, 0x10000],
         ).unwrap();
         {
             let mut context = HleExecutionContext {
@@ -1870,11 +1870,11 @@ mod tests {
         let budget = MemoryBudget::new(64 * 1024);
         let mut virtual_memory = HleVirtualMemory::new();
         virtual_memory.register_kernel32_export(b"GetCommandLineW", 0x6000_00E0);
-        assert!(state.write_memory(0x1000, b"GetCommandLineW\\0"));
+        assert!(state.write_memory(0x10000, b"GetCommandLineW\\0"));
 
         state.prepare_windows_x64_call(
             0x1000, 0x2000,
-            &[KERNEL32_VIRTUAL_MODULE_HANDLE, 0x1000],
+            &[KERNEL32_VIRTUAL_MODULE_HANDLE, 0x10000],
         ).unwrap();
         {
             let mut context = HleExecutionContext {
@@ -1883,10 +1883,10 @@ mod tests {
             assert_eq!(api_get_proc_address(&mut context).unwrap(), 0x6000_00E0);
         }
 
-        assert!(state.write_memory(0x1000, b"MissingExport\\0"));
+        assert!(state.write_memory(0x10000, b"MissingExport\\0"));
         state.prepare_windows_x64_call(
             0x1000, 0x2000,
-            &[KERNEL32_VIRTUAL_MODULE_HANDLE, 0x1000],
+            &[KERNEL32_VIRTUAL_MODULE_HANDLE, 0x10000],
         ).unwrap();
         {
             let mut context = HleExecutionContext {
