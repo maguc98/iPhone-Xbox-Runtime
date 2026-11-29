@@ -437,7 +437,8 @@ fn api_get_last_error(context: &mut HleExecutionContext<'_>) -> Result<u64, CpuE
 }
 
 fn api_set_last_error(context: &mut HleExecutionContext<'_>) -> Result<u64, CpuError> {
-    context.set_last_error(context.argument(0).unwrap_or(0) as u32);
+    let value = context.argument(0).unwrap_or(0) as u32;
+    context.set_last_error(value);
     Ok(0)
 }
 
@@ -794,6 +795,10 @@ mod tests {
             b"VirtualAlloc".as_slice(),
             b"VirtualFree".as_slice(),
             b"VirtualProtect".as_slice(),
+            b"GetSystemInfo".as_slice(),
+            b"GetNativeSystemInfo".as_slice(),
+            b"GetLastError".as_slice(),
+            b"SetLastError".as_slice(),
         ]);
         assert_eq!(definitions.map(|definition| definition.api_id), [
             API_GET_CURRENT_PROCESS_ID,
@@ -805,6 +810,10 @@ mod tests {
             API_VIRTUAL_ALLOC,
             API_VIRTUAL_FREE,
             API_VIRTUAL_PROTECT,
+            API_GET_SYSTEM_INFO,
+            API_GET_NATIVE_SYSTEM_INFO,
+            API_GET_LAST_ERROR,
+            API_SET_LAST_ERROR,
         ]);
     }
 
@@ -821,7 +830,7 @@ mod tests {
             virtual_memory: &mut virtual_memory,
         };
         let values = definitions.map(|definition| (definition.function)(&mut context).unwrap());
-        assert_eq!(values, [1, 1, u64::MAX, u64::MAX - 1, 0, 0, 0, 0, 0]);
+        assert_eq!(values, [1, 1, u64::MAX, u64::MAX - 1, 0, 0, 0, 0, 0, 0, 0, 87, 0]);
     }
 
     #[test]
@@ -942,6 +951,81 @@ mod tests {
             };
             assert_eq!(api_virtual_free(&mut context).unwrap(), 0);
         }
+    }
+
+    #[test]
+    fn get_and_set_last_error_share_virtual_process_state() {
+        let mut state = CpuState::try_new().unwrap();
+        let budget = MemoryBudget::new(64 * 1024);
+        let mut virtual_memory = HleVirtualMemory::new();
+
+        state.prepare_windows_x64_call(0x1000, 0x2000, &[0x1234_5678]).unwrap();
+        {
+            let mut context = HleExecutionContext {
+                cpu: &mut state,
+                memory_budget: &budget,
+                virtual_memory: &mut virtual_memory,
+            };
+            assert_eq!(api_set_last_error(&mut context).unwrap(), 0);
+        }
+        state.prepare_windows_x64_call(0x1000, 0x2000, &[]).unwrap();
+        {
+            let mut context = HleExecutionContext {
+                cpu: &mut state,
+                memory_budget: &budget,
+                virtual_memory: &mut virtual_memory,
+            };
+            assert_eq!(api_get_last_error(&mut context).unwrap(), 0x1234_5678);
+        }
+    }
+
+    #[test]
+    fn get_system_info_writes_stable_windows_x64_structure() {
+        let mut state = CpuState::try_new().unwrap();
+        let budget = MemoryBudget::new(64 * 1024);
+        let mut virtual_memory = HleVirtualMemory::new();
+        state.prepare_windows_x64_call(0x1000, 0x2000, &[0x2000]).unwrap();
+        {
+            let mut context = HleExecutionContext {
+                cpu: &mut state,
+                memory_budget: &budget,
+                virtual_memory: &mut virtual_memory,
+            };
+            assert_eq!(api_get_system_info(&mut context).unwrap(), 0);
+            assert_eq!(context.last_error(), 0);
+        }
+
+        let mut bytes = [0u8; 48];
+        assert!(state.read_memory(0x2000, &mut bytes));
+        assert_eq!(u16::from_le_bytes(bytes[0..2].try_into().unwrap()), 9);
+        assert_eq!(u32::from_le_bytes(bytes[4..8].try_into().unwrap()), 4096);
+        assert_eq!(
+            u64::from_le_bytes(bytes[8..16].try_into().unwrap()),
+            0x1_0000,
+        );
+        assert_eq!(
+            u64::from_le_bytes(bytes[16..24].try_into().unwrap()),
+            0x0000_7FFF_FFFE_FFFF,
+        );
+        assert_eq!(u64::from_le_bytes(bytes[24..32].try_into().unwrap()), 1);
+        assert_eq!(u32::from_le_bytes(bytes[32..36].try_into().unwrap()), 1);
+        assert_eq!(u32::from_le_bytes(bytes[36..40].try_into().unwrap()), 8664);
+        assert_eq!(u32::from_le_bytes(bytes[40..44].try_into().unwrap()), 65536);
+    }
+
+    #[test]
+    fn invalid_system_info_pointer_sets_last_error() {
+        let mut state = CpuState::try_new().unwrap();
+        let budget = MemoryBudget::new(64 * 1024);
+        let mut virtual_memory = HleVirtualMemory::new();
+        state.prepare_windows_x64_call(0x1000, 0x2000, &[0]).unwrap();
+        let mut context = HleExecutionContext {
+            cpu: &mut state,
+            memory_budget: &budget,
+            virtual_memory: &mut virtual_memory,
+        };
+        assert_eq!(api_get_system_info(&mut context).unwrap(), 0);
+        assert_eq!(context.last_error(), 87);
     }
 
     #[test]
