@@ -7,8 +7,10 @@
 //! Implemented: partial-width GPR moves, arithmetic/ADC/SBB, logic, unary/shift operations, MUL/IMUL, DIV/IDIV, CMPXCHG, CMOVcc/SETcc, XCHG/XADD, immediate and memory stack operations, bounded memory,
 //! SSE2 XMM operations (integer moves, logic, packed arithmetic/shuffles/shifts, and a bounded single-precision scalar/packed subset), NOP, branches, CALL/RET,
 //! PUSH/POP and LEAVE. Calls and stack operations use RSP in bounded guest
-//! memory. Full ISA coverage, AVX/AVX2, Windows ABI, exceptions, and generated
-//! ARM64 code are not implemented.
+//! memory. A narrow Windows x64 integer-call entry frame can be prepared
+//! (RCX/RDX/R8/R9, shadow space, stack arguments, alignment, return address).
+//! Full ISA coverage, floating/vector ABI arguments, AVX/AVX2, Windows APIs,
+//! exceptions, and generated ARM64 code are not implemented.
 
 #![forbid(unsafe_code)]
 
@@ -16,6 +18,9 @@ use iced_x86::{Decoder, DecoderOptions, Mnemonic, OpKind, Register};
 
 const GPR_COUNT: usize = 16;
 pub const DEFAULT_MEMORY_SIZE: usize = 64 * 1024;
+pub const WINDOWS_X64_REGISTER_ARGUMENT_COUNT: usize = 4;
+pub const WINDOWS_X64_SHADOW_SPACE_SIZE: usize = 32;
+pub const WINDOWS_X64_STACK_ARGUMENT_OFFSET: usize = 8 + WINDOWS_X64_SHADOW_SPACE_SIZE;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum CpuError {
@@ -29,6 +34,7 @@ pub enum CpuError {
     DivideByZero { ip: u64 },
     DivideOverflow { ip: u64 },
     MemoryAllocationFailed { requested_bytes: usize },
+    CallFrameTooLarge { argument_count: usize },
 }
 
 impl std::fmt::Display for CpuError {
@@ -52,6 +58,7 @@ impl std::fmt::Display for CpuError {
             Self::DivideByZero { ip } => write!(f, "x86 division by zero at {ip:#x}"),
             Self::DivideOverflow { ip } => write!(f, "x86 division quotient overflow at {ip:#x}"),
             Self::MemoryAllocationFailed { requested_bytes } => write!(f, "could not allocate {requested_bytes} bytes for x86 guest memory"),
+            Self::CallFrameTooLarge { argument_count } => write!(f, "Windows x64 call frame for {argument_count} arguments does not fit guest memory"),
         }
     }
 }
@@ -164,6 +171,61 @@ impl CpuState {
         };
         destination.copy_from_slice(bytes);
         true
+    }
+
+    /// Prepares an interpreter entry as a Windows x64 function call.
+    ///
+    /// Integer/pointer arguments 1-4 are placed in RCX, RDX, R8, and R9.
+    /// Argument 5 onward is placed at `[RSP + 0x28]`, `[RSP + 0x30]`, etc.
+    /// The 32-byte home/shadow area is zeroed, the return address is stored at
+    /// `[RSP]`, and RSP is aligned to 8 modulo 16 as required at function entry.
+    /// `return_ip` is a code-relative offset inside the bytecode passed to
+    /// `execute_x86_64`; the callee must return with RET. Floating-point,
+    /// vector, variadic, and aggregate argument classification is not modeled.
+    pub fn prepare_windows_x64_call(
+        &mut self,
+        entry_ip: u64,
+        return_ip: u64,
+        arguments: &[u64],
+    ) -> Result<(), CpuError> {
+        let stack_argument_count = arguments.len().saturating_sub(WINDOWS_X64_REGISTER_ARGUMENT_COUNT);
+        let stack_argument_bytes = stack_argument_count
+            .checked_mul(8)
+            .ok_or(CpuError::CallFrameTooLarge { argument_count: arguments.len() })?;
+        let frame_bytes = WINDOWS_X64_STACK_ARGUMENT_OFFSET
+            .checked_add(stack_argument_bytes)
+            .ok_or(CpuError::CallFrameTooLarge { argument_count: arguments.len() })?;
+        let maximum_rsp = self.memory.len().checked_sub(frame_bytes)
+            .ok_or(CpuError::CallFrameTooLarge { argument_count: arguments.len() })?;
+        let alignment_adjustment = (maximum_rsp % 16 + 8) % 16;
+        let rsp = maximum_rsp.checked_sub(alignment_adjustment)
+            .ok_or(CpuError::CallFrameTooLarge { argument_count: arguments.len() })?;
+        let frame_end = rsp.checked_add(frame_bytes)
+            .ok_or(CpuError::CallFrameTooLarge { argument_count: arguments.len() })?;
+        if frame_end > self.memory.len() {
+            return Err(CpuError::CallFrameTooLarge { argument_count: arguments.len() });
+        }
+
+        self.memory[rsp..rsp + 8].copy_from_slice(&return_ip.to_le_bytes());
+        let shadow_start = rsp + 8;
+        let shadow_end = shadow_start + WINDOWS_X64_SHADOW_SPACE_SIZE;
+        self.memory[shadow_start..shadow_end].fill(0);
+
+        for (index, argument) in arguments.iter().skip(WINDOWS_X64_REGISTER_ARGUMENT_COUNT).enumerate() {
+            let start = rsp + WINDOWS_X64_STACK_ARGUMENT_OFFSET + index * 8;
+            self.memory[start..start + 8].copy_from_slice(&argument.to_le_bytes());
+        }
+
+        for (index, register) in [Register::RCX, Register::RDX, Register::R8, Register::R9].iter().enumerate() {
+            if let Some(argument) = arguments.get(index) {
+                write_gpr_register(self, *register, *argument);
+            }
+        }
+
+        self.gpr[4] = rsp as u64;
+        self.rip = entry_ip;
+        self.call_depth = 1;
+        Ok(())
     }
 }
 
@@ -960,7 +1022,9 @@ fn condition(state: &CpuState, mnemonic: Mnemonic) -> Option<bool> {
 ///
 /// Direct branches must remain inside code. Guest memory addresses are offsets
 /// into CpuState's fixed-size byte vector. No host pointers are dereferenced.
-/// This is still a small validation interpreter, not a complete x86-64 CPU.
+/// `CpuState::prepare_windows_x64_call` supports only integer/pointer entry
+/// arguments and a bounded guest stack. This remains a validation interpreter,
+/// not a complete x86-64 CPU or Windows compatibility environment.
 pub fn execute_x86_64(
     code: &[u8],
     mut state: CpuState,
@@ -2440,6 +2504,55 @@ mod tests {
             &0x8877_6655_4433_2211_u64.to_le_bytes()
         );
         assert_eq!(popped.register(Register::RSP), Some(0x7008));
+    }
+
+    #[test]
+    fn windows_x64_call_frame_uses_registers_shadow_space_stack_args_and_alignment() {
+        // mov rax,rcx ; add rax,rdx ; add rax,r8 ; add rax,r9 ;
+        // add rax,[rsp+0x28] ; ret ; return trampoline: ret
+        let code = [
+            0x48, 0x89, 0xC8,
+            0x48, 0x01, 0xD0,
+            0x4C, 0x01, 0xC0,
+            0x4C, 0x01, 0xC8,
+            0x48, 0x03, 0x44, 0x24, 0x28,
+            0xC3,
+            0xC3,
+        ];
+        let mut state = CpuState::new();
+        state.prepare_windows_x64_call(0, 18, &[1, 2, 3, 4, 5]).unwrap();
+
+        let entry_rsp = state.register(Register::RSP).unwrap() as usize;
+        assert_eq!(entry_rsp % 16, 8, "Windows x64 callee-entry RSP alignment");
+        assert_eq!(state.register(Register::RCX), Some(1));
+        assert_eq!(state.register(Register::RDX), Some(2));
+        assert_eq!(state.register(Register::R8), Some(3));
+        assert_eq!(state.register(Register::R9), Some(4));
+        assert_eq!(
+            u64::from_le_bytes(state.memory()[entry_rsp..entry_rsp + 8].try_into().unwrap()),
+            18
+        );
+        assert_eq!(&state.memory()[entry_rsp + 8..entry_rsp + 40], &[0; 32]);
+        assert_eq!(
+            u64::from_le_bytes(state.memory()[entry_rsp + 40..entry_rsp + 48].try_into().unwrap()),
+            5
+        );
+
+        let result = execute_x86_64(&code, state, 24).unwrap();
+        assert_eq!(result.rax(), 15);
+        assert_eq!(result.register(Register::RSP), Some((entry_rsp + 8) as u64));
+        assert_eq!(result.call_depth, 0);
+        assert_eq!(result.instruction_pointer(), code.len() as u64);
+    }
+
+    #[test]
+    fn windows_x64_call_frame_rejects_stack_arguments_that_exceed_guest_memory() {
+        let mut state = CpuState::new();
+        let arguments = vec![0_u64; DEFAULT_MEMORY_SIZE / 8 + 1];
+        assert!(matches!(
+            state.prepare_windows_x64_call(0, 1, &arguments),
+            Err(CpuError::CallFrameTooLarge { .. })
+        ));
     }
 
     #[test]
