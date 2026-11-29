@@ -128,7 +128,8 @@
 - [x] Preflight every import and writable IAT slot before committing any IAT writes; unresolved symbols, invalid pointers, and non-executable shim addresses fail without partial table mutation.
 - [x] Add self-authored two-section PE fixtures with a writable `.idata` section, a separate RX guest shim page, name/ordinal imports, and failure-path tests.
 - [x] Verify Phase 10.7 loader-level IAT resolution with CI Run #522: Rust host tests, iOS ARM64 and simulator builds, SwiftUI Metal Probe builds, and unsigned device IPA packaging all passed.
-- [ ] Add a Runtime-owned HLE registry and expose controlled shim registration through the iOS C ABI.
+- [x] Add a Runtime-owned, bounded HLE import metadata registry (DLL normalization, named and ordinal keys, duplicate/capacity checks). This records API IDs only; it does not execute host APIs or install guest shims.
+- [ ] Expose controlled HLE registration through the iOS C ABI and integrate the registry with PE import resolution.
 - [ ] Implement actual Windows API behavior behind HLE shims and connect x86-64 CALL dispatch to those shims. IAT address patching alone is not API emulation.
 - [ ] Add import forwarding, delay-load import handling, TLS callbacks, and process-startup ordering only as required by verified target binaries.
 - [ ] Run the updated IPA on a physical iPhone and validate guest import-call behavior; no GTA VI execution claim is made.
