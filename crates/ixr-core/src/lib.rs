@@ -568,12 +568,30 @@ impl Runtime {
 
     /// Executes a raw x86-64 validation program stored as one IXRP resource.
     /// This is a bounded interpreter probe, not a Windows process loader.
-    /// Code and default guest-memory bytes are reserved before allocation.
+    /// The default guest region is 64 KiB and is charged to the Runtime budget.
     pub fn execute_x86_64_resource(
         &mut self,
         package_index: usize,
         resource_id: ixr_resource::ResourceId,
         max_steps: usize,
+    ) -> Result<GuestExecutionReport, RuntimeError> {
+        self.execute_x86_64_resource_with_memory_size(
+            package_index,
+            resource_id,
+            max_steps,
+            DEFAULT_MEMORY_SIZE,
+        )
+    }
+
+    /// Executes a raw x86-64 resource with a caller-selected page-aligned guest
+    /// region. Both code and guest memory are reserved from the same Runtime
+    /// budget before allocation; dropping CpuState releases the guest region.
+    pub fn execute_x86_64_resource_with_memory_size(
+        &mut self,
+        package_index: usize,
+        resource_id: ixr_resource::ResourceId,
+        max_steps: usize,
+        guest_memory_bytes: usize,
     ) -> Result<GuestExecutionReport, RuntimeError> {
         if self.status.state != RuntimeState::Running {
             return Err(RuntimeError::InvalidTransition {
@@ -597,11 +615,7 @@ impl Runtime {
             .map_err(|_| RuntimeError::GuestProgramTooLarge {
                 bytes: entry.size, maximum: MAX_GUEST_PROGRAM_BYTES,
             })?;
-        let reserved_bytes = program_bytes.checked_add(DEFAULT_MEMORY_SIZE)
-            .ok_or(RuntimeError::GuestProgramTooLarge {
-                bytes: entry.size, maximum: MAX_GUEST_PROGRAM_BYTES,
-            })?;
-        let _reservation = budget.try_reserve(reserved_bytes)
+        let _code_reservation = budget.try_reserve(program_bytes)
             .map_err(RuntimeError::MemoryBudget)?;
 
         let mut code = Vec::new();
@@ -612,7 +626,8 @@ impl Runtime {
             .read_range(resource_id, 0, &mut code)
             .map_err(RuntimeError::ResourceStream)?;
 
-        let state = CpuState::try_new().map_err(RuntimeError::Cpu)?;
+        let state = CpuState::try_new_with_budget(&budget, guest_memory_bytes)
+            .map_err(RuntimeError::Cpu)?;
         let state = execute_x86_64(&code, state, max_steps).map_err(RuntimeError::Cpu)?;
         let report = GuestExecutionReport {
             resource_id,
@@ -1271,6 +1286,47 @@ mod tests {
         assert_eq!(report.program_bytes, program.len());
         assert_eq!(report.final_instruction_pointer, program.len() as u64);
         assert_eq!(budget.used_bytes(), before);
+
+        runtime.stop().unwrap();
+        assert_eq!(budget.used_bytes(), 0);
+        drop(runtime);
+        std::fs::remove_file(path).unwrap();
+    }
+
+    #[test]
+    fn runtime_executes_with_configurable_budgeted_guest_memory_beyond_64k() {
+        // mov rbx,0x10000 ; mov eax,42 ; mov [rbx],eax ; mov eax,[rbx] ; ret
+        // The address is outside the old 64 KiB default but inside a 128 KiB region.
+        let program = [
+            0x48, 0xBB, 0x00, 0x00, 0x01, 0x00, 0x00, 0x00, 0x00, 0x00,
+            0xB8, 0x2A, 0x00, 0x00, 0x00,
+            0x89, 0x03,
+            0x8B, 0x03,
+            0xC3,
+        ];
+        let path = temporary_package_file_with_payload(&program);
+        let mut runtime = Runtime::new(RuntimeConfig {
+            memory_budget_bytes: 2 * 1024 * 1024,
+            resource_cache_bytes: 128,
+        });
+        runtime.bootstrap().unwrap();
+        let budget = runtime.memory_budget().unwrap().clone();
+        let package_index = runtime.open_package(&path).unwrap();
+        runtime.mark_graphics_ready().unwrap();
+        runtime.start().unwrap();
+
+        let before = budget.used_bytes();
+        let report = runtime.execute_x86_64_resource_with_memory_size(
+            package_index,
+            ixr_resource::ResourceId(7),
+            32,
+            128 * 1024,
+        ).unwrap();
+
+        assert_eq!(report.rax, 42);
+        assert_eq!(report.program_bytes, program.len());
+        assert_eq!(report.final_instruction_pointer, program.len() as u64);
+        assert_eq!(budget.used_bytes(), before, "code and guest reservations must be released after execution");
 
         runtime.stop().unwrap();
         assert_eq!(budget.used_bytes(), 0);
