@@ -105,12 +105,16 @@ its own 4 KiB guest page, validated as executable after an RW-to-RX transition,
 and limited to 512 bytes; the C ABI shim-page pool is capped at 32 entries.
 The existing PE execution entry point resolves declared imports through these
 registrations before entering the PE code. The C header declarations and host
-tests are included. The SwiftUI screen does not yet provide a dedicated HLE
-probe flow, and physical iPhone execution remains pending.
+tests are included. The SwiftUI screen now has an "HLE IAT Call" probe that
+builds a self-authored two-import PE image, registers its named and ordinal
+imports through the C ABI, installs two guest shims, and executes the entry
+point through the IAT. The test expects a sentinel result (`RAX = 42`); the
+shim is not an implementation of Windows Sleep.
 
-CI Run #543 passed the C ABI host tests, iOS device/simulator Rust builds,
-SwiftUI Metal Probe builds, and unsigned test-app IPA packaging. These results
-verify compilation and host-side synthetic behavior only.
+CI Run #551 passed host tests, iOS device/simulator Rust builds, SwiftUI Metal
+Probe builds, and unsigned test-app IPA packaging. The SwiftUI probe has not
+yet been run on a physical iPhone; CI does not establish device runtime
+behavior or GTA VI compatibility.
 
 ## Current graphics diagnostic
 
