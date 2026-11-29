@@ -1,8 +1,98 @@
 import SwiftUI
 import UniformTypeIdentifiers
 
+struct RPF9FileInspection {
+    let fileName: String
+    let fileSize: UInt64
+    let bytesRead: [UInt8]
+    let status: Int32
+    let message: String
+    let rawHeader: [UInt8]
+
+    var formattedReport: String {
+        let shownBytes = status == 0 ? rawHeader : bytesRead
+        let dump = stride(from: 0, to: shownBytes.count, by: 16).map { offset in
+            let end = min(offset + 16, shownBytes.count)
+            let bytes = shownBytes[offset..<end].map { String(format: "%02X", $0) }
+            return String(format: "%04X: %@", offset, bytes.joined(separator: " "))
+        }.joined(separator: "\n")
+
+        return [
+            "File: \(fileName)",
+            "File size: \(fileSize) bytes",
+            "Header bytes read: \(bytesRead.count)/64",
+            "Inspector status: \(status)",
+            message,
+            status == 0 ? "Validated raw 64-byte header:\n\(dump)"
+                        : "Available leading bytes:\n\(dump.isEmpty ? "(empty file)" : dump)",
+            "",
+            "Scope: magic + fixed header length only.",
+            "TOC parsing / field interpretation: NOT IMPLEMENTED.",
+            "Archive payload: NOT READ."
+        ].joined(separator: "\n")
+    }
+}
+
+/// Shared file-to-Rust inspection path used by both the document picker and
+/// the on-device file-I/O regression probe. It reads no more than 64 bytes.
+enum RPF9FileInspector {
+    static func inspect(url: URL) throws -> RPF9FileInspection {
+        let hasScopedAccess = url.startAccessingSecurityScopedResource()
+        defer {
+            if hasScopedAccess {
+                url.stopAccessingSecurityScopedResource()
+            }
+        }
+
+        let attributes = try FileManager.default.attributesOfItem(atPath: url.path)
+        let fileSize = (attributes[.size] as? NSNumber)?.uint64Value ?? 0
+
+        let file = try FileHandle(forReadingFrom: url)
+        defer { try? file.close() }
+        let data = try file.read(upToCount: 64) ?? Data()
+        return inspect(
+            data: Array(data),
+            fileName: url.lastPathComponent,
+            fileSize: fileSize
+        )
+    }
+
+    static func inspect(data: [UInt8], fileName: String, fileSize: UInt64) -> RPF9FileInspection {
+        // Rust's slice constructor requires a non-null pointer, including for
+        // a zero-length input. Keep the logical length at zero for empty files.
+        var input = data
+        if input.isEmpty { input = [0] }
+
+        var rawHeader = [UInt8](repeating: 0, count: 64)
+        var message = [CChar](repeating: 0, count: 512)
+        let status = input.withUnsafeBufferPointer { inputBuffer in
+            rawHeader.withUnsafeMutableBufferPointer { rawBuffer in
+                message.withUnsafeMutableBufferPointer { messageBuffer in
+                    ixr_rpf9_inspect_header(
+                        inputBuffer.baseAddress!,
+                        data.count,
+                        rawBuffer.baseAddress!,
+                        rawBuffer.count,
+                        messageBuffer.baseAddress!,
+                        messageBuffer.count
+                    )
+                }
+            }
+        }
+
+        return RPF9FileInspection(
+            fileName: fileName,
+            fileSize: fileSize,
+            bytesRead: data,
+            status: status,
+            message: String(cString: message),
+            rawHeader: rawHeader
+        )
+    }
+}
+
 /// Adds a read-only file picker for inspecting the fixed RPF9 header.
-/// It reads at most 64 bytes from the selected file; no archive payload is copied.
+/// The selected archive is never modified and only its first 64 bytes are read.
 struct RPF9FileInspectorHost<Content: View>: View {
     private let content: Content
     @State private var isImporting = false
@@ -75,72 +165,10 @@ struct RPF9FileInspectorHost<Content: View>: View {
 
     private func inspect(_ url: URL) {
         isInspecting = true
-
         DispatchQueue.global(qos: .userInitiated).async {
-            let hasScopedAccess = url.startAccessingSecurityScopedResource()
-            defer {
-                if hasScopedAccess {
-                    url.stopAccessingSecurityScopedResource()
-                }
-            }
-
             let resultText: String
             do {
-                let attributes = try FileManager.default.attributesOfItem(atPath: url.path)
-                let fileSize = (attributes[.size] as? NSNumber)?.uint64Value ?? 0
-
-                let file = try FileHandle(forReadingFrom: url)
-                defer { try? file.close() }
-                let data = try file.read(upToCount: 64) ?? Data()
-
-                // Keep a non-null pointer even for an empty file; the explicit
-                // length remains zero so Rust returns the truncated-input code.
-                var input = Array(data)
-                if input.isEmpty { input = [0] }
-
-                var rawHeader = [UInt8](repeating: 0, count: 64)
-                var message = [CChar](repeating: 0, count: 512)
-
-                let status = input.withUnsafeBufferPointer { inputBuffer in
-                    rawHeader.withUnsafeMutableBufferPointer { rawBuffer in
-                        message.withUnsafeMutableBufferPointer { messageBuffer in
-                            ixr_rpf9_inspect_header(
-                                inputBuffer.baseAddress!,
-                                data.count,
-                                rawBuffer.baseAddress!,
-                                rawBuffer.count,
-                                messageBuffer.baseAddress!,
-                                messageBuffer.count
-                            )
-                        }
-                    }
-                }
-
-                let rustMessage = String(cString: message)
-                let rawBytes = data.prefix(64).map { String(format: "%02X", $0) }
-                let rawPreview = rawBytes.enumerated().map { index, byte in
-                    index == 0 ? byte : ((index % 16 == 0) ? "\n\(byte)" : byte)
-                }.joined(separator: " ")
-
-                let fullHeader = stride(from: 0, to: rawHeader.count, by: 16).map { offset in
-                    let end = min(offset + 16, rawHeader.count)
-                    let bytes = rawHeader[offset..<end].map { String(format: "%02X", $0) }
-                    return String(format: "%04X: %@", offset, bytes.joined(separator: " "))
-                }.joined(separator: "\n")
-
-                resultText = [
-                    "File: \(url.lastPathComponent)",
-                    "File size: \(fileSize) bytes",
-                    "Header bytes read: \(data.count)/64",
-                    "Inspector status: \(status)",
-                    rustMessage,
-                    status == 0 ? "Validated raw 64-byte header:\n\(fullHeader)"
-                                : "Available leading bytes:\n\(rawPreview.isEmpty ? "(empty file)" : rawPreview)",
-                    "",
-                    "Scope: magic + fixed header length only.",
-                    "TOC parsing / field interpretation: NOT IMPLEMENTED.",
-                    "Archive payload: NOT READ."
-                ].joined(separator: "\n")
+                resultText = try RPF9FileInspector.inspect(url: url).formattedReport
             } catch {
                 resultText = [
                     "File: \(url.lastPathComponent)",
