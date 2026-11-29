@@ -1193,6 +1193,143 @@ mod tests {
         file
     }
 
+    /// Two-section PE fixture: executable .text and writable .idata.
+    /// The IAT is on a non-executable writable page; test shims live separately.
+    fn writable_import_fixture() -> Vec<u8> {
+        let mut file = vec![0_u8; 0x800];
+        let base = valid_fixture();
+        file[..base.len()].copy_from_slice(&base);
+        put_u16(&mut file, PE_OFFSET + 4 + 2, 2);
+        put_u32(&mut file, OPTIONAL_OFFSET + 56, 0x3000);
+        put_u32(&mut file, OPTIONAL_OFFSET + 112 + 8, 0x2040);
+        put_u32(&mut file, OPTIONAL_OFFSET + 112 + 12, 0x28);
+
+        let section = SECTION_TABLE_OFFSET + SECTION_HEADER_SIZE;
+        file[section..section + 8].copy_from_slice(b".idata\0\0");
+        put_u32(&mut file, section + 8, 0x400);
+        put_u32(&mut file, section + 12, 0x2000);
+        put_u32(&mut file, section + 16, 0x400);
+        put_u32(&mut file, section + 20, 0x400);
+        put_u32(&mut file, section + 36, IMAGE_SCN_MEM_READ | IMAGE_SCN_MEM_WRITE);
+
+        // Import descriptor and all-zero terminator at RVA 0x2040.
+        put_u32(&mut file, 0x440, 0x2080); // OriginalFirstThunk
+        put_u32(&mut file, 0x44c, 0x20C0); // DLL name
+        put_u32(&mut file, 0x450, 0x20A0); // IAT
+        put_u64(&mut file, 0x480, 0x2100);
+        put_u64(&mut file, 0x488, IMAGE_ORDINAL_FLAG64 | 7);
+        put_u64(&mut file, 0x490, 0);
+        file[0x4c0..0x4cd].copy_from_slice(b"KERNEL32.dll\0");
+        put_u16(&mut file, 0x500, 0x42);
+        file[0x502..0x508].copy_from_slice(b"Sleep\0");
+        file
+    }
+
+    struct TestImportResolver {
+        resolve_ordinal: bool,
+        return_unmapped_address: bool,
+    }
+
+    impl PeImportResolver for TestImportResolver {
+        fn resolve(&self, module_name: &[u8], symbol: &PeImportSymbol) -> Option<u64> {
+            if !module_name.eq_ignore_ascii_case(b"KERNEL32.dll") {
+                return None;
+            }
+            match symbol {
+                PeImportSymbol::Name { name, .. } if name == b"Sleep" => {
+                    Some(if self.return_unmapped_address { 0x5000_1000 } else { 0x5000_0010 })
+                }
+                PeImportSymbol::Ordinal { ordinal: 7 } if self.resolve_ordinal => Some(0x5000_0020),
+                _ => None,
+            }
+        }
+    }
+
+    fn mapped_writable_import_fixture() -> (Vec<u8>, GuestAddressSpace, MemoryBudget) {
+        let file = writable_import_fixture();
+        let image = parse_pe32_plus(&file).unwrap();
+        let budget = MemoryBudget::new(0x5000);
+        let mut space = GuestAddressSpace::new();
+        space.map_region(&budget, image.image_base, image.size_of_image as usize).unwrap();
+        image.map_into_at(
+            space.region_mut(image.image_base, image.size_of_image as usize).unwrap()
+        ).unwrap();
+
+        let shim_base = 0x5000_0000;
+        let shim = space.map_region(&budget, shim_base, 0x1000).unwrap();
+        shim.write(shim_base, &[0xC3]).unwrap();
+        space.protect_range(shim_base, 0x1000, GuestPageProtection::READ_EXECUTE).unwrap();
+        (file, space, budget)
+    }
+
+    #[test]
+    fn resolves_named_and_ordinal_imports_into_a_writable_iat() {
+        let (file, mut space, budget) = mapped_writable_import_fixture();
+        let image = parse_pe32_plus(&file).unwrap();
+        let resolver = TestImportResolver {
+            resolve_ordinal: true,
+            return_unmapped_address: false,
+        };
+
+        let report = image.resolve_imports_into(&mut space, image.image_base, &resolver).unwrap();
+        assert_eq!(report, PeImportResolutionReport {
+            modules_resolved: 1,
+            symbols_resolved: 2,
+        });
+
+        let mut first = [0_u8; 8];
+        let mut second = [0_u8; 8];
+        space.read(image.image_base + 0x20A0, &mut first).unwrap();
+        space.read(image.image_base + 0x20A8, &mut second).unwrap();
+        assert_eq!(u64::from_le_bytes(first), 0x5000_0010);
+        assert_eq!(u64::from_le_bytes(second), 0x5000_0020);
+        assert!(space.check_access(0x5000_0010, 1, GuestMemoryAccess::Execute).is_ok());
+        assert_eq!(budget.used_bytes(), 0x3003 + 0x1001);
+    }
+
+    #[test]
+    fn unresolved_late_import_does_not_partially_patch_the_iat() {
+        let (file, mut space, _budget) = mapped_writable_import_fixture();
+        let image = parse_pe32_plus(&file).unwrap();
+        let resolver = TestImportResolver {
+            resolve_ordinal: false,
+            return_unmapped_address: false,
+        };
+
+        assert!(matches!(
+            image.resolve_imports_into(&mut space, image.image_base, &resolver),
+            Err(PeImportResolutionError::UnresolvedImport {
+                symbol: PeImportSymbol::Ordinal { ordinal: 7 },
+                ..
+            })
+        ));
+
+        let mut first = [0_u8; 8];
+        let mut second = [0_u8; 8];
+        space.read(image.image_base + 0x20A0, &mut first).unwrap();
+        space.read(image.image_base + 0x20A8, &mut second).unwrap();
+        assert_eq!(first, [0; 8]);
+        assert_eq!(second, [0; 8]);
+    }
+
+    #[test]
+    fn import_resolution_rejects_addresses_without_executable_guest_mappings() {
+        let (file, mut space, _budget) = mapped_writable_import_fixture();
+        let image = parse_pe32_plus(&file).unwrap();
+        let resolver = TestImportResolver {
+            resolve_ordinal: true,
+            return_unmapped_address: true,
+        };
+
+        assert!(matches!(
+            image.resolve_imports_into(&mut space, image.image_base, &resolver),
+            Err(PeImportResolutionError::ResolvedAddressNotExecutable { address: 0x5000_1000 })
+        ));
+        let mut first = [0_u8; 8];
+        space.read(image.image_base + 0x20A0, &mut first).unwrap();
+        assert_eq!(first, [0; 8]);
+    }
+
     #[test]
     fn parses_import_modules_names_and_ordinals() {
         let file = import_fixture();
