@@ -227,11 +227,11 @@ struct RPF9FileInspectorHost<Content: View>: View {
         // Synthetic header values exercise the report/UI path only.
         // They are not derived from a real GTA VI archive.
         var bytes = [UInt8](repeating: 0, count: 64)
-        bytes[0..<4] = Array("RPF9".utf8)
-        bytes[4..<8] = UInt32(4096).littleEndianBytes
-        bytes[8..<12] = UInt32(4032).littleEndianBytes
-        bytes[12..<16] = UInt32(128).littleEndianBytes
-        bytes[0x18..<0x1C] = UInt32(0x47A00).littleEndianBytes
+        bytes.replaceSubrange(0..<4, with: Array("RPF9".utf8))
+        bytes.replaceSubrange(4..<8, with: UInt32(4096).littleEndianBytes)
+        bytes.replaceSubrange(8..<12, with: UInt32(4032).littleEndianBytes)
+        bytes.replaceSubrange(12..<16, with: UInt32(128).littleEndianBytes)
+        bytes.replaceSubrange(0x18..<0x1C, with: UInt32(0x47A00).littleEndianBytes)
 
         let result = RPF9FileInspector.inspect(
             data: bytes,
