@@ -2574,11 +2574,27 @@ fn execute_x86_64_inner_with_handler(
                 state.rip = next_ip;
             }
             Mnemonic::Call => {
-                if instruction.op0_kind() != OpKind::NearBranch64 {
-                    return Err(CpuError::UnsupportedInstruction { ip, mnemonic });
-                }
-                let target =
-                    checked_branch_target(ip, instruction.near_branch_target(), code_base, code_length)?;
+                let target = match instruction.op0_kind() {
+                    OpKind::NearBranch64 => checked_branch_target(
+                        ip, instruction.near_branch_target(), code_base, code_length,
+                    )?,
+                    OpKind::Register | OpKind::Memory => {
+                        let (target, width) = read_gpr_source(&state, &instruction, 0, ip)?;
+                        if width != 64 {
+                            return Err(CpuError::UnsupportedInstruction { ip, mnemonic });
+                        }
+                        match &code_source {
+                            CodeSource::Mapped { .. } => state.memory
+                                .check_access(target, 1, GuestMemoryAccess::Execute)
+                                .map_err(|error| map_guest_memory_error(ip, target, 1, error))?,
+                            CodeSource::Slice(_) => {
+                                checked_branch_target(ip, target, code_base, code_length)?;
+                            }
+                        }
+                        target
+                    }
+                    _ => return Err(CpuError::UnsupportedInstruction { ip, mnemonic }),
+                };
                 push_u64(&mut state, ip, next_ip)?;
                 state.call_depth = state.call_depth.checked_add(1).ok_or(CpuError::StepLimit)?;
                 state.rip = target;
@@ -4774,6 +4790,78 @@ mod tests {
             f32::from_le_bytes(min.xmm_register(Register::XMM0).unwrap()[..4].try_into().unwrap()),
             4.0
         );
+    }
+
+    struct ReturnConstantOnAddress {
+        address: u64,
+        value: u64,
+        calls: usize,
+    }
+
+    impl GuestCallHandler for ReturnConstantOnAddress {
+        fn handle_guest_call(
+            &mut self,
+            target: u64,
+            state: &mut CpuState,
+        ) -> Result<bool, CpuError> {
+            if target != self.address {
+                return Ok(false);
+            }
+            self.calls += 1;
+            state.complete_guest_call(self.value)?;
+            Ok(true)
+        }
+    }
+
+    #[test]
+    fn indirect_iat_call_can_be_intercepted_and_return_to_guest_code() {
+        let mut state = CpuState::try_new().unwrap();
+        // call qword ptr [rip + 0x7FA] ; ret; IAT slot 0x1800 -> shim 0x2000
+        let code = [0xFF, 0x15, 0xFA, 0x07, 0x00, 0x00, 0xC3];
+        assert!(state.write_memory(0x1000, &code));
+        assert!(state.write_memory(0x1800, &0x2000_u64.to_le_bytes()));
+
+        let mut handler = ReturnConstantOnAddress {
+            address: 0x2000,
+            value: 0x1234,
+            calls: 0,
+        };
+        execute_x86_64_mapped_in_place_with_handler(
+            0x1000,
+            code.len(),
+            &mut state,
+            16,
+            &mut handler,
+        ).unwrap();
+
+        assert_eq!(handler.calls, 1);
+        assert_eq!(state.rax(), 0x1234);
+        assert_eq!(state.instruction_pointer(), 0x1000 + code.len() as u64);
+    }
+
+    #[test]
+    fn indirect_register_call_uses_guest_stack_and_handler_return() {
+        let mut state = CpuState::try_new().unwrap();
+        let code = [0xFF, 0xD0, 0xC3]; // call rax ; ret
+        assert!(state.write_memory(0x1000, &code));
+        assert!(state.set_register(Register::RAX, 0x2500));
+
+        let mut handler = ReturnConstantOnAddress {
+            address: 0x2500,
+            value: 77,
+            calls: 0,
+        };
+        execute_x86_64_mapped_in_place_with_handler(
+            0x1000,
+            code.len(),
+            &mut state,
+            16,
+            &mut handler,
+        ).unwrap();
+
+        assert_eq!(handler.calls, 1);
+        assert_eq!(state.rax(), 77);
+        assert_eq!(state.instruction_pointer(), 0x1000 + code.len() as u64);
     }
 
 }
