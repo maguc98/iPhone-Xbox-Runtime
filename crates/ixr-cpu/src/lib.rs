@@ -15,7 +15,7 @@
 #![forbid(unsafe_code)]
 
 use iced_x86::{Decoder, DecoderOptions, Mnemonic, OpKind, Register};
-use ixr_memory::{GuestAddressSpace, GuestMemoryAccess, GuestMemoryError, MemoryBudget, GUEST_PAGE_SIZE};
+use ixr_memory::{GuestAddressSpace, GuestMemoryAccess, GuestMemoryError, GuestPageProtection, MemoryBudget, GUEST_PAGE_SIZE};
 
 const GPR_COUNT: usize = 16;
 pub const DEFAULT_MEMORY_SIZE: usize = 64 * 1024;
@@ -216,6 +216,39 @@ impl CpuState {
     /// Reads guest bytes without exposing the backing host allocation.
     pub fn read_memory(&self, address: u64, output: &mut [u8]) -> bool {
         self.memory.read(address, output).is_ok()
+    }
+
+    pub fn map_guest_memory_region(
+        &mut self,
+        budget: &MemoryBudget,
+        base_address: u64,
+        size: usize,
+    ) -> Result<(), CpuError> {
+        self.memory.map_region(budget, base_address, size)
+            .map(|_| ())
+            .map_err(|error| map_guest_memory_error(self.rip, base_address, size, error))
+    }
+
+    pub fn unmap_guest_memory_region(&mut self, base_address: u64, size: usize) -> bool {
+        self.memory.unmap_region(base_address, size)
+    }
+
+    pub fn protect_guest_memory_range(
+        &mut self,
+        address: u64,
+        size: usize,
+        protection: GuestPageProtection,
+    ) -> Result<(), CpuError> {
+        self.memory.protect_range(address, size, protection)
+            .map_err(|error| map_guest_memory_error(self.rip, address, size, error))
+    }
+
+    pub fn guest_memory_protection_at(
+        &self,
+        address: u64,
+    ) -> Result<GuestPageProtection, CpuError> {
+        self.memory.protection_at(address)
+            .map_err(|error| map_guest_memory_error(self.rip, address, 1, error))
     }
 
     /// Completes a guest CALL intercepted by an HLE dispatcher.
