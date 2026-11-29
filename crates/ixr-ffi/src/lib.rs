@@ -640,11 +640,14 @@ fn execute_x86_64_resource_ffi(
         return 2;
     }
     if let Some(bytes) = guest_memory_bytes {
-        if bytes == 0 || bytes > MAX_X86_PROBE_MEMORY_BYTES {
+        if bytes < 4 * 1024
+            || bytes % (4 * 1024) != 0
+            || bytes > MAX_X86_PROBE_MEMORY_BYTES
+        {
             write_message(
                 message_out,
                 message_capacity,
-                "x86-64 guest memory must be between 4 KiB and 16 MiB",
+                "x86-64 guest memory must be 4 KiB aligned and between 4 KiB and 16 MiB",
             );
             return 2;
         }
