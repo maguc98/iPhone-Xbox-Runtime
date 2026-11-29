@@ -411,6 +411,10 @@ impl HleVirtualMemory {
         self.main_module_base = Some(base);
     }
 
+    pub fn main_module_base(&self) -> Option<u64> {
+        self.main_module_base
+    }
+
     pub fn register_kernel32_export(&mut self, name: &[u8], address: u64) {
         if let Ok(name) = core::str::from_utf8(name) {
             self.kernel32_exports.insert(name.to_string(), address);
