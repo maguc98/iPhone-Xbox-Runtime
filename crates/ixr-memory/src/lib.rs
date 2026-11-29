@@ -79,6 +79,45 @@ impl fmt::Display for ReserveError {
 
 impl std::error::Error for ReserveError {}
 
+/// Errors produced by guest-region allocation, bounds and page protection checks.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum GuestMemoryError {
+    AddressOverflow,
+    OutOfBounds { address: u64, length: usize },
+    RegionOverlap { address: u64, size: usize },
+    UnalignedProtectionBase { base: u64 },
+    ProtectionViolation { address: u64, length: usize, access: GuestMemoryAccess },
+    AllocationFailed { bytes: usize },
+    Budget(ReserveError),
+}
+
+impl fmt::Display for GuestMemoryError {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        match self {
+            Self::AddressOverflow => f.write_str("guest address range overflow"),
+            Self::OutOfBounds { address, length } => {
+                write!(f, "guest memory range {address:#x}+{length} out of bounds")
+            }
+            Self::RegionOverlap { address, size } => {
+                write!(f, "guest memory region {address:#x}+{size} overlaps an existing mapping")
+            }
+            Self::UnalignedProtectionBase { base } => {
+                write!(f, "guest region base {base:#x} is not aligned to {GUEST_PAGE_SIZE}-byte pages")
+            }
+            Self::ProtectionViolation { address, length, access } => {
+                write!(f, "guest memory {access:?} access {address:#x}+{length} violates page protection")
+            }
+            Self::AllocationFailed { bytes } => {
+                write!(f, "could not allocate {bytes} bytes for guest memory")
+            }
+            Self::Budget(error) => write!(f, "guest memory budget reservation failed: {error}"),
+        }
+    }
+}
+
+impl std::error::Error for GuestMemoryError {}
+
+
 impl MemoryBudget {
     pub fn new(limit_bytes: usize) -> Self {
         Self {
