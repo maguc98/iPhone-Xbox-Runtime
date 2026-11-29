@@ -96,6 +96,8 @@ pub enum RuntimeError {
     ChunkTableIndexOutOfBounds { index: usize },
     ChunkTablePackageMismatch { table_index: usize, package_index: usize },
     GuestMemory(GuestMemoryError),
+    Rpf9Archive(ixr_loader::rpf9::Rpf9ArchiveError),
+    Rpf9ArchiveIndexOutOfBounds { index: usize },
     GuestMemoryAlreadyAllocated,
     PeImage(PeError),
     PeImports(PeImportError),
@@ -127,6 +129,8 @@ impl core::fmt::Display for RuntimeError {
             Self::ChunkTableIndexOutOfBounds { index } => write!(f, "runtime chunk table index {index} does not exist"),
             Self::ChunkTablePackageMismatch { table_index, package_index } => write!(f, "chunk table {table_index} does not belong to package {package_index}"),
             Self::GuestMemory(error) => write!(f, "guest address-space allocation failed: {error}"),
+            Self::Rpf9Archive(error) => write!(f, "RPF9 archive operation failed: {error}"),
+            Self::Rpf9ArchiveIndexOutOfBounds { index } => write!(f, "RPF9 archive index {index} does not exist"),
             Self::GuestMemoryAlreadyAllocated => f.write_str("runtime guest address space is already allocated"),
             Self::PeImage(error) => write!(f, "invalid PE32+ guest image: {error:?}"),
             Self::PeImports(error) => write!(f, "invalid PE32+ import table: {error:?}"),
@@ -278,6 +282,12 @@ struct RuntimeChunkTableV2 {
     table: ChunkTable,
 }
 
+#[derive(Debug)]
+struct RuntimeRpf9Archive {
+    reader: ixr_loader::rpf9::Rpf9ArchiveReader<File>,
+    _header_reservation: ixr_memory::MemoryReservation,
+}
+
 /// Bootstrap-owned state. Platform graphics ownership is added by the iOS layer.
 #[derive(Debug)]
 pub struct Runtime {
@@ -287,6 +297,7 @@ pub struct Runtime {
     resource_cache: Option<ChunkCache>,
     packages: Vec<PackageReader<File>>,
     packages_v2: Vec<PackageReaderV2<File>>,
+    rpf9_archives: Vec<RuntimeRpf9Archive>,
     chunk_tables: Vec<RuntimeChunkTable>,
     chunk_tables_v2: Vec<RuntimeChunkTableV2>,
     guest_memory: Option<GuestAddressSpace>,
@@ -309,6 +320,7 @@ impl Runtime {
             resource_cache: None,
             packages: Vec::new(),
             packages_v2: Vec::new(),
+            rpf9_archives: Vec::new(),
             chunk_tables: Vec::new(),
             chunk_tables_v2: Vec::new(),
             guest_memory: None,
@@ -693,6 +705,66 @@ impl Runtime {
             .map_err(RuntimeError::ResourceStream)?;
         self.packages.push(package);
         Ok(self.packages.len() - 1)
+    }
+
+
+    /// Opens a read-only RPF9 archive. Only the fixed 64-byte header is read
+    /// during open; the remainder stays file-backed and is accessed through
+    /// caller-sized buffers. No disputed TOC field is interpreted.
+    pub fn open_rpf9_archive(
+        &mut self,
+        path: impl AsRef<Path>,
+    ) -> Result<usize, RuntimeError> {
+        if !matches!(self.status.state, RuntimeState::Ready | RuntimeState::Running) {
+            return Err(RuntimeError::InvalidTransition {
+                from: self.status.state,
+                to: RuntimeState::Ready,
+            });
+        }
+        let budget = self.memory_budget.as_ref().ok_or(RuntimeError::InvalidTransition {
+            from: self.status.state,
+            to: RuntimeState::Ready,
+        })?.clone();
+        let header_reservation = budget.try_reserve(ixr_loader::rpf9::RPF9_HEADER_SIZE)
+            .map_err(RuntimeError::MemoryBudget)?;
+        let reader = ixr_loader::rpf9::Rpf9ArchiveReader::<File>::open(path)
+            .map_err(RuntimeError::Rpf9Archive)?;
+
+        self.rpf9_archives.push(RuntimeRpf9Archive {
+            reader,
+            _header_reservation: header_reservation,
+        });
+        Ok(self.rpf9_archives.len() - 1)
+    }
+
+    pub fn rpf9_archive_count(&self) -> usize { self.rpf9_archives.len() }
+
+    pub fn rpf9_archive_header(
+        &self,
+        index: usize,
+    ) -> Option<&ixr_loader::rpf9::Rpf9Header> {
+        self.rpf9_archives.get(index).map(|archive| archive.reader.header())
+    }
+
+    pub fn rpf9_archive_regions(
+        &self,
+        index: usize,
+    ) -> Option<ixr_loader::rpf9::Rpf9RegionMap> {
+        self.rpf9_archives.get(index).map(|archive| archive.reader.regions())
+    }
+
+    /// Reads a bounded range from the unclassified post-header bytes. This is
+    /// raw file I/O only; it does not imply TOC parsing or resource decoding.
+    pub fn read_rpf9_opaque_range(
+        &mut self,
+        index: usize,
+        offset: u64,
+        output: &mut [u8],
+    ) -> Result<usize, RuntimeError> {
+        let archive = self.rpf9_archives.get_mut(index)
+            .ok_or(RuntimeError::Rpf9ArchiveIndexOutOfBounds { index })?;
+        archive.reader.read_opaque_range(offset, output)
+            .map_err(RuntimeError::Rpf9Archive)
     }
 
     /// Number of embedded-index IXRP v2 asset packages owned by Runtime.
@@ -1092,6 +1164,7 @@ impl Runtime {
         self.chunk_tables_v2.clear();
         self.packages.clear();
         self.packages_v2.clear();
+        self.rpf9_archives.clear();
         self.resource_cache = None;
         self.memory_budget = None;
         self.status.memory_ready = false;
@@ -1148,6 +1221,103 @@ mod tests {
         let mut status = RuntimeStatus::new();
         assert!(status.transition(RuntimeState::Running).is_err());
         assert_eq!(status.state, RuntimeState::Created);
+    }
+
+
+    fn temporary_rpf9_file_with_payload(payload: &[u8]) -> std::path::PathBuf {
+        use std::sync::atomic::{AtomicU64, Ordering};
+
+        static NEXT_ID: AtomicU64 = AtomicU64::new(0);
+        let path = std::env::temp_dir().join(format!(
+            "ixr-runtime-rpf9-{}-{}.rpf9",
+            std::process::id(),
+            NEXT_ID.fetch_add(1, Ordering::Relaxed),
+        ));
+        let mut bytes = vec![0u8; ixr_loader::rpf9::RPF9_HEADER_SIZE + payload.len()];
+        bytes[..4].copy_from_slice(&ixr_loader::rpf9::RPF9_MAGIC);
+        bytes[4..8].copy_from_slice(&608u32.to_le_bytes());
+        bytes[8..12].copy_from_slice(&576u32.to_le_bytes());
+        bytes[12..16].copy_from_slice(&144u32.to_le_bytes());
+        bytes[0x18..0x1c].copy_from_slice(&0x47A00u32.to_le_bytes());
+        bytes[ixr_loader::rpf9::RPF9_HEADER_SIZE..].copy_from_slice(payload);
+        std::fs::write(&path, bytes).unwrap();
+        path
+    }
+
+    #[test]
+    fn runtime_opens_rpf9_read_only_and_streams_bounded_opaque_ranges() {
+        let path = temporary_rpf9_file_with_payload(b"opaque-fixture-bytes");
+        let mut runtime = Runtime::new(RuntimeConfig {
+            memory_budget_bytes: 1024 * 1024,
+            resource_cache_bytes: 0x100,
+        });
+        runtime.bootstrap().unwrap();
+        let budget = runtime.memory_budget().unwrap().clone();
+
+        let index = runtime.open_rpf9_archive(&path).unwrap();
+        assert_eq!(index, 0);
+        assert_eq!(runtime.rpf9_archive_count(), 1);
+        assert_eq!(budget.used_bytes(), ixr_loader::rpf9::RPF9_HEADER_SIZE);
+        assert_eq!(
+            runtime.rpf9_archive_header(index).unwrap().magic(),
+            ixr_loader::rpf9::RPF9_MAGIC,
+        );
+        let regions = runtime.rpf9_archive_regions(index).unwrap();
+        assert_eq!(regions.header.length, 64);
+        assert_eq!(regions.opaque_remainder.unwrap().offset, 64);
+
+        let mut output = [0u8; 6];
+        assert_eq!(runtime.read_rpf9_opaque_range(index, 64, &mut output).unwrap(), 6);
+        assert_eq!(&output, b"opaque");
+        assert!(matches!(
+            runtime.read_rpf9_opaque_range(index, 0, &mut [0u8; 4]),
+            Err(RuntimeError::Rpf9Archive(
+                ixr_loader::rpf9::Rpf9ArchiveError::NotOpaqueRange { offset: 0 }
+            ))
+        ));
+        assert!(matches!(
+            runtime.read_rpf9_opaque_range(index, 80, &mut [0u8; 8]),
+            Err(RuntimeError::Rpf9Archive(
+                ixr_loader::rpf9::Rpf9ArchiveError::RangeOutOfBounds { .. }
+            ))
+        ));
+
+        runtime.stop().unwrap();
+        assert_eq!(runtime.rpf9_archive_count(), 0);
+        assert_eq!(budget.used_bytes(), 0);
+        std::fs::remove_file(path).unwrap();
+    }
+
+    #[test]
+    fn runtime_rejects_invalid_rpf9_archive_before_retaining_it() {
+        use std::sync::atomic::{AtomicU64, Ordering};
+
+        static NEXT_ID: AtomicU64 = AtomicU64::new(0);
+        let path = std::env::temp_dir().join(format!(
+            "ixr-runtime-invalid-rpf9-{}-{}.rpf9",
+            std::process::id(),
+            NEXT_ID.fetch_add(1, Ordering::Relaxed),
+        ));
+        std::fs::write(&path, [0u8; 64]).unwrap();
+
+        let mut runtime = Runtime::new(RuntimeConfig {
+            memory_budget_bytes: 1024 * 1024,
+            resource_cache_bytes: 0x100,
+        });
+        runtime.bootstrap().unwrap();
+        let budget = runtime.memory_budget().unwrap().clone();
+        assert!(matches!(
+            runtime.open_rpf9_archive(&path),
+            Err(RuntimeError::Rpf9Archive(
+                ixr_loader::rpf9::Rpf9ArchiveError::Header(
+                    ixr_loader::rpf9::Rpf9HeaderError::InvalidMagic { .. }
+                )
+            ))
+        ));
+        assert_eq!(runtime.rpf9_archive_count(), 0);
+        assert_eq!(budget.used_bytes(), 0);
+        runtime.stop().unwrap();
+        std::fs::remove_file(path).unwrap();
     }
 
     fn temporary_package_file_with_payload(payload: &[u8]) -> std::path::PathBuf {
