@@ -102,6 +102,8 @@ The kernel32 baseline additionally models `GetSystemInfo` and
 `GetLastError`/`SetLastError` state. These values describe the guest model,
 not the iOS host.
 
+The same baseline also exposes GetCommandLineW, GetEnvironmentStringsW, FreeEnvironmentStringsW, and GetEnvironmentVariableW. It provides a deterministic virtual command line and a small fixed guest environment (SystemRoot, PATH, TEMP, TMP, and COMSPEC). Returned wide strings and environment blocks are stored in guest-owned pages; environment blocks must be released with FreeEnvironmentStringsW, and VirtualFree cannot release these process-owned pointers. This is a narrow startup-API subset, not a PEB/TEB implementation or a general Windows process-creation environment.
+
 The identity handlers model only one virtual process, its initial thread, and
 one virtual processor. They are not backed by host process/thread handles and
 do not provide process creation, thread scheduling, TLS, or debugger services.
