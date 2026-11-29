@@ -69,6 +69,72 @@ pub extern "C" fn ixr_rpf9_inspect_header(
     }
 }
 
+
+/// Returns a conservative RPF9 byte-region inventory from the archive's
+/// physical file size. It classifies only [0, 64) as the fixed header and
+/// leaves [64, file_size) opaque; no disputed TOC field is interpreted.
+///
+/// Status codes: 0 success, 1 file smaller than 64 bytes, 3 null output pointer.
+#[unsafe(no_mangle)]
+pub extern "C" fn ixr_rpf9_inspect_regions(
+    file_size: u64,
+    header_offset_out: *mut u64,
+    header_length_out: *mut u64,
+    remainder_offset_out: *mut u64,
+    remainder_length_out: *mut u64,
+    message_out: *mut c_char,
+    message_capacity: usize,
+) -> i32 {
+    if header_offset_out.is_null()
+        || header_length_out.is_null()
+        || remainder_offset_out.is_null()
+        || remainder_length_out.is_null()
+    {
+        write_message(
+            message_out,
+            message_capacity,
+            "RPF9 region inventory failed: null output pointer",
+        );
+        return 3;
+    }
+
+    match ixr_loader::rpf9::Rpf9RegionMap::from_file_size(file_size) {
+        Ok(map) => {
+            let (remainder_offset, remainder_length) = map
+                .opaque_remainder
+                .map(|region| (region.offset, region.length))
+                .unwrap_or((0, 0));
+
+            unsafe {
+                ptr::write(header_offset_out, map.header.offset);
+                ptr::write(header_length_out, map.header.length);
+                ptr::write(remainder_offset_out, remainder_offset);
+                ptr::write(remainder_length_out, remainder_length);
+            }
+
+            let message = if map.opaque_remainder.is_some() {
+                format!(
+                    "RPF9 REGION MAP PASS | header=[0,64) | opaque_remainder=[64,{file_size}) | opaque_bytes={remainder_length} | TOC_boundary=UNKNOWN | classification=UNCLASSIFIED"
+                )
+            } else {
+                "RPF9 REGION MAP PASS | header=[0,64) | opaque_remainder=EMPTY | TOC_boundary=UNKNOWN | classification=UNCLASSIFIED".to_string()
+            };
+            write_message(message_out, message_capacity, &message);
+            0
+        }
+        Err(ixr_loader::rpf9::Rpf9RegionMapError::FileSmallerThanHeader { file_size }) => {
+            write_message(
+                message_out,
+                message_capacity,
+                &format!(
+                    "RPF9 REGION MAP FAIL | file_too_small | expected_at_least=64 | actual={file_size}"
+                ),
+            );
+            1
+        }
+    }
+}
+
 fn write_message(out: *mut c_char, capacity: usize, message: &str) {
     if out.is_null() || capacity == 0 { return; }
     let bytes = message.as_bytes();
@@ -227,6 +293,64 @@ mod tests {
         assert_eq!(invalid_status, 2);
         let text = unsafe { CStr::from_ptr(message.as_ptr()) }.to_str().unwrap();
         assert!(text.contains("invalid_magic"));
+    }
+
+    #[test]
+    fn rpf9_region_ffi_returns_header_and_opaque_remainder_without_guessing_toc() {
+        let mut header_offset = u64::MAX;
+        let mut header_length = u64::MAX;
+        let mut remainder_offset = u64::MAX;
+        let mut remainder_length = u64::MAX;
+        let mut message = [0_i8; 256];
+        let status = ixr_rpf9_inspect_regions(
+            4096,
+            &mut header_offset,
+            &mut header_length,
+            &mut remainder_offset,
+            &mut remainder_length,
+            message.as_mut_ptr(),
+            message.len(),
+        );
+        assert_eq!(status, 0);
+        assert_eq!((header_offset, header_length), (0, 64));
+        assert_eq!((remainder_offset, remainder_length), (64, 4032));
+        let text = unsafe { CStr::from_ptr(message.as_ptr()) }.to_str().unwrap();
+        assert!(text.contains("TOC_boundary=UNKNOWN"));
+        assert!(text.contains("classification=UNCLASSIFIED"));
+    }
+
+    #[test]
+    fn rpf9_region_ffi_rejects_short_files_and_null_outputs() {
+        let mut header_offset = 0;
+        let mut header_length = 0;
+        let mut remainder_offset = 0;
+        let mut remainder_length = 0;
+        let mut message = [0_i8; 256];
+        let short_status = ixr_rpf9_inspect_regions(
+            63,
+            &mut header_offset,
+            &mut header_length,
+            &mut remainder_offset,
+            &mut remainder_length,
+            message.as_mut_ptr(),
+            message.len(),
+        );
+        assert_eq!(short_status, 1);
+        let text = unsafe { CStr::from_ptr(message.as_ptr()) }.to_str().unwrap();
+        assert!(text.contains("file_too_small"));
+
+        assert_eq!(
+            ixr_rpf9_inspect_regions(
+                64,
+                ptr::null_mut(),
+                &mut header_length,
+                &mut remainder_offset,
+                &mut remainder_length,
+                message.as_mut_ptr(),
+                message.len(),
+            ),
+            3,
+        );
     }
 
     #[test]
