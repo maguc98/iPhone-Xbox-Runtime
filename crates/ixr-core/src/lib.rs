@@ -1330,6 +1330,18 @@ mod tests {
         assert_eq!(budget.used_bytes(), 0x2002);
 
         let memory = runtime.guest_memory().unwrap();
+        assert!(memory.check_access(
+            0x1_4000_0000, 0x200, ixr_memory::GuestMemoryAccess::Read
+        ).is_ok());
+        assert!(memory.check_access(
+            0x1_4000_1000, 0x300, ixr_memory::GuestMemoryAccess::Execute
+        ).is_ok());
+        assert!(matches!(
+            memory.check_access(
+                0x1_4000_1000, 1, ixr_memory::GuestMemoryAccess::Write
+            ),
+            Err(GuestMemoryError::ProtectionViolation { .. })
+        ));
         assert_eq!(&memory.as_slice()[..0x200], &bytes[..0x200]);
         assert_eq!(&memory.as_slice()[0x1000..0x1200], &bytes[0x200..0x400]);
         assert!(memory.as_slice()[0x1200..0x1300].iter().all(|byte| *byte == 0));
@@ -1376,6 +1388,15 @@ mod tests {
         memory.read(report.entry_point, &mut entry_bytes).unwrap();
         assert_eq!(entry_bytes, [0xB8, 0x2A, 0x00, 0x00, 0x00, 0xC3]);
         assert_eq!(memory.region_count(), 3, "PE image, data and stack must share one retained guest address space");
+        assert!(memory.check_access(
+            report.entry_point, 6, ixr_memory::GuestMemoryAccess::Execute
+        ).is_ok());
+        assert!(matches!(
+            memory.check_access(
+                report.entry_point, 6, ixr_memory::GuestMemoryAccess::Write
+            ),
+            Err(GuestMemoryError::ProtectionViolation { .. })
+        ));
         assert_eq!(
             budget.used_bytes(),
             0x2000 + DEFAULT_GUEST_DATA_SIZE + DEFAULT_GUEST_STACK_SIZE
