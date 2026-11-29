@@ -99,6 +99,19 @@ CI Run #538 passed host tests, iOS device/simulator Rust builds, SwiftUI Metal
 Probe builds, and unsigned test-app IPA packaging. A successful CI build is
 not equivalent to a physical-device run or game compatibility result.
 
+The iOS C ABI now exposes HLE named-import registration, ordinal-import
+registration, and guest-shim installation. Each installed shim is copied into
+its own 4 KiB guest page, validated as executable after an RW-to-RX transition,
+and limited to 512 bytes; the C ABI shim-page pool is capped at 32 entries.
+The existing PE execution entry point resolves declared imports through these
+registrations before entering the PE code. The C header declarations and host
+tests are included. The SwiftUI screen does not yet provide a dedicated HLE
+probe flow, and physical iPhone execution remains pending.
+
+CI Run #543 passed the C ABI host tests, iOS device/simulator Rust builds,
+SwiftUI Metal Probe builds, and unsigned test-app IPA packaging. These results
+verify compilation and host-side synthetic behavior only.
+
 ## Current graphics diagnostic
 
 The iOS-only MetalBackend can render the self-authored
