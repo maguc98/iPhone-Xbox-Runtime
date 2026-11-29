@@ -8,6 +8,8 @@ struct RPF9FileInspection {
     let status: Int32
     let message: String
     let rawHeader: [UInt8]
+    let regionStatus: Int32
+    let regionMessage: String
 
     var formattedReport: String {
         let shownBytes = status == 0 ? rawHeader : bytesRead
@@ -80,13 +82,46 @@ enum RPF9FileInspector {
             }
         }
 
+        var headerOffset: UInt64 = 0
+        var headerLength: UInt64 = 0
+        var remainderOffset: UInt64 = 0
+        var remainderLength: UInt64 = 0
+        var regionMessage = [CChar](repeating: 0, count: 512)
+        let regionStatus = regionMessage.withUnsafeMutableBufferPointer { messageBuffer in
+            withUnsafeMutablePointer(to: &headerOffset) { headerOffsetPointer in
+                withUnsafeMutablePointer(to: &headerLength) { headerLengthPointer in
+                    withUnsafeMutablePointer(to: &remainderOffset) { remainderOffsetPointer in
+                        withUnsafeMutablePointer(to: &remainderLength) { remainderLengthPointer in
+                            ixr_rpf9_inspect_regions(
+                                fileSize,
+                                headerOffsetPointer,
+                                headerLengthPointer,
+                                remainderOffsetPointer,
+                                remainderLengthPointer,
+                                messageBuffer.baseAddress!,
+                                messageBuffer.count
+                            )
+                        }
+                    }
+                }
+            }
+        }
+        let regionText = String(cString: regionMessage)
+        let regionSummary = regionText
+            + " | header_offset=\\(headerOffset)"
+            + " | header_length=\\(headerLength)"
+            + " | opaque_offset=\\(remainderOffset)"
+            + " | opaque_length=\\(remainderLength)"
+
         return RPF9FileInspection(
             fileName: fileName,
             fileSize: fileSize,
             bytesRead: data,
             status: status,
             message: String(cString: message),
-            rawHeader: rawHeader
+            rawHeader: rawHeader,
+            regionStatus: regionStatus,
+            regionMessage: regionSummary
         )
     }
 }
