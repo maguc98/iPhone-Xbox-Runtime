@@ -15,6 +15,7 @@ struct ProbeView: View {
     @State private var v2AssetProbeCompleted = false
     @State private var cpuInterpreterProbeCompleted = false
     @State private var peEntryPointProbeCompleted = false
+    @State private var hleImportProbeCompleted = false
     @State private var rpf9HeaderProbeCompleted = false
     @State private var runtimeHandle: OpaquePointer?
 
@@ -117,6 +118,9 @@ struct ProbeView: View {
                 }
                 probeButton("PE Entry Point", icon: "shippingbox.and.arrow.down", disabled: running || !runtimeStarted || peEntryPointProbeCompleted || runtimeHandle == nil) {
                     runPeEntryPointProbe()
+                }
+                probeButton("HLE IAT Call", icon: "arrow.turn.down.right", disabled: running || !runtimeStarted || hleImportProbeCompleted || runtimeHandle == nil) {
+                    runHLEImportProbe()
                 }
                 probeButton("RPF9 Header Probe", icon: "doc.text.magnifyingglass", disabled: running || !runtimeStarted || rpf9HeaderProbeCompleted) {
                     runRpf9HeaderProbe()
@@ -849,6 +853,82 @@ struct ProbeView: View {
         return image
     }
 
+    private func makeSyntheticPE32PlusHLEFixture() -> Data {
+        // Two-section AMD64 PE32+ image with KERNEL32!Sleep imported by name
+        // and ordinal 7. Entry code calls the named import through its IAT slot.
+        var image = Data(repeating: 0, count: 0x800)
+        func writeLE<T: FixedWidthInteger>(_ value: T, at offset: Int) {
+            var littleEndian = value.littleEndian
+            withUnsafeBytes(of: &littleEndian) { rawBytes in
+                image.replaceSubrange(offset..<(offset + rawBytes.count), with: rawBytes)
+            }
+        }
+
+        let peOffset = 0x80
+        let coffOffset = peOffset + 4
+        let optionalOffset = coffOffset + 20
+        let sectionOffset = optionalOffset + 0xF0
+
+        image.replaceSubrange(0..<2, with: [0x4D, 0x5A]) // MZ
+        writeLE(UInt32(peOffset), at: 0x3C)
+        image.replaceSubrange(peOffset..<(peOffset + 4), with: [0x50, 0x45, 0x00, 0x00])
+        writeLE(UInt16(0x8664), at: coffOffset)
+        writeLE(UInt16(2), at: coffOffset + 2)
+        writeLE(UInt16(0xF0), at: coffOffset + 16)
+        writeLE(UInt16(0x0022), at: coffOffset + 18)
+
+        writeLE(UInt16(0x020B), at: optionalOffset)
+        writeLE(UInt32(0x1000), at: optionalOffset + 16)
+        writeLE(UInt64(0x1_4000_0000), at: optionalOffset + 24)
+        writeLE(UInt32(0x1000), at: optionalOffset + 32)
+        writeLE(UInt32(0x0200), at: optionalOffset + 36)
+        writeLE(UInt32(0x3000), at: optionalOffset + 56)
+        writeLE(UInt32(0x0200), at: optionalOffset + 60)
+        writeLE(UInt32(16), at: optionalOffset + 108)
+        writeLE(UInt32(0x2040), at: optionalOffset + 120) // Import directory RVA
+        writeLE(UInt32(0x28), at: optionalOffset + 124) // One descriptor + terminator
+
+        // Executable .text section.
+        image.replaceSubrange(sectionOffset..<(sectionOffset + 8), with: [
+            0x2E, 0x74, 0x65, 0x78, 0x74, 0x00, 0x00, 0x00
+        ])
+        writeLE(UInt32(0x300), at: sectionOffset + 8)
+        writeLE(UInt32(0x1000), at: sectionOffset + 12)
+        writeLE(UInt32(0x0200), at: sectionOffset + 16)
+        writeLE(UInt32(0x0200), at: sectionOffset + 20)
+        writeLE(UInt32(0x6000_0000), at: sectionOffset + 36)
+
+        // Writable .idata section.
+        let idataSection = sectionOffset + 40
+        image.replaceSubrange(idataSection..<(idataSection + 8), with: [
+            0x2E, 0x69, 0x64, 0x61, 0x74, 0x61, 0x00, 0x00
+        ])
+        writeLE(UInt32(0x400), at: idataSection + 8)
+        writeLE(UInt32(0x2000), at: idataSection + 12)
+        writeLE(UInt32(0x0400), at: idataSection + 16)
+        writeLE(UInt32(0x0400), at: idataSection + 20)
+        writeLE(UInt32(0xC000_0040), at: idataSection + 36)
+
+        // mov rbx, 0x1400020A0 ; call qword ptr [rbx] ; ret
+        image.replaceSubrange(0x200..<0x202, with: [0x48, 0xBB])
+        writeLE(UInt64(0x1_4000_20A0), at: 0x202)
+        image.replaceSubrange(0x20A..<0x20D, with: [0xFF, 0x13, 0xC3])
+
+        // IMAGE_IMPORT_DESCRIPTOR and its all-zero terminator.
+        writeLE(UInt32(0x2080), at: 0x440) // OriginalFirstThunk
+        writeLE(UInt32(0x20C0), at: 0x44C) // DLL name
+        writeLE(UInt32(0x20A0), at: 0x450) // FirstThunk / IAT
+
+        // Name import, ordinal import, and thunk terminator.
+        writeLE(UInt64(0x2100), at: 0x480)
+        writeLE(UInt64(0x8000_0000_0000_0007), at: 0x488)
+        writeLE(UInt64(0), at: 0x490)
+        image.replaceSubrange(0x4C0..<0x4CD, with: Array("KERNEL32.dll\0".utf8))
+        writeLE(UInt16(0x42), at: 0x500)
+        image.replaceSubrange(0x502..<0x508, with: Array("Sleep\0".utf8))
+        return image
+    }
+
     private func runPeEntryPointProbe() {
         guard let handle = runtimeHandle, runtimeStarted else {
             report = "Start Runtime before running the PE entry-point probe."
@@ -910,6 +990,155 @@ struct ProbeView: View {
             DispatchQueue.main.async {
                 report = lines.joined(separator: "\n")
                 peEntryPointProbeCompleted = passed
+                running = false
+            }
+        }
+    }
+
+    private func runHLEImportProbe() {
+        guard let handle = runtimeHandle, runtimeStarted else {
+            report = "Start Runtime before running the HLE import probe."
+            return
+        }
+
+        let image = makeSyntheticPE32PlusHLEFixture()
+        let module = Array("KERNEL32.dll".utf8)
+        let importName = Array("Sleep".utf8)
+        let shimCode: [UInt8] = [0xB8, 42, 0, 0, 0, 0xC3] // mov eax,42 ; ret
+        running = true
+        report = "Registering synthetic HLE imports, installing RX shims, and executing PE entry code…"
+
+        DispatchQueue.global(qos: .userInitiated).async {
+            var message = [CChar](repeating: 0, count: 1536)
+            var lines = ["HLE IAT CALL PROBE"]
+            var setupPassed = true
+
+            let namedStatus = module.withUnsafeBufferPointer { modulePointer in
+                importName.withUnsafeBufferPointer { namePointer in
+                    message.withUnsafeMutableBufferPointer { messagePointer in
+                        ixr_runtime_hle_register_name(
+                            handle,
+                            modulePointer.baseAddress!,
+                            modulePointer.count,
+                            namePointer.baseAddress!,
+                            namePointer.count,
+                            11,
+                            messagePointer.baseAddress!,
+                            messagePointer.count
+                        )
+                    }
+                }
+            }
+            lines.append("Named import registration: status=\(namedStatus) | \(String(cString: message))")
+            setupPassed = setupPassed && namedStatus == 0
+
+            let ordinalStatus = module.withUnsafeBufferPointer { modulePointer in
+                message.withUnsafeMutableBufferPointer { messagePointer in
+                    ixr_runtime_hle_register_ordinal(
+                        handle,
+                        modulePointer.baseAddress!,
+                        modulePointer.count,
+                        7,
+                        12,
+                        messagePointer.baseAddress!,
+                        messagePointer.count
+                    )
+                }
+            }
+            lines.append("Ordinal import registration: status=\(ordinalStatus) | \(String(cString: message))")
+            setupPassed = setupPassed && ordinalStatus == 0
+
+            var namedShimAddress: UInt64 = 0
+            let namedShimStatus = shimCode.withUnsafeBufferPointer { codePointer in
+                message.withUnsafeMutableBufferPointer { messagePointer in
+                    withUnsafeMutablePointer(to: &namedShimAddress) { addressPointer in
+                        ixr_runtime_hle_install_shim(
+                            handle,
+                            11,
+                            codePointer.baseAddress!,
+                            codePointer.count,
+                            addressPointer,
+                            messagePointer.baseAddress!,
+                            messagePointer.count
+                        )
+                    }
+                }
+            }
+            lines.append("Named shim install: status=\(namedShimStatus) | address=0x\(String(namedShimAddress, radix: 16)) | \(String(cString: message))")
+            setupPassed = setupPassed && namedShimStatus == 0
+
+            var ordinalShimAddress: UInt64 = 0
+            let ordinalShimStatus = shimCode.withUnsafeBufferPointer { codePointer in
+                message.withUnsafeMutableBufferPointer { messagePointer in
+                    withUnsafeMutablePointer(to: &ordinalShimAddress) { addressPointer in
+                        ixr_runtime_hle_install_shim(
+                            handle,
+                            12,
+                            codePointer.baseAddress!,
+                            codePointer.count,
+                            addressPointer,
+                            messagePointer.baseAddress!,
+                            messagePointer.count
+                        )
+                    }
+                }
+            }
+            lines.append("Ordinal shim install: status=\(ordinalShimStatus) | address=0x\(String(ordinalShimAddress, radix: 16)) | \(String(cString: message))")
+            setupPassed = setupPassed && ordinalShimStatus == 0
+
+            var entryPoint: UInt64 = 0
+            var finalInstructionPointer: UInt64 = 0
+            var rax: UInt64 = 0
+            var executableBytes = 0
+            var executeStatus: Int32 = -1
+            if setupPassed {
+                executeStatus = image.withUnsafeBytes { imageBytes in
+                    message.withUnsafeMutableBufferPointer { messagePointer in
+                        withUnsafeMutablePointer(to: &entryPoint) { entryPointer in
+                            withUnsafeMutablePointer(to: &finalInstructionPointer) { finalPointer in
+                                withUnsafeMutablePointer(to: &rax) { raxPointer in
+                                    withUnsafeMutablePointer(to: &executableBytes) { sizePointer in
+                                        ixr_runtime_execute_pe32_plus_image(
+                                            handle,
+                                            imageBytes.bindMemory(to: UInt8.self).baseAddress!,
+                                            imageBytes.count,
+                                            32,
+                                            entryPointer,
+                                            finalPointer,
+                                            raxPointer,
+                                            sizePointer,
+                                            messagePointer.baseAddress!,
+                                            messagePointer.count
+                                        )
+                                    }
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+            lines.append("PE execution: status=\(executeStatus) | \(String(cString: message))")
+            lines.append("Result: entry=0x\(String(entryPoint, radix: 16)) | final_rip=0x\(String(finalInstructionPointer, radix: 16)) | RAX=\(rax) | executable_bytes=\(executableBytes)")
+            lines.append("Expected: RAX=42 | named and ordinal IAT imports resolved | guest CALL/RET completed")
+            lines.append("Named shim address: 0x\(String(namedShimAddress, radix: 16))")
+            lines.append("Ordinal shim address: 0x\(String(ordinalShimAddress, radix: 16))")
+            lines.append("Fixture provenance: SELF-AUTHORED PE32+ TEST IMAGE")
+            lines.append("Windows Sleep API semantics implemented: NO")
+            lines.append("GTA VI code executed: NO")
+
+            let passed = setupPassed
+                && executeStatus == 0
+                && namedShimAddress != 0
+                && ordinalShimAddress != 0
+                && namedShimAddress != ordinalShimAddress
+                && entryPoint == 0x1_4000_1000
+                && finalInstructionPointer == 0x1_4000_100D
+                && rax == 42
+                && executableBytes == 0x300
+
+            DispatchQueue.main.async {
+                report = lines.joined(separator: "\n")
+                hleImportProbeCompleted = passed
                 running = false
             }
         }
