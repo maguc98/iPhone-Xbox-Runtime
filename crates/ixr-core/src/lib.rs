@@ -9,7 +9,7 @@ use ixr_loader::{
     pe::{parse_pe32_plus, Pe32PlusImage, PeDataDirectory, PeError, PeImportError, PeMapError},
     read_cached_range_scoped, read_decoded_range_cached_scoped, CachedDecodeError, CachedRead, DecodedRangeRead,
 };
-use ixr_memory::{GuestAddressSpace, GuestMemoryError, MemoryBudget, ReserveError};
+use ixr_memory::{GuestAddressSpace, GuestMemoryError, GuestPageProtection, MemoryBudget, ReserveError};
 use ixr_resource::chunks::{ChunkDescriptor, ChunkTable, ChunkTableError};
 use ixr_resource::decompression::{DecompressionWorkspace, WorkspaceError};
 use ixr_resource::stream::{PackageReader, StreamError};
@@ -786,7 +786,26 @@ impl Runtime {
                 return Err(RuntimeError::GuestMemory(error));
             }
         }
+        // Runtime may reuse this arena after a previous run left it RX.
+        // Restore write permission only while updating the bounded code bytes,
+        // then seal the arena read+execute (never writable+executable).
+        if let Err(error) = address_space.protect_range(
+            DEFAULT_GUEST_CODE_BASE,
+            DEFAULT_GUEST_CODE_SIZE,
+            GuestPageProtection::READ_WRITE,
+        ) {
+            self.guest_memory = Some(address_space);
+            return Err(RuntimeError::GuestMemory(error));
+        }
         if let Err(error) = address_space.write(DEFAULT_GUEST_CODE_BASE, &code) {
+            self.guest_memory = Some(address_space);
+            return Err(RuntimeError::GuestMemory(error));
+        }
+        if let Err(error) = address_space.protect_range(
+            DEFAULT_GUEST_CODE_BASE,
+            DEFAULT_GUEST_CODE_SIZE,
+            GuestPageProtection::READ_EXECUTE,
+        ) {
             self.guest_memory = Some(address_space);
             return Err(RuntimeError::GuestMemory(error));
         }
@@ -1308,7 +1327,7 @@ mod tests {
         assert_eq!(report.image_size, 0x2000);
         assert_eq!(report.entry_point_rva, 0x1000);
         assert_eq!(report.section_count, 1);
-        assert_eq!(budget.used_bytes(), 0x2000);
+        assert_eq!(budget.used_bytes(), 0x2002);
 
         let memory = runtime.guest_memory().unwrap();
         assert_eq!(&memory.as_slice()[..0x200], &bytes[..0x200]);
@@ -1357,7 +1376,12 @@ mod tests {
         memory.read(report.entry_point, &mut entry_bytes).unwrap();
         assert_eq!(entry_bytes, [0xB8, 0x2A, 0x00, 0x00, 0x00, 0xC3]);
         assert_eq!(memory.region_count(), 3, "PE image, data and stack must share one retained guest address space");
-        assert_eq!(budget.used_bytes(), 0x2000 + DEFAULT_GUEST_DATA_SIZE + DEFAULT_GUEST_STACK_SIZE);
+        assert_eq!(
+            budget.used_bytes(),
+            0x2000 + DEFAULT_GUEST_DATA_SIZE + DEFAULT_GUEST_STACK_SIZE
+                + 2 + DEFAULT_GUEST_DATA_SIZE / ixr_memory::GUEST_PAGE_SIZE
+                + DEFAULT_GUEST_STACK_SIZE / ixr_memory::GUEST_PAGE_SIZE
+        );
 
         runtime.stop().unwrap();
         assert_eq!(budget.used_bytes(), 0);
