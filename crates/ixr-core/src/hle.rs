@@ -194,6 +194,33 @@ impl<'a> HleExecutionContext<'a> {
         None
     }
 
+    fn read_guest_c_string(&self, address: u64, maximum_bytes: usize) -> Option<Vec<u8>> {
+        if address == 0 || maximum_bytes == 0 {
+            return None;
+        }
+        let mut bytes = Vec::new();
+        for index in 0..maximum_bytes {
+            let current = address.checked_add(index as u64)?;
+            if self.cpu.check_guest_memory_access(
+                current, 1, GuestMemoryAccess::Read,
+            ).is_err() {
+                return None;
+            }
+            let mut byte = [0u8; 1];
+            if !self.cpu.read_memory(current, &mut byte) {
+                return None;
+            }
+            if byte[0] == 0 {
+                return Some(bytes);
+            }
+            if !byte[0].is_ascii() {
+                return None;
+            }
+            bytes.push(byte[0]);
+        }
+        None
+    }
+
     fn command_line_address(&self) -> Option<u64> {
         self.virtual_memory.command_line_address
     }
@@ -359,6 +386,8 @@ pub struct HleVirtualMemory {
     last_error: u32,
     command_line_address: Option<u64>,
     environment_string_blocks: BTreeSet<u64>,
+    main_module_base: Option<u64>,
+    kernel32_exports: BTreeMap<String, u64>,
 }
 
 impl HleVirtualMemory {
@@ -369,12 +398,24 @@ impl HleVirtualMemory {
             last_error: 0,
             command_line_address: None,
             environment_string_blocks: BTreeSet::new(),
+            main_module_base: None,
+            kernel32_exports: BTreeMap::new(),
         }
     }
 
     pub fn allocation_count(&self) -> usize { self.allocations.len() }
     pub fn allocated_bytes(&self) -> usize { self.allocations.values().copied().sum() }
     pub fn last_error(&self) -> u32 { self.last_error }
+
+    pub fn set_main_module_base(&mut self, base: u64) {
+        self.main_module_base = Some(base);
+    }
+
+    pub fn register_kernel32_export(&mut self, name: &[u8], address: u64) {
+        if let Ok(name) = core::str::from_utf8(name) {
+            self.kernel32_exports.insert(name.to_string(), address);
+        }
+    }
 }
 
 impl Default for HleVirtualMemory {
@@ -425,6 +466,15 @@ pub const API_GET_COMMAND_LINE_W: HleApiId = HleApiId(0x100A);
 pub const API_GET_ENVIRONMENT_STRINGS_W: HleApiId = HleApiId(0x100B);
 pub const API_FREE_ENVIRONMENT_STRINGS_W: HleApiId = HleApiId(0x100C);
 pub const API_GET_ENVIRONMENT_VARIABLE_W: HleApiId = HleApiId(0x100D);
+pub const API_GET_MODULE_HANDLE_W: HleApiId = HleApiId(0x100E);
+pub const API_GET_MODULE_FILE_NAME_W: HleApiId = HleApiId(0x100F);
+pub const API_GET_PROC_ADDRESS: HleApiId = HleApiId(0x1010);
+
+pub const KERNEL32_VIRTUAL_MODULE_HANDLE: u64 = 0x7000_0000;
+const DEFAULT_VIRTUAL_IMAGE_PATH: &str = "C:\\IXR\\Game.exe";
+const DEFAULT_VIRTUAL_KERNEL32_PATH: &str = "C:\\Windows\\System32\\kernel32.dll";
+const ERROR_MOD_NOT_FOUND: u32 = 126;
+const ERROR_PROC_NOT_FOUND: u32 = 127;
 
 /// One named export and its host implementation for a built-in HLE module.
 #[derive(Clone, Copy)]
@@ -657,6 +707,126 @@ fn api_get_environment_variable_w(context: &mut HleExecutionContext<'_>) -> Resu
     Ok(value_units.len() as u64)
 }
 
+
+fn api_get_module_handle_w(context: &mut HleExecutionContext<'_>) -> Result<u64, CpuError> {
+    let name_address = context.argument(0).unwrap_or(0);
+    if name_address == 0 {
+        return match context.virtual_memory.main_module_base {
+            Some(base) => Ok(base),
+            None => {
+                context.set_last_error(ERROR_MOD_NOT_FOUND);
+                Ok(0)
+            }
+        };
+    }
+
+    let Some(name_units) = context.read_guest_utf16_z(
+        name_address, MAX_WIN32_WIDE_STRING_UNITS,
+    ) else {
+        context.set_last_error(ERROR_INVALID_PARAMETER);
+        return Ok(0);
+    };
+    let Ok(name) = String::from_utf16(&name_units) else {
+        context.set_last_error(ERROR_INVALID_PARAMETER);
+        return Ok(0);
+    };
+    if name.is_empty() {
+        context.set_last_error(ERROR_INVALID_PARAMETER);
+        return Ok(0);
+    }
+
+    if name.eq_ignore_ascii_case("kernel32.dll") {
+        return Ok(KERNEL32_VIRTUAL_MODULE_HANDLE);
+    }
+    let image_name = DEFAULT_VIRTUAL_IMAGE_PATH.rsplit('\\').next().unwrap_or(DEFAULT_VIRTUAL_IMAGE_PATH);
+    if name.eq_ignore_ascii_case(DEFAULT_VIRTUAL_IMAGE_PATH)
+        || name.eq_ignore_ascii_case(image_name)
+    {
+        return match context.virtual_memory.main_module_base {
+            Some(base) => Ok(base),
+            None => {
+                context.set_last_error(ERROR_MOD_NOT_FOUND);
+                Ok(0)
+            }
+        };
+    }
+
+    context.set_last_error(ERROR_MOD_NOT_FOUND);
+    Ok(0)
+}
+
+fn api_get_module_file_name_w(context: &mut HleExecutionContext<'_>) -> Result<u64, CpuError> {
+    let module = context.argument(0).unwrap_or(0);
+    let output_address = context.argument(1).unwrap_or(0);
+    let output_capacity = context.argument(2).unwrap_or(0) as usize;
+    if output_address == 0 || output_capacity == 0 {
+        context.set_last_error(ERROR_INVALID_PARAMETER);
+        return Ok(0);
+    }
+
+    let path = if module == KERNEL32_VIRTUAL_MODULE_HANDLE {
+        DEFAULT_VIRTUAL_KERNEL32_PATH
+    } else if context.virtual_memory.main_module_base == Some(module) {
+        DEFAULT_VIRTUAL_IMAGE_PATH
+    } else {
+        context.set_last_error(ERROR_MOD_NOT_FOUND);
+        return Ok(0);
+    };
+
+    let units = path.encode_utf16().collect::<Vec<_>>();
+    let required = units.len().saturating_add(1);
+    let copied = if output_capacity < required {
+        output_capacity.saturating_sub(1)
+    } else {
+        units.len()
+    };
+    let mut bytes = Vec::with_capacity((copied + 1) * 2);
+    for unit in units.iter().take(copied) {
+        bytes.extend_from_slice(&unit.to_le_bytes());
+    }
+    bytes.extend_from_slice(&0u16.to_le_bytes());
+
+    if !context.write_guest_bytes(output_address, &bytes) {
+        context.set_last_error(ERROR_INVALID_PARAMETER);
+        return Ok(0);
+    }
+    if output_capacity < required {
+        context.set_last_error(ERROR_INSUFFICIENT_BUFFER);
+        Ok(output_capacity as u64)
+    } else {
+        Ok(units.len() as u64)
+    }
+}
+
+fn api_get_proc_address(context: &mut HleExecutionContext<'_>) -> Result<u64, CpuError> {
+    let module = context.argument(0).unwrap_or(0);
+    let name_or_ordinal = context.argument(1).unwrap_or(0);
+    if module != KERNEL32_VIRTUAL_MODULE_HANDLE {
+        context.set_last_error(ERROR_MOD_NOT_FOUND);
+        return Ok(0);
+    }
+    if name_or_ordinal <= u16::MAX as u64 {
+        // No ordinal exports are part of this virtual kernel32 surface yet.
+        context.set_last_error(ERROR_PROC_NOT_FOUND);
+        return Ok(0);
+    }
+    let Some(name_bytes) = context.read_guest_c_string(name_or_ordinal, MAX_HLE_SYMBOL_NAME_BYTES) else {
+        context.set_last_error(ERROR_PROC_NOT_FOUND);
+        return Ok(0);
+    };
+    let Ok(name) = core::str::from_utf8(&name_bytes) else {
+        context.set_last_error(ERROR_PROC_NOT_FOUND);
+        return Ok(0);
+    };
+    match context.virtual_memory.kernel32_exports.get(name).copied() {
+        Some(address) => Ok(address),
+        None => {
+            context.set_last_error(ERROR_PROC_NOT_FOUND);
+            Ok(0)
+        }
+    }
+}
+
 fn system_info_bytes() -> [u8; 48] {
     let mut bytes = [0u8; 48];
     bytes[0..2].copy_from_slice(&9u16.to_le_bytes()); // PROCESSOR_ARCHITECTURE_AMD64
@@ -684,7 +854,7 @@ fn api_get_system_info(context: &mut HleExecutionContext<'_>) -> Result<u64, Cpu
 /// Minimal, deterministic kernel32 surface for a single virtual process and
 /// its initial thread. These APIs do not imply support for process creation,
 /// multi-threading, debugger services, or real host process handles.
-pub const fn kernel32_baseline_api_definitions() -> [HleApiDefinition; 17] {
+pub const fn kernel32_baseline_api_definitions() -> [HleApiDefinition; 20] {
     [
         HleApiDefinition {
             name: b"GetCurrentProcessId",
@@ -770,6 +940,21 @@ pub const fn kernel32_baseline_api_definitions() -> [HleApiDefinition; 17] {
             name: b"GetEnvironmentVariableW",
             api_id: API_GET_ENVIRONMENT_VARIABLE_W,
             function: api_get_environment_variable_w,
+        },
+        HleApiDefinition {
+            name: b"GetModuleHandleW",
+            api_id: API_GET_MODULE_HANDLE_W,
+            function: api_get_module_handle_w,
+        },
+        HleApiDefinition {
+            name: b"GetModuleFileNameW",
+            api_id: API_GET_MODULE_FILE_NAME_W,
+            function: api_get_module_file_name_w,
+        },
+        HleApiDefinition {
+            name: b"GetProcAddress",
+            api_id: API_GET_PROC_ADDRESS,
+            function: api_get_proc_address,
         },
     ]
 }
@@ -1038,6 +1223,9 @@ mod tests {
             b"GetEnvironmentStringsW".as_slice(),
             b"FreeEnvironmentStringsW".as_slice(),
             b"GetEnvironmentVariableW".as_slice(),
+            b"GetModuleHandleW".as_slice(),
+            b"GetModuleFileNameW".as_slice(),
+            b"GetProcAddress".as_slice(),
         ]);
         assert_eq!(definitions.map(|definition| definition.api_id), [
             API_GET_CURRENT_PROCESS_ID,
@@ -1057,6 +1245,9 @@ mod tests {
             API_GET_ENVIRONMENT_STRINGS_W,
             API_FREE_ENVIRONMENT_STRINGS_W,
             API_GET_ENVIRONMENT_VARIABLE_W,
+            API_GET_MODULE_HANDLE_W,
+            API_GET_MODULE_FILE_NAME_W,
+            API_GET_PROC_ADDRESS,
         ]);
     }
 
