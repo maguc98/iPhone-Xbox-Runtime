@@ -1738,10 +1738,10 @@ mod tests {
             resource_cache_bytes: 0x100,
         });
         runtime.bootstrap().unwrap();
-        assert_eq!(runtime.install_kernel32_baseline_hle().unwrap(), 9);
-        assert_eq!(runtime.hle_registry().len(), 9);
-        assert_eq!(runtime.hle_shims().len(), 9);
-        assert_eq!(runtime.hle_functions().len(), 9);
+        assert_eq!(runtime.install_kernel32_baseline_hle().unwrap(), 13);
+        assert_eq!(runtime.hle_registry().len(), 13);
+        assert_eq!(runtime.hle_shims().len(), 13);
+        assert_eq!(runtime.hle_functions().len(), 13);
 
         runtime.mark_graphics_ready().unwrap();
         runtime.start().unwrap();
