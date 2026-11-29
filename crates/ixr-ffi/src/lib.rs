@@ -864,7 +864,7 @@ pub extern "C" fn ixr_runtime_read_rpf9_opaque_range(
 
 
 #[repr(C)]
-#[derive(Debug, Clone, Copy, Default)]
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
 pub struct IXRRpf9SignatureCandidate {
     pub offset: u64,
     /// 1 = nested RPF9 magic candidate; 2 = zlib CMF/FLG header candidate.
