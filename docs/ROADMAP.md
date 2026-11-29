@@ -121,16 +121,19 @@
 - [x] Apply the supported AMD64 DIR64 base-relocation entries and skip ABSOLUTE padding entries; validate relocation and failure-before-mutation cases with synthetic fixtures.
 - [x] Parse PE import descriptors and symbol names/ordinals as metadata. Import Address Table resolution and Windows API emulation are not yet implemented.
 - [ ] Add a bounded guest heap allocator and guard regions.
-- [ ] Resolve PE imports to guest HLE shims and implement the minimum Windows APIs required by the target engine.
+- [ ] Implement actual Windows API behavior behind HLE shims for the minimum APIs required by a verified target binary. Guest shim dispatch alone is not API emulation.
 - [ ] Extend ABI coverage to floating-point/vector arguments, aggregate classification, unwind metadata, and exceptions before claiming broader Windows x64 ABI compatibility.
 - [x] Verify Phase 10.6 with CI Run #518: Rust host tests, iOS ARM64 and simulator builds, SwiftUI Metal Probe builds, and unsigned device IPA packaging all passed. This is build verification only; a physical iPhone launch and GTA VI compatibility test remain pending.
 - [x] Add a bounded PE import resolver interface for name and ordinal imports. It resolves only to already-mapped executable Guest addresses and patches the image IAT.
 - [x] Preflight every import and writable IAT slot before committing any IAT writes; unresolved symbols, invalid pointers, and non-executable shim addresses fail without partial table mutation.
 - [x] Add self-authored two-section PE fixtures with a writable `.idata` section, a separate RX guest shim page, name/ordinal imports, and failure-path tests.
 - [x] Verify Phase 10.7 loader-level IAT resolution with CI Run #522: Rust host tests, iOS ARM64 and simulator builds, SwiftUI Metal Probe builds, and unsigned device IPA packaging all passed.
-- [x] Add a Runtime-owned, bounded HLE import metadata registry (DLL normalization, named and ordinal keys, duplicate/capacity checks). This records API IDs only; it does not execute host APIs or install guest shims.
-- [ ] Expose controlled HLE registration through the iOS C ABI and integrate the registry with PE import resolution.
-- [ ] Implement actual Windows API behavior behind HLE shims and connect x86-64 CALL dispatch to those shims. IAT address patching alone is not API emulation.
+- [x] Add a Runtime-owned, bounded HLE import metadata registry with DLL normalization, named/ordinal keys, duplicate/capacity checks, and API-ID-to-guest-shim address mapping.
+- [x] Connect the Runtime HLE registry to PE import resolution and validate each registered shim address against executable guest page permissions.
+- [x] Extend the bounded x86-64 interpreter to dispatch indirect CALL r/m64 targets into separately mapped executable guest pages, fetch from guest RX memory, and return through RET under the existing instruction-step limit.
+- [x] Add a synthetic PE end-to-end probe: resolve named and ordinal imports, patch both IAT slots, call an external guest shim, and verify the shim's RAX result returns to the PE entry point. The test shim returns a sentinel value; it does not implement Windows Sleep semantics.
+- [x] Verify Phase 10.10 with CI Run #538: Host tests, iOS ARM64, simulator ARM64/x86_64, SwiftUI Metal Probe builds, and unsigned device IPA packaging all passed. This is CI build/test verification only, not physical-device execution or GTA VI compatibility.
+- [ ] Expose controlled HLE registry/shim registration and PE import-execution controls through the iOS C ABI.
 - [ ] Add import forwarding, delay-load import handling, TLS callbacks, and process-startup ordering only as required by verified target binaries.
 - [ ] Run the updated IPA on a physical iPhone and validate guest import-call behavior; no GTA VI execution claim is made.
 
