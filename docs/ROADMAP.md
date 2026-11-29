@@ -112,7 +112,7 @@
 ## Phase 10 — x86-64 Execution and ABI Foundation
 - [x] Connect a self-authored x86-64 program resource through Runtime and the C ABI into the bounded Rust interpreter; verify RAX/RIP/byte count and release the runtime budget on stop.
 - [x] Add a bounded Windows x64 integer-call entry frame: RCX/RDX/R8/R9, 32-byte shadow space, fifth-and-later stack arguments, callee-entry RSP alignment, and guest return address; validate with a seven-argument synthetic function.
-- [ ] Replace the interpreter's fixed 64 KiB byte vector with a shared-budget guest address space integrated with ixr-memory.
+- [x] Replace the interpreter's fixed 64 KiB byte vector with a shared-budget guest address space integrated with ixr-memory (implemented in Phase 10.3).
 - [ ] Add PE image mapping, relocations/import resolution, and the minimum Windows API compatibility needed by the target engine.
 - [ ] Extend ABI coverage to floating-point/vector arguments, aggregate classification, unwind metadata, and exceptions before claiming broader Windows x64 ABI compatibility.
 
@@ -121,6 +121,13 @@
 - [x] Charge the interpreter's guest region directly to the Runtime `MemoryBudget`; keep the default at 64 KiB and support caller-selected 4 KiB-aligned regions.
 - [x] Verify a self-authored program can read/write at offset 0x10000 in a 128 KiB region, while preserving page-alignment errors, budget-limit rejection, and reservation release.
 - [ ] Unify the temporary interpreter region with Runtime's persistent PE-mapped address space and introduce sparse/page-level virtual mapping before large game images are attempted.
+
+## Phase 10.4 — Device Guest-Memory Probe
+- [x] Expose a size-selectable x86 guest-memory execution API through the C ABI while preserving the original 64 KiB entrypoint.
+- [x] Bound the contiguous probe memory request to page-aligned 4 KiB–16 MiB and add rejection tests for misaligned and over-limit sizes.
+- [x] Add iPhone UI presets for 128, 256, 512, and 1024 KiB; the self-authored test writes and reads guest address 0x10000 and reports the requested byte count.
+- [ ] Run the size-selectable probe on a physical iPhone and capture its result; CI build success is not a device execution result.
+- [ ] Replace contiguous probe regions with sparse/page-backed virtual memory before raising the limit for larger engine workloads.
 
 ## Phase 9 — RPF9 Header Inspection Bridge (Synthetic Probe)
 - [x] Expose the conservative 64-byte RPF9 header recognizer through the iOS C ABI.
