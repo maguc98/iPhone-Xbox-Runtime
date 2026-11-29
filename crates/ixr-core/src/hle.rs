@@ -1754,6 +1754,7 @@ mod tests {
     fn get_proc_address_resolves_registered_name_and_rejects_missing_or_ordinal_exports() {
         let mut state = CpuState::try_new().unwrap();
         let budget = MemoryBudget::new(64 * 1024);
+        state.map_guest_memory_region(&budget, 0x1_0000, 0x1000).unwrap();
         let mut virtual_memory = HleVirtualMemory::new();
         virtual_memory.register_kernel32_export(b"GetCommandLineW", 0x6000_00E0);
         assert!(state.write_memory(0x10000, b"GetCommandLineW\0"));
