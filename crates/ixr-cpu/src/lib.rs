@@ -71,7 +71,7 @@ impl std::fmt::Display for CpuError {
 
 impl std::error::Error for CpuError {}
 
-#[derive(Debug)]
+#[derive(Debug, Clone, PartialEq, Eq)]
 pub struct CpuState {
     gpr: [u64; GPR_COUNT],
     xmm: [[u8; 16]; 16],
