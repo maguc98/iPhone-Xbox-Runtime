@@ -101,6 +101,10 @@ pub enum RuntimeError {
     PeImports(PeImportError),
     PeMapping(PeMapError),
     PeImportResolution(RuntimePeImportError),
+    HleRegistry(hle::HleRegistryError),
+    HleShimTable(hle::HleShimError),
+    HleFunctionTable(hle::HleFunctionError),
+    HleShimRegionOverlap { address: u64, size: usize },
     PeImageTooLarge { bytes: u32 },
 }
 
@@ -128,6 +132,10 @@ impl core::fmt::Display for RuntimeError {
             Self::PeImports(error) => write!(f, "invalid PE32+ import table: {error:?}"),
             Self::PeMapping(error) => write!(f, "PE32+ guest image mapping failed: {error:?}"),
             Self::PeImportResolution(error) => write!(f, "PE32+ HLE import setup failed: {error}"),
+            Self::HleRegistry(error) => write!(f, "HLE API registration failed: {error}"),
+            Self::HleShimTable(error) => write!(f, "HLE shim registration failed: {error}"),
+            Self::HleFunctionTable(error) => write!(f, "HLE function registration failed: {error}"),
+            Self::HleShimRegionOverlap { address, size } => write!(f, "HLE shim region {address:#x}+{size:#x} overlaps existing guest memory"),
             Self::PeImageTooLarge { bytes } => write!(f, "PE32+ image size {bytes} cannot fit this host address space"),
         }
     }
@@ -380,6 +388,80 @@ impl Runtime {
     }
 
     pub fn hle_functions(&self) -> &hle::HleFunctionTable { &self.hle_functions }
+
+    /// Installs a small deterministic kernel32.dll API baseline and its
+    /// executable guest RET shims in a dedicated guest page. Existing guest
+    /// mappings are never overwritten; a collision fails without partial setup.
+    pub fn install_kernel32_baseline_hle(&mut self) -> Result<usize, RuntimeError> {
+        if !matches!(self.status.state, RuntimeState::Ready | RuntimeState::Running) {
+            return Err(RuntimeError::InvalidTransition {
+                from: self.status.state,
+                to: RuntimeState::Ready,
+            });
+        }
+
+        const SHIM_BASE: u64 = 0x6000_0000;
+        const SHIM_REGION_SIZE: usize = 0x1000;
+        const SHIM_SLOT_STRIDE: u64 = 0x10;
+        const FIRST_SHIM_OFFSET: u64 = 0x10;
+
+        let definitions = hle::kernel32_baseline_api_definitions();
+        let mut registry = self.hle_registry.clone();
+        let mut shims = self.hle_shims.clone();
+        let mut functions = self.hle_functions.clone();
+
+        for (index, definition) in definitions.iter().enumerate() {
+            registry.register_name(b"kernel32.dll", definition.name, definition.api_id)
+                .map_err(RuntimeError::HleRegistry)?;
+            shims.register(
+                definition.api_id,
+                SHIM_BASE + FIRST_SHIM_OFFSET + index as u64 * SHIM_SLOT_STRIDE,
+            ).map_err(RuntimeError::HleShimTable)?;
+            functions.register(definition.api_id, definition.function)
+                .map_err(RuntimeError::HleFunctionTable)?;
+        }
+
+        let budget = self.memory_budget.as_ref().ok_or(RuntimeError::InvalidTransition {
+            from: self.status.state,
+            to: RuntimeState::Ready,
+        })?.clone();
+        let mut memory = self.guest_memory.take().unwrap_or_else(GuestAddressSpace::new);
+        if memory.overlaps(SHIM_BASE, SHIM_REGION_SIZE) {
+            self.guest_memory = Some(memory);
+            return Err(RuntimeError::HleShimRegionOverlap {
+                address: SHIM_BASE,
+                size: SHIM_REGION_SIZE,
+            });
+        }
+        if let Err(error) = memory.map_region(&budget, SHIM_BASE, SHIM_REGION_SIZE) {
+            self.guest_memory = Some(memory);
+            return Err(RuntimeError::GuestMemory(error));
+        }
+
+        for index in 0..definitions.len() {
+            let address = SHIM_BASE + FIRST_SHIM_OFFSET + index as u64 * SHIM_SLOT_STRIDE;
+            if let Err(error) = memory.write(address, &[0xC3]) {
+                memory.unmap_region(SHIM_BASE, SHIM_REGION_SIZE);
+                self.guest_memory = Some(memory);
+                return Err(RuntimeError::GuestMemory(error));
+            }
+        }
+        if let Err(error) = memory.protect_range(
+            SHIM_BASE,
+            SHIM_REGION_SIZE,
+            GuestPageProtection::READ_EXECUTE,
+        ) {
+            memory.unmap_region(SHIM_BASE, SHIM_REGION_SIZE);
+            self.guest_memory = Some(memory);
+            return Err(RuntimeError::GuestMemory(error));
+        }
+
+        self.guest_memory = Some(memory);
+        self.hle_registry = registry;
+        self.hle_shims = shims;
+        self.hle_functions = functions;
+        Ok(definitions.len())
+    }
 
     /// Resolves a mapped PE32+ image's imports through the Runtime-owned HLE
     /// registry and shim table. IAT patching remains transactional. This only
@@ -998,6 +1080,7 @@ impl Runtime {
     pub fn stop(&mut self) -> Result<(), RuntimeError> {
         self.status.transition(RuntimeState::Stopped)?;
         self.guest_memory = None;
+        self.hle_registry = hle::HleRegistry::new();
         self.hle_shims = hle::HleShimTable::new();
         self.hle_functions = hle::HleFunctionTable::new();
         self.chunk_tables.clear();
