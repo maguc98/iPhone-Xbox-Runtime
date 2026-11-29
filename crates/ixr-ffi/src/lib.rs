@@ -1667,6 +1667,124 @@ mod persistent_runtime_tests {
     use super::*;
 
     #[test]
+    fn hle_c_abi_registers_imports_and_installs_bounded_rx_shims() {
+        let handle = ixr_runtime_create();
+        assert!(!handle.is_null());
+
+        let mut message = [0_i8; 256];
+        assert_eq!(
+            ixr_runtime_start(handle, message.as_mut_ptr(), message.len()),
+            3
+        ); // Host bootstrap succeeds; graphics startup is iOS-only.
+
+        let module = b"KERNEL32.dll";
+        let name = b"Sleep";
+        assert_eq!(
+            ixr_runtime_hle_register_name(
+                handle,
+                module.as_ptr(),
+                module.len(),
+                name.as_ptr(),
+                name.len(),
+                11,
+                message.as_mut_ptr(),
+                message.len(),
+            ),
+            0
+        );
+        assert_eq!(
+            ixr_runtime_hle_register_ordinal(
+                handle,
+                module.as_ptr(),
+                module.len(),
+                7,
+                12,
+                message.as_mut_ptr(),
+                message.len(),
+            ),
+            0
+        );
+
+        let shim_code = [0xB8_u8, 42, 0, 0, 0, 0xC3]; // mov eax,42 ; ret
+        let mut named_address = 0_u64;
+        assert_eq!(
+            ixr_runtime_hle_install_shim(
+                handle,
+                11,
+                shim_code.as_ptr(),
+                shim_code.len(),
+                &mut named_address,
+                message.as_mut_ptr(),
+                message.len(),
+            ),
+            0
+        );
+        let mut ordinal_address = 0_u64;
+        assert_eq!(
+            ixr_runtime_hle_install_shim(
+                handle,
+                12,
+                shim_code.as_ptr(),
+                shim_code.len(),
+                &mut ordinal_address,
+                message.as_mut_ptr(),
+                message.len(),
+            ),
+            0
+        );
+
+        assert_ne!(named_address, ordinal_address);
+        let controller = unsafe { &*handle };
+        assert_eq!(
+            controller.runtime.hle_registry()
+                .resolve_name(module, name).unwrap(),
+            Some(HleApiId(11))
+        );
+        assert_eq!(
+            controller.runtime.hle_registry()
+                .resolve_ordinal(module, 7).unwrap(),
+            Some(HleApiId(12))
+        );
+        assert_eq!(controller.runtime.hle_shims().resolve(HleApiId(11)), Some(named_address));
+        assert_eq!(controller.runtime.hle_shims().resolve(HleApiId(12)), Some(ordinal_address));
+        let memory = controller.runtime.guest_memory().unwrap();
+        assert!(memory.check_access(named_address, 1, ixr_memory::GuestMemoryAccess::Execute).is_ok());
+        assert!(memory.check_access(ordinal_address, 1, ixr_memory::GuestMemoryAccess::Execute).is_ok());
+
+        ixr_runtime_destroy(handle);
+    }
+
+    #[test]
+    fn hle_c_abi_rejects_invalid_registration_arguments() {
+        let mut message = [0_i8; 128];
+        assert_eq!(
+            ixr_runtime_hle_register_name(
+                ptr::null_mut(),
+                b"kernel32".as_ptr(),
+                8,
+                b"Sleep".as_ptr(),
+                5,
+                1,
+                message.as_mut_ptr(),
+                message.len(),
+            ),
+            2
+        );
+        assert_eq!(
+            ixr_runtime_hle_install_shim(
+                ptr::null_mut(),
+                1,
+                b"\\xC3".as_ptr(),
+                1,
+                ptr::null_mut(),
+                message.as_mut_ptr(),
+                message.len(),
+            ),
+            2
+        );
+    }
+
+    #[test]
     fn persistent_handle_bootstraps_reports_platform_limit_and_stops_cleanly() {
         let handle = ixr_runtime_create();
         assert!(!handle.is_null());
