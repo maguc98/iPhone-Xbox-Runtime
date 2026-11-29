@@ -1112,7 +1112,7 @@ mod tests {
         bytes[OPTIONAL_OFFSET + 112 + 12..OPTIONAL_OFFSET + 112 + 16].copy_from_slice(&0x28u32.to_le_bytes());
 
         let idata = SECTION_OFFSET + 40;
-        bytes[idata..idata + 8].copy_from_slice(b".idata\\0\\0");
+        bytes[idata..idata + 8].copy_from_slice(b".idata\0\0");
         bytes[idata + 8..idata + 12].copy_from_slice(&0x400u32.to_le_bytes());
         bytes[idata + 12..idata + 16].copy_from_slice(&0x2000u32.to_le_bytes());
         bytes[idata + 16..idata + 20].copy_from_slice(&0x400u32.to_le_bytes());
@@ -1129,9 +1129,9 @@ mod tests {
         bytes[0x480..0x488].copy_from_slice(&0x2100u64.to_le_bytes());
         bytes[0x488..0x490].copy_from_slice(&((1u64 << 63) | 7).to_le_bytes());
         bytes[0x490..0x498].copy_from_slice(&0u64.to_le_bytes());
-        bytes[0x4C0..0x4CD].copy_from_slice(b"KERNEL32.dll\\0");
+        bytes[0x4C0..0x4CD].copy_from_slice(b"KERNEL32.dll\0");
         bytes[0x500..0x502].copy_from_slice(&0x42u16.to_le_bytes());
-        bytes[0x502..0x508].copy_from_slice(b"Sleep\\0");
+        bytes[0x502..0x508].copy_from_slice(b"Sleep\0");
         bytes
     }
 
