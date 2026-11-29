@@ -1791,6 +1791,52 @@ mod tests {
     }
 
     #[test]
+    fn runtime_executes_virtual_alloc_from_pe_import_and_retains_guest_region() {
+        let mut bytes = pe32_plus_writable_import_fixture();
+        // Keep only the named import and replace its symbol with VirtualAlloc.
+        bytes[0x488..0x490].fill(0);
+        bytes[0x502..0x50F].copy_from_slice(b"VirtualAlloc\0");
+
+        // mov rcx,0 ; mov edx,0x1000 ; mov r8d,0x3000 ; mov r9d,4
+        // call qword ptr [rip+0x107F] ; ret
+        let code = [
+            0x48, 0xB9, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00,
+            0xBA, 0x00, 0x10, 0x00, 0x00,
+            0x41, 0xB8, 0x00, 0x30, 0x00, 0x00,
+            0x41, 0xB9, 0x04, 0x00, 0x00, 0x00,
+            0xFF, 0x15, 0x7F, 0x10, 0x00, 0x00,
+            0xC3,
+        ];
+        bytes[0x200..0x200 + code.len()].copy_from_slice(&code);
+
+        let mut runtime = Runtime::new(RuntimeConfig {
+            memory_budget_bytes: 4 * 1024 * 1024,
+            resource_cache_bytes: 0x100,
+        });
+        runtime.bootstrap().unwrap();
+        assert_eq!(runtime.install_kernel32_baseline_hle().unwrap(), 9);
+        runtime.mark_graphics_ready().unwrap();
+        runtime.start().unwrap();
+
+        let report = runtime.load_and_execute_pe32_plus(&bytes, 64).unwrap();
+        assert_eq!(report.rax, 0x2_0000_0000);
+        assert_eq!(report.final_instruction_pointer, 0x1_4000_1022);
+        assert_eq!(runtime.hle_virtual_memory.allocation_count(), 1);
+        assert_eq!(runtime.hle_virtual_memory.allocated_bytes(), 0x1000);
+
+        let memory = runtime.guest_memory().unwrap();
+        assert!(memory.check_access(
+            report.rax, 0x1000, GuestMemoryAccess::Write,
+        ).is_ok());
+        let mut iat_entry = [0u8; 8];
+        memory.read(0x1_4000_20A0, &mut iat_entry).unwrap();
+        assert_eq!(u64::from_le_bytes(iat_entry), 0x6000_0070);
+        assert_eq!(memory.region_count(), 5);
+
+        runtime.stop().unwrap();
+    }
+
+    #[test]
     fn runtime_maps_and_executes_a_synthetic_pe_entry_point() {
         // The PE .text entry point contains self-authored x86-64:
         // mov eax, 42 ; ret. No external imports or game code are involved.
