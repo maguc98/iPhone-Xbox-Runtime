@@ -562,15 +562,57 @@ pub extern "C" fn ixr_runtime_open_package(
 }
 
 /// Executes a bounded x86-64 guest validation program from an opened IXRP v1 resource.
-/// This is the existing Rust interpreter path exposed to iOS; it is not a Windows
-/// process loader and does not execute native ARM64 or unrestricted guest code.
-/// max_steps must be in 1..=1,000,000. Output pointers must each reference writable storage.
+/// This retains the original 64 KiB default for ABI compatibility.
 #[unsafe(no_mangle)]
 pub extern "C" fn ixr_runtime_execute_x86_64_resource(
     handle: *mut IXRRuntimeHandle,
     package_index: u32,
     resource_id: u64,
     max_steps: usize,
+    rax_out: *mut u64,
+    instruction_pointer_out: *mut u64,
+    program_bytes_out: *mut usize,
+    message_out: *mut c_char,
+    message_capacity: usize,
+) -> i32 {
+    execute_x86_64_resource_ffi(
+        handle, package_index, resource_id, max_steps, None,
+        rax_out, instruction_pointer_out, program_bytes_out,
+        message_out, message_capacity,
+    )
+}
+
+/// Executes a bounded x86-64 resource with an explicit, page-aligned guest-memory size.
+/// The contiguous probe allocation is capped at 16 MiB; larger processes require
+/// the forthcoming sparse virtual-memory backend, not one large mobile allocation.
+#[unsafe(no_mangle)]
+pub extern "C" fn ixr_runtime_execute_x86_64_resource_with_memory_size(
+    handle: *mut IXRRuntimeHandle,
+    package_index: u32,
+    resource_id: u64,
+    max_steps: usize,
+    guest_memory_bytes: usize,
+    rax_out: *mut u64,
+    instruction_pointer_out: *mut u64,
+    program_bytes_out: *mut usize,
+    message_out: *mut c_char,
+    message_capacity: usize,
+) -> i32 {
+    execute_x86_64_resource_ffi(
+        handle, package_index, resource_id, max_steps, Some(guest_memory_bytes),
+        rax_out, instruction_pointer_out, program_bytes_out,
+        message_out, message_capacity,
+    )
+}
+
+const MAX_X86_PROBE_MEMORY_BYTES: usize = 16 * 1024 * 1024;
+
+fn execute_x86_64_resource_ffi(
+    handle: *mut IXRRuntimeHandle,
+    package_index: u32,
+    resource_id: u64,
+    max_steps: usize,
+    guest_memory_bytes: Option<usize>,
     rax_out: *mut u64,
     instruction_pointer_out: *mut u64,
     program_bytes_out: *mut usize,
@@ -597,28 +639,49 @@ pub extern "C" fn ixr_runtime_execute_x86_64_resource(
         );
         return 2;
     }
+    if let Some(bytes) = guest_memory_bytes {
+        if bytes == 0 || bytes > MAX_X86_PROBE_MEMORY_BYTES {
+            write_message(
+                message_out,
+                message_capacity,
+                "x86-64 guest memory must be between 4 KiB and 16 MiB",
+            );
+            return 2;
+        }
+    }
 
     let controller = unsafe { &mut *handle };
-    match controller.runtime.execute_x86_64_resource(
-        package_index as usize,
-        ixr_resource::ResourceId(resource_id),
-        max_steps,
-    ) {
+    let result = match guest_memory_bytes {
+        Some(bytes) => controller.runtime.execute_x86_64_resource_with_memory_size(
+            package_index as usize,
+            ixr_resource::ResourceId(resource_id),
+            max_steps,
+            bytes,
+        ),
+        None => controller.runtime.execute_x86_64_resource(
+            package_index as usize,
+            ixr_resource::ResourceId(resource_id),
+            max_steps,
+        ),
+    };
+    match result {
         Ok(result) => {
             unsafe {
                 ptr::write(rax_out, result.rax);
                 ptr::write(instruction_pointer_out, result.final_instruction_pointer);
                 ptr::write(program_bytes_out, result.program_bytes);
             }
+            let effective_memory_bytes = guest_memory_bytes.unwrap_or(64 * 1024);
             write_message(
                 message_out,
                 message_capacity,
                 &format!(
-                    "X86_64 INTERPRETER PASS | resource={} | program_bytes={} | final_rip={} | rax={} | max_steps={} | execution=native-Rust-interpreter",
+                    "X86_64 INTERPRETER PASS | resource={} | program_bytes={} | final_rip={} | rax={} | guest_memory_bytes={} | max_steps={} | execution=native-Rust-interpreter",
                     resource_id,
                     result.program_bytes,
                     result.final_instruction_pointer,
                     result.rax,
+                    effective_memory_bytes,
                     max_steps
                 ),
             );
@@ -1740,6 +1803,106 @@ mod persistent_runtime_tests {
         let stop_report = unsafe { CStr::from_ptr(stop_message.as_ptr()) }
             .to_str().unwrap();
         assert!(stop_report.contains("budget_after_stop=0"));
+
+        ixr_runtime_destroy(handle);
+        std::fs::remove_file(path).unwrap();
+    }
+
+    #[test]
+    fn x86_execution_ffi_uses_the_requested_guest_memory_size() {
+        use std::ffi::CString;
+        use std::io::Write;
+        use std::sync::atomic::{AtomicU64, Ordering};
+
+        static NEXT_ID: AtomicU64 = AtomicU64::new(0);
+        let path = std::env::temp_dir().join(format!(
+            "ixr-ffi-x86-memory-{}-{}.ixrp",
+            std::process::id(),
+            NEXT_ID.fetch_add(1, Ordering::Relaxed),
+        ));
+
+        // mov rbx,0x10000 ; mov eax,42 ; mov [rbx],eax ; mov eax,[rbx] ; ret
+        // The data address is beyond the legacy 64 KiB region.
+        let program: [u8; 20] = [
+            0x48, 0xBB, 0x00, 0x00, 0x01, 0x00, 0x00, 0x00, 0x00, 0x00,
+            0xB8, 0x2A, 0x00, 0x00, 0x00,
+            0x89, 0x03,
+            0x8B, 0x03,
+            0xC3,
+        ];
+        let payload_offset = 40;
+        let mut package = vec![0_u8; payload_offset + program.len()];
+        package[0..4].copy_from_slice(b"IXRP");
+        package[4..6].copy_from_slice(&1_u16.to_le_bytes());
+        package[8..12].copy_from_slice(&1_u32.to_le_bytes());
+        package[12..16].copy_from_slice(&16_u32.to_le_bytes());
+        package[16..24].copy_from_slice(&7_u64.to_le_bytes());
+        package[24..32].copy_from_slice(&(payload_offset as u64).to_le_bytes());
+        package[32..40].copy_from_slice(&(program.len() as u64).to_le_bytes());
+        package[payload_offset..].copy_from_slice(&program);
+
+        let mut file = std::fs::OpenOptions::new()
+            .write(true)
+            .create_new(true)
+            .open(&path)
+            .unwrap();
+        file.write_all(&package).unwrap();
+        drop(file);
+
+        let handle = ixr_runtime_create();
+        assert!(!handle.is_null());
+        let controller = unsafe { &mut *handle };
+        controller.runtime.bootstrap().unwrap();
+        controller.runtime.mark_graphics_ready().unwrap();
+        controller.runtime.start().unwrap();
+
+        let path_c = CString::new(path.to_str().unwrap()).unwrap();
+        let mut package_index = u32::MAX;
+        let mut message = [0_i8; 512];
+        assert_eq!(
+            ixr_runtime_open_package(
+                handle,
+                path_c.as_ptr(),
+                &mut package_index,
+                message.as_mut_ptr(),
+                message.len(),
+            ),
+            0,
+        );
+
+        let mut rax = 0_u64;
+        let mut rip = 0_u64;
+        let mut bytes = 0_usize;
+        assert_eq!(
+            ixr_runtime_execute_x86_64_resource_with_memory_size(
+                handle,
+                package_index,
+                7,
+                32,
+                128 * 1024,
+                &mut rax,
+                &mut rip,
+                &mut bytes,
+                message.as_mut_ptr(),
+                message.len(),
+            ),
+            0,
+            "{}",
+            unsafe { CStr::from_ptr(message.as_ptr()) }.to_str().unwrap(),
+        );
+        assert_eq!(rax, 42);
+        assert_eq!(rip, program.len() as u64);
+        assert_eq!(bytes, program.len());
+        let execution_report = unsafe { CStr::from_ptr(message.as_ptr()) }.to_str().unwrap();
+        assert!(execution_report.contains("guest_memory_bytes=131072"));
+
+        let mut stop_message = [0_i8; 256];
+        assert_eq!(
+            ixr_runtime_stop(handle, stop_message.as_mut_ptr(), stop_message.len()),
+            0,
+        );
+        assert!(unsafe { CStr::from_ptr(stop_message.as_ptr()) }
+            .to_str().unwrap().contains("budget_after_stop=0"));
 
         ixr_runtime_destroy(handle);
         std::fs::remove_file(path).unwrap();
