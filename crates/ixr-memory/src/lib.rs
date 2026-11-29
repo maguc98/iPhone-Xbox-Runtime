@@ -8,6 +8,44 @@ use std::fmt;
 use std::sync::Arc;
 use std::sync::atomic::{AtomicUsize, Ordering};
 
+/// Page granularity used by guest virtual-memory protection metadata.
+pub const GUEST_PAGE_SIZE: usize = 4096;
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum GuestMemoryAccess {
+    Read,
+    Write,
+    Execute,
+}
+
+/// Compact page permissions. One byte is reserved per guest page.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[repr(transparent)]
+pub struct GuestPageProtection(u8);
+
+impl GuestPageProtection {
+    pub const NONE: Self = Self(0);
+    pub const READ: Self = Self(0b001);
+    pub const WRITE: Self = Self(0b010);
+    pub const EXECUTE: Self = Self(0b100);
+    pub const READ_WRITE: Self = Self(0b011);
+    pub const READ_EXECUTE: Self = Self(0b101);
+    pub const READ_WRITE_EXECUTE: Self = Self(0b111);
+
+    pub const fn union(self, other: Self) -> Self {
+        Self(self.0 | other.0)
+    }
+
+    pub const fn allows(self, access: GuestMemoryAccess) -> bool {
+        let required = match access {
+            GuestMemoryAccess::Read => Self::READ.0,
+            GuestMemoryAccess::Write => Self::WRITE.0,
+            GuestMemoryAccess::Execute => Self::EXECUTE.0,
+        };
+        self.0 & required == required
+    }
+}
+
 #[derive(Debug)]
 struct BudgetInner {
     limit_bytes: usize,
@@ -124,55 +162,51 @@ impl Drop for MemoryReservation {
 
 /// A bounded linear guest address space backed by a budget-reserved allocation.
 ///
-/// Addresses are guest virtual addresses, never host pointers. This first
-/// implementation owns one contiguous region; page-level mapping and
-/// protection are intentionally deferred until the PE loader is integrated.
+/// Addresses are guest virtual addresses, never host pointers. Page metadata is
+/// included in the same reservation (one byte per 4 KiB page). New regions are
+/// readable and writable but non-executable until explicitly protected.
 #[derive(Debug)]
 pub struct GuestMemory {
     base_address: u64,
     bytes: Vec<u8>,
+    page_protections: Vec<GuestPageProtection>,
     _reservation: MemoryReservation,
 }
 
 impl PartialEq for GuestMemory {
     fn eq(&self, other: &Self) -> bool {
-        self.base_address == other.base_address && self.bytes == other.bytes
+        self.base_address == other.base_address
+            && self.bytes == other.bytes
+            && self.page_protections == other.page_protections
     }
 }
 
 impl Eq for GuestMemory {}
 
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub enum GuestMemoryError {
-    AddressOverflow,
-    OutOfBounds { address: u64, length: usize },
-    RegionOverlap { address: u64, size: usize },
-    AllocationFailed { bytes: usize },
-    Budget(ReserveError),
-}
-
-impl fmt::Display for GuestMemoryError {
-    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-        match self {
-            Self::AddressOverflow => f.write_str("guest address range overflow"),
-            Self::OutOfBounds { address, length } => write!(f, "guest memory range {address:#x}+{length} out of bounds"),
-            Self::RegionOverlap { address, size } => write!(f, "guest memory region {address:#x}+{size} overlaps an existing mapping"),
-            Self::AllocationFailed { bytes } => write!(f, "could not allocate {bytes} bytes for guest memory"),
-            Self::Budget(error) => write!(f, "guest memory budget reservation failed: {error}"),
-        }
-    }
-}
-impl std::error::Error for GuestMemoryError {}
-
 impl GuestMemory {
-    /// Creates a zero-filled guest region, reserving its full size before allocation.
+    /// Creates a zero-filled guest region, reserving bytes and page metadata first.
     pub fn try_new(budget: &MemoryBudget, base_address: u64, size: usize) -> Result<Self, GuestMemoryError> {
-        let end = base_address.checked_add(size as u64).ok_or(GuestMemoryError::AddressOverflow)?;
-        let reservation = budget.try_reserve(size).map_err(GuestMemoryError::Budget)?;
+        let size_u64 = u64::try_from(size).map_err(|_| GuestMemoryError::AddressOverflow)?;
+        base_address.checked_add(size_u64).ok_or(GuestMemoryError::AddressOverflow)?;
+        let page_count = size / GUEST_PAGE_SIZE + usize::from(size % GUEST_PAGE_SIZE != 0);
+        let metadata_bytes = page_count
+            .checked_mul(std::mem::size_of::<GuestPageProtection>())
+            .ok_or(GuestMemoryError::AddressOverflow)?;
+        let reserved_bytes = size.checked_add(metadata_bytes)
+            .ok_or(GuestMemoryError::AddressOverflow)?;
+        let reservation = budget.try_reserve(reserved_bytes).map_err(GuestMemoryError::Budget)?;
+
         let mut bytes = Vec::new();
-        bytes.try_reserve_exact(size).map_err(|_| GuestMemoryError::AllocationFailed { bytes: size })?;
+        bytes.try_reserve_exact(size)
+            .map_err(|_| GuestMemoryError::AllocationFailed { bytes: size })?;
         bytes.resize(size, 0);
-        Ok(Self { base_address, bytes, _reservation: reservation })
+
+        let mut page_protections = Vec::new();
+        page_protections.try_reserve_exact(page_count)
+            .map_err(|_| GuestMemoryError::AllocationFailed { bytes: metadata_bytes })?;
+        page_protections.resize(page_count, GuestPageProtection::READ_WRITE);
+
+        Ok(Self { base_address, bytes, page_protections, _reservation: reservation })
     }
 
     pub fn base_address(&self) -> u64 { self.base_address }
@@ -189,30 +223,113 @@ impl GuestMemory {
         if !self.contains(address, length) {
             return Err(GuestMemoryError::OutOfBounds { address, length });
         }
-        let start = usize::try_from(address - self.base_address).map_err(|_| GuestMemoryError::AddressOverflow)?;
+        let start = usize::try_from(address - self.base_address)
+            .map_err(|_| GuestMemoryError::AddressOverflow)?;
         let end = start.checked_add(length).ok_or(GuestMemoryError::AddressOverflow)?;
         Ok(start..end)
     }
 
+    /// Checks every page touched by a range. A zero-length access touches no page.
+    pub fn check_access(
+        &self,
+        address: u64,
+        length: usize,
+        access: GuestMemoryAccess,
+    ) -> Result<(), GuestMemoryError> {
+        let range = self.range(address, length)?;
+        if range.is_empty() {
+            return Ok(());
+        }
+        let first_page = range.start / GUEST_PAGE_SIZE;
+        let last_page = (range.end - 1) / GUEST_PAGE_SIZE;
+        for page in first_page..=last_page {
+            if !self.page_protections.get(page)
+                .is_some_and(|protection| protection.allows(access))
+            {
+                return Err(GuestMemoryError::ProtectionViolation { address, length, access });
+            }
+        }
+        Ok(())
+    }
+
+    /// Replaces permissions for every page touched by the range.
+    /// Guest regions must begin on a page boundary; partial-page ranges protect
+    /// the whole page, matching ordinary virtual-memory protection semantics.
+    pub fn protect_range(
+        &mut self,
+        address: u64,
+        length: usize,
+        protection: GuestPageProtection,
+    ) -> Result<(), GuestMemoryError> {
+        self.update_protection(address, length, protection, false)
+    }
+
+    /// Adds permissions to every page touched by the range. This is useful when
+    /// section ranges share a page: rights are combined instead of overwritten.
+    pub fn grant_range(
+        &mut self,
+        address: u64,
+        length: usize,
+        protection: GuestPageProtection,
+    ) -> Result<(), GuestMemoryError> {
+        self.update_protection(address, length, protection, true)
+    }
+
+    fn update_protection(
+        &mut self,
+        address: u64,
+        length: usize,
+        protection: GuestPageProtection,
+        merge: bool,
+    ) -> Result<(), GuestMemoryError> {
+        if self.base_address % GUEST_PAGE_SIZE as u64 != 0 {
+            return Err(GuestMemoryError::UnalignedProtectionBase { base: self.base_address });
+        }
+        let range = self.range(address, length)?;
+        if range.is_empty() {
+            return Ok(());
+        }
+        let first_page = range.start / GUEST_PAGE_SIZE;
+        let last_page = (range.end - 1) / GUEST_PAGE_SIZE;
+        for page in first_page..=last_page {
+            let slot = self.page_protections.get_mut(page)
+                .ok_or(GuestMemoryError::AddressOverflow)?;
+            *slot = if merge { slot.union(protection) } else { protection };
+        }
+        Ok(())
+    }
+
     pub fn read(&self, address: u64, output: &mut [u8]) -> Result<(), GuestMemoryError> {
+        self.check_access(address, output.len(), GuestMemoryAccess::Read)?;
+        let range = self.range(address, output.len())?;
+        output.copy_from_slice(&self.bytes[range]);
+        Ok(())
+    }
+
+    /// Reads instruction bytes. Execute access is checked independently of data reads.
+    pub fn fetch(&self, address: u64, output: &mut [u8]) -> Result<(), GuestMemoryError> {
+        self.check_access(address, output.len(), GuestMemoryAccess::Execute)?;
         let range = self.range(address, output.len())?;
         output.copy_from_slice(&self.bytes[range]);
         Ok(())
     }
 
     pub fn write(&mut self, address: u64, input: &[u8]) -> Result<(), GuestMemoryError> {
+        self.check_access(address, input.len(), GuestMemoryAccess::Write)?;
         let range = self.range(address, input.len())?;
         self.bytes[range].copy_from_slice(input);
         Ok(())
     }
 
     pub fn fill(&mut self, address: u64, length: usize, value: u8) -> Result<(), GuestMemoryError> {
+        self.check_access(address, length, GuestMemoryAccess::Write)?;
         let range = self.range(address, length)?;
         self.bytes[range].fill(value);
         Ok(())
     }
 
     /// Exposes read-only bytes for diagnostics and controlled loader validation.
+    /// This host-side inspection API does not model a guest CPU memory access.
     pub fn as_slice(&self) -> &[u8] { &self.bytes }
 }
 
@@ -306,6 +423,37 @@ impl GuestAddressSpace {
         self.find_region_mut(address, length)?.fill(address, length, value)
     }
 
+    pub fn fetch(&self, address: u64, output: &mut [u8]) -> Result<(), GuestMemoryError> {
+        self.find_region(address, output.len())?.fetch(address, output)
+    }
+
+    pub fn check_access(
+        &self,
+        address: u64,
+        length: usize,
+        access: GuestMemoryAccess,
+    ) -> Result<(), GuestMemoryError> {
+        self.find_region(address, length)?.check_access(address, length, access)
+    }
+
+    pub fn protect_range(
+        &mut self,
+        address: u64,
+        length: usize,
+        protection: GuestPageProtection,
+    ) -> Result<(), GuestMemoryError> {
+        self.find_region_mut(address, length)?.protect_range(address, length, protection)
+    }
+
+    pub fn grant_range(
+        &mut self,
+        address: u64,
+        length: usize,
+        protection: GuestPageProtection,
+    ) -> Result<(), GuestMemoryError> {
+        self.find_region_mut(address, length)?.grant_range(address, length, protection)
+    }
+
     /// Compatibility view of the first mapped region; use read/write for
     /// address-space-wide access when more than one region is present.
     pub fn as_slice(&self) -> &[u8] {
@@ -329,7 +477,7 @@ mod guest_memory_tests {
     fn guest_memory_reserves_budget_and_supports_checked_io() {
         let budget = MemoryBudget::new(64);
         let mut memory = GuestMemory::try_new(&budget, 0x1000, 32).unwrap();
-        assert_eq!(budget.used_bytes(), 32);
+        assert_eq!(budget.used_bytes(), 33);
         assert!(memory.contains(0x1000, 32));
         assert!(!memory.contains(0x0fff, 1));
         memory.write(0x1004, b"IXR").unwrap();
@@ -351,7 +499,7 @@ mod guest_memory_tests {
         space.map_region(&budget, 0x1000, 32).unwrap();
         space.map_region(&budget, 0x7000, 64).unwrap();
         assert_eq!(space.region_count(), 2);
-        assert_eq!(budget.used_bytes(), 96);
+        assert_eq!(budget.used_bytes(), 98);
         assert!(space.contains(0x1000, 32));
         assert!(space.contains(0x7000, 64));
         assert!(!space.contains(0x101f, 2));
@@ -377,18 +525,52 @@ mod guest_memory_tests {
         let mut space = GuestAddressSpace::new();
         space.map_region(&budget, 0x1000, 32).unwrap();
         space.map_region(&budget, 0x7000, 64).unwrap();
-        assert_eq!(budget.used_bytes(), 96);
+        assert_eq!(budget.used_bytes(), 98);
 
         assert!(!space.unmap_region(0x1000, 31));
-        assert_eq!(budget.used_bytes(), 96);
+        assert_eq!(budget.used_bytes(), 98);
         assert!(space.unmap_region(0x1000, 32));
-        assert_eq!(budget.used_bytes(), 64);
+        assert_eq!(budget.used_bytes(), 65);
         assert_eq!(space.region_count(), 1);
         assert!(space.contains(0x7000, 64));
 
         assert!(space.unmap_region(0x7000, 64));
         assert_eq!(budget.used_bytes(), 0);
         assert!(space.is_empty());
+    }
+
+    #[test]
+    fn page_protections_enforce_read_write_execute_and_merge_shared_page_rights() {
+        let budget = MemoryBudget::new(0x2002);
+        let mut memory = GuestMemory::try_new(&budget, 0x1_0000, 0x2000).unwrap();
+        assert_eq!(budget.used_bytes(), 0x2002);
+
+        memory.write(0x1_0000, b"code").unwrap();
+        memory.protect_range(0x1_0000, 0x2000, GuestPageProtection::NONE).unwrap();
+        memory.grant_range(0x1_0000, 0x1000, GuestPageProtection::READ_EXECUTE).unwrap();
+        memory.grant_range(0x1_0000, 1, GuestPageProtection::WRITE).unwrap();
+
+        assert!(memory.check_access(0x1_0000, 4, GuestMemoryAccess::Read).is_ok());
+        assert!(memory.check_access(0x1_0000, 4, GuestMemoryAccess::Write).is_ok());
+        assert!(memory.check_access(0x1_0000, 4, GuestMemoryAccess::Execute).is_ok());
+        assert!(matches!(
+            memory.write(0x1_1000, b"no"),
+            Err(GuestMemoryError::ProtectionViolation { access: GuestMemoryAccess::Write, .. })
+        ));
+        assert!(matches!(
+            memory.read(0x1_1000, &mut [0_u8; 1]),
+            Err(GuestMemoryError::ProtectionViolation { access: GuestMemoryAccess::Read, .. })
+        ));
+        assert!(matches!(
+            memory.fetch(0x1_1000, &mut [0_u8; 1]),
+            Err(GuestMemoryError::ProtectionViolation { access: GuestMemoryAccess::Execute, .. })
+        ));
+
+        memory.protect_range(0x1_0000, 0x1000, GuestPageProtection::READ_EXECUTE).unwrap();
+        assert!(matches!(
+            memory.write(0x1_0000, b"deny"),
+            Err(GuestMemoryError::ProtectionViolation { access: GuestMemoryAccess::Write, .. })
+        ));
     }
 
     #[test]
