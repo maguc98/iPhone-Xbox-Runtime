@@ -435,22 +435,31 @@ impl Runtime {
         })?.clone();
         let mut address_space = self.guest_memory.take().unwrap_or_else(GuestAddressSpace::new);
         if address_space.overlaps(load_base, image_size) {
-            self.guest_memory = Some(address_space);
+            self.guest_memory = if address_space.is_empty() { None } else { Some(address_space) };
             return Err(RuntimeError::GuestMemory(GuestMemoryError::RegionOverlap {
                 address: load_base,
                 size: image_size,
             }));
         }
         if let Err(error) = address_space.map_region(&budget, load_base, image_size) {
-            self.guest_memory = Some(address_space);
+            self.guest_memory = if address_space.is_empty() { None } else { Some(address_space) };
             return Err(RuntimeError::GuestMemory(error));
         }
         let mapping_result = match address_space.region_mut(load_base, image_size) {
             Some(memory) => image.map_into_at(memory).map_err(RuntimeError::PeMapping),
             None => Err(RuntimeError::GuestMemoryAlreadyAllocated),
         };
+        let relocation_report = match mapping_result {
+            Ok(report) => report,
+            Err(error) => {
+                // The PE mapping is transactional with respect to the shared
+                // address space: discard only the newly added image region.
+                address_space.unmap_region(load_base, image_size);
+                self.guest_memory = if address_space.is_empty() { None } else { Some(address_space) };
+                return Err(error);
+            }
+        };
         self.guest_memory = Some(address_space);
-        let relocation_report = mapping_result?;
 
         Ok(Pe32PlusLoadReport {
             image_base: image.image_base,
