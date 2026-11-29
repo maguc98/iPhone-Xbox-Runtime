@@ -2645,8 +2645,11 @@ mod tests {
         space.map_region(&budget, IMAGE_DATA_BASE, 0x2000).unwrap();
         space.map_region(&budget, STACK_BASE, 0x1000).unwrap();
 
-        // mov rbx,0x140001000 ; mov eax,42 ; mov [rbx],eax ; ret
+        // jmp over mov eax,1 ; mov rbx,0x140001000 ; mov eax,42 ;
+        // mov [rbx],eax ; ret. The short branch target is CODE_BASE + 7.
         let code = [
+            0xEB, 0x05,
+            0xB8, 0x01, 0x00, 0x00, 0x00,
             0x48, 0xBB, 0x00, 0x10, 0x00, 0x40, 0x01, 0x00, 0x00, 0x00,
             0xB8, 0x2A, 0x00, 0x00, 0x00,
             0x89, 0x03,
@@ -2666,6 +2669,27 @@ mod tests {
         assert_eq!(budget.used_bytes(), 0x4000);
         drop(retained_space);
         assert_eq!(budget.used_bytes(), 0);
+    }
+
+    #[test]
+    fn mapped_execution_rejects_unmapped_instruction_fetch_ranges() {
+        use ixr_memory::{GuestAddressSpace, MemoryBudget};
+
+        const STACK_BASE: u64 = 0x7000_0000;
+        const CODE_BASE: u64 = 0x4000_0000;
+        let budget = MemoryBudget::new(0x1000);
+        let mut space = GuestAddressSpace::new();
+        space.map_region(&budget, STACK_BASE, 0x800).unwrap();
+        let mut state = CpuState::try_with_address_space(space, STACK_BASE + 0x800).unwrap();
+
+        assert!(matches!(
+            execute_x86_64_mapped_in_place(CODE_BASE, 4, &mut state, 4),
+            Err(CpuError::MemoryOutOfBounds {
+                address: CODE_BASE,
+                size: 4,
+                ..
+            })
+        ));
     }
 
     #[test]
