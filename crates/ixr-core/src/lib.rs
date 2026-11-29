@@ -267,7 +267,9 @@ impl Runtime {
         })?;
         let mut space = self.guest_memory.take().unwrap_or_else(GuestAddressSpace::new);
         if let Err(error) = space.map_region(budget, base_address, size) {
-            self.guest_memory = Some(space);
+            if !space.is_empty() {
+                self.guest_memory = Some(space);
+            }
             return Err(RuntimeError::GuestMemory(error));
         }
         self.guest_memory = Some(space);
