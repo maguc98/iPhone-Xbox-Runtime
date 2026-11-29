@@ -13,6 +13,7 @@ struct ProbeView: View {
     @State private var cacheProbeCompleted = false
     @State private var streamMetalProbeCompleted = false
     @State private var v2AssetProbeCompleted = false
+    @State private var cpuInterpreterProbeCompleted = false
     @State private var rpf9HeaderProbeCompleted = false
     @State private var runtimeHandle: OpaquePointer?
 
@@ -110,6 +111,9 @@ struct ProbeView: View {
                 probeButton("V2 Asset Stream", icon: "shippingbox", disabled: running || !runtimeStarted || v2AssetProbeCompleted || runtimeHandle == nil) {
                     runV2AssetStreamProbe()
                 }
+                probeButton("x86-64 CPU Probe", icon: "cpu", disabled: running || !runtimeStarted || cpuInterpreterProbeCompleted || runtimeHandle == nil) {
+                    runX86ExecutionProbe()
+                }
                 probeButton("RPF9 Header Probe", icon: "doc.text.magnifyingglass", disabled: running || !runtimeStarted || rpf9HeaderProbeCompleted) {
                     runRpf9HeaderProbe()
                 }
@@ -190,6 +194,7 @@ struct ProbeView: View {
                 cacheProbeCompleted = false
                 streamMetalProbeCompleted = false
                 v2AssetProbeCompleted = false
+                cpuInterpreterProbeCompleted = false
                 report = "Stop status: \(status)\n\(text)\nRuntime handle destroyed; next start will create a fresh Runtime."
                 running = false
             }
@@ -684,6 +689,107 @@ struct ProbeView: View {
             DispatchQueue.main.async {
                 report = lines.joined(separator: "\n")
                 rpf9HeaderProbeCompleted = allPassed
+                running = false
+            }
+        }
+    }
+
+    private func runX86ExecutionProbe() {
+        guard let handle = runtimeHandle, runtimeStarted else {
+            report = "Start Runtime before running the x86-64 interpreter probe."
+            return
+        }
+
+        // Self-authored x86-64 fixture: mov eax, 42; ret.
+        // It validates the bounded Rust interpreter bridge only; it is not game code.
+        let program: [UInt8] = [0xB8, 0x2A, 0x00, 0x00, 0x00, 0xC3]
+        var package = Data()
+        package.append(contentsOf: [0x49, 0x58, 0x52, 0x50]) // IXRP
+        func appendLittleEndian<T: FixedWidthInteger>(_ value: T, to data: inout Data) {
+            var littleEndian = value.littleEndian
+            withUnsafeBytes(of: &littleEndian) { data.append(contentsOf: $0) }
+        }
+        appendLittleEndian(UInt16(1), to: &package) // version
+        appendLittleEndian(UInt16(0), to: &package) // reserved
+        appendLittleEndian(UInt32(1), to: &package) // one resource
+        appendLittleEndian(UInt32(16), to: &package) // index offset
+        appendLittleEndian(UInt64(7), to: &package) // resource ID
+        appendLittleEndian(UInt64(40), to: &package) // payload offset
+        appendLittleEndian(UInt64(program.count), to: &package)
+        package.append(contentsOf: program)
+
+        let packageURL = FileManager.default.temporaryDirectory
+            .appendingPathComponent("ixr-x86-probe-\\(UUID().uuidString).ixrp")
+        do {
+            try package.write(to: packageURL, options: .atomic)
+        } catch {
+            report = "Could not create x86-64 execution fixture: \\(error)"
+            return
+        }
+
+        running = true
+        report = "Opening a self-authored IXRP resource and executing six bytes through the bounded Rust x86-64 interpreter…"
+        DispatchQueue.global(qos: .userInitiated).async {
+            var packageIndex = UInt32.max
+            var message = [CChar](repeating: 0, count: 1024)
+            let openStatus = withUnsafeMutablePointer(to: &packageIndex) { indexPointer in
+                packageURL.path.withCString { pathPointer in
+                    message.withUnsafeMutableBufferPointer { messagePointer in
+                        ixr_runtime_open_package(
+                            handle,
+                            pathPointer,
+                            indexPointer,
+                            messagePointer.baseAddress!,
+                            messagePointer.count
+                        )
+                    }
+                }
+            }
+
+            var lines = ["Package open status: \\(openStatus)", String(cString: message)]
+            var executeStatus: Int32 = 2
+            var resultRAX: UInt64 = 0
+            var resultRIP: UInt64 = 0
+            var resultBytes = 0
+
+            if openStatus == 0 {
+                executeStatus = message.withUnsafeMutableBufferPointer { messagePointer in
+                    withUnsafeMutablePointer(to: &resultRAX) { raxPointer in
+                        withUnsafeMutablePointer(to: &resultRIP) { ripPointer in
+                            withUnsafeMutablePointer(to: &resultBytes) { bytesPointer in
+                                ixr_runtime_execute_x86_64_resource(
+                                    handle,
+                                    packageIndex,
+                                    7,
+                                    16,
+                                    raxPointer,
+                                    ripPointer,
+                                    bytesPointer,
+                                    messagePointer.baseAddress!,
+                                    messagePointer.count
+                                )
+                            }
+                        }
+                    }
+                }
+            }
+
+            lines.append("Interpreter status: \\(executeStatus)")
+            lines.append(String(cString: message))
+            lines.append("Result: RAX=\\(resultRAX) | RIP=\\(resultRIP) | program_bytes=\\(resultBytes)")
+            lines.append("Expected: RAX=42 | RIP=6 | program_bytes=6")
+            lines.append("Fixture provenance: SELF-AUTHORED TEST PROGRAM")
+            lines.append("GTA VI code executed: NO")
+
+            try? FileManager.default.removeItem(at: packageURL)
+            let passed = openStatus == 0
+                && executeStatus == 0
+                && resultRAX == 42
+                && resultRIP == UInt64(program.count)
+                && resultBytes == program.count
+            DispatchQueue.main.async {
+                report = lines.joined(separator: "\\n")
+                cpuInterpreterProbeCompleted = passed
                 running = false
             }
         }
