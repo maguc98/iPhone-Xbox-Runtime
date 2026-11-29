@@ -9,6 +9,13 @@ The diagnostic path is:
 
 Press **Start Runtime** first, then press **Metal Render Diagnostic** to execute through the Runtime-owned Metal backend and shared memory budget:
 
+The **PE Entry Point** probe creates a small, self-authored AMD64 PE32+ image in
+SwiftUI and passes its bytes through the C ABI into `Runtime::load_and_execute_pe32_plus`. Runtime maps
+the image, finds the executable section containing the entry-point RVA, and
+runs the bounded code span with the Rust x86-64 interpreter. The fixture only
+contains `mov eax, 42; ret`; it validates the PE-to-interpreter bridge,
+not Windows compatibility or GTA VI execution. Imports are not resolved.
+
 1. Query the exported ABI version and ping value.
 2. Create the Rust `MetalBackend`.
 3. Render the backend's diagnostic triangle into an offscreen BGRA8 target.
