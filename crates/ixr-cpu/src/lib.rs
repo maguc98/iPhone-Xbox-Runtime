@@ -15,7 +15,7 @@
 #![forbid(unsafe_code)]
 
 use iced_x86::{Decoder, DecoderOptions, Mnemonic, OpKind, Register};
-use ixr_memory::{GuestAddressSpace, MemoryBudget};
+use ixr_memory::{GuestAddressSpace, GuestMemoryAccess, GuestMemoryError, MemoryBudget, GUEST_PAGE_SIZE};
 
 const GPR_COUNT: usize = 16;
 pub const DEFAULT_MEMORY_SIZE: usize = 64 * 1024;
@@ -31,6 +31,7 @@ pub enum CpuError {
     MissingReturn,
     InvalidBranchTarget { ip: u64, target: u64 },
     MemoryOutOfBounds { ip: u64, address: u64, size: usize },
+    MemoryProtectionViolation { ip: u64, address: u64, size: usize, access: GuestMemoryAccess },
     MemoryMisaligned { ip: u64, address: u64, alignment: usize },
     DivideByZero { ip: u64 },
     DivideOverflow { ip: u64 },
@@ -52,6 +53,9 @@ impl std::fmt::Display for CpuError {
             }
             Self::MemoryOutOfBounds { ip, address, size } => {
                 write!(f, "x86 memory access {address:#x}+{size} out of bounds at {ip:#x}")
+            }
+            Self::MemoryProtectionViolation { ip, address, size, access } => {
+                write!(f, "x86 guest {access:?} access {address:#x}+{size} violates page protection at {ip:#x}")
             }
             Self::MemoryMisaligned { ip, address, alignment } => {
                 write!(f, "x86 memory access {address:#x} is not aligned to {alignment} at {ip:#x}")
@@ -90,7 +94,7 @@ impl Default for CpuState {
 impl CpuState {
     /// Fallibly creates a bounded interpreter state with its default guest memory.
     pub fn try_new() -> Result<Self, CpuError> {
-        let budget = MemoryBudget::new(DEFAULT_MEMORY_SIZE);
+        let budget = MemoryBudget::new(DEFAULT_MEMORY_SIZE + DEFAULT_MEMORY_SIZE / GUEST_PAGE_SIZE);
         let mut memory = GuestAddressSpace::new();
         memory
             .map_region(&budget, 0, DEFAULT_MEMORY_SIZE)
@@ -591,6 +595,20 @@ fn memory_range(
     Ok(address)
 }
 
+fn map_guest_memory_error(
+    ip: u64,
+    address: u64,
+    size: usize,
+    error: GuestMemoryError,
+) -> CpuError {
+    match error {
+        GuestMemoryError::ProtectionViolation { access, .. } => {
+            CpuError::MemoryProtectionViolation { ip, address, size, access }
+        }
+        _ => CpuError::MemoryOutOfBounds { ip, address, size },
+    }
+}
+
 fn read_guest_memory(
     state: &CpuState,
     ip: u64,
@@ -598,9 +616,17 @@ fn read_guest_memory(
     output: &mut [u8],
 ) -> Result<(), CpuError> {
     state.memory.read(address, output)
-        .map_err(|_| CpuError::MemoryOutOfBounds {
-            ip, address, size: output.len(),
-        })
+        .map_err(|error| map_guest_memory_error(ip, address, output.len(), error))
+}
+
+fn fetch_guest_memory(
+    state: &CpuState,
+    ip: u64,
+    address: u64,
+    output: &mut [u8],
+) -> Result<(), CpuError> {
+    state.memory.fetch(address, output)
+        .map_err(|error| map_guest_memory_error(ip, address, output.len(), error))
 }
 
 fn write_guest_memory(
@@ -611,7 +637,7 @@ fn write_guest_memory(
 ) -> Result<(), CpuError> {
     let size = input.len();
     state.memory.write(address, input)
-        .map_err(|_| CpuError::MemoryOutOfBounds { ip, address, size })
+        .map_err(|error| map_guest_memory_error(ip, address, size, error))
 }
 
 fn load_u64(state: &CpuState, ip: u64, address: u64) -> Result<u64, CpuError> {
@@ -1108,6 +1134,8 @@ pub fn execute_x86_64_mapped_in_place(
             size: code_length,
         });
     }
+    state.memory.check_access(code_base, code_length, GuestMemoryAccess::Execute)
+        .map_err(|error| map_guest_memory_error(code_base, code_base, code_length, error))?;
     state.rip = code_base;
     execute_x86_64_inner(
         CodeSource::Mapped { base: code_base, length: code_length },
@@ -1145,7 +1173,7 @@ fn execute_x86_64_inner(
                     return Err(CpuError::MissingReturn);
                 }
                 let count = (*length - offset).min(fetched.len());
-                read_guest_memory(state, ip, ip, &mut fetched[..count])?;
+                fetch_guest_memory(state, ip, ip, &mut fetched[..count])?;
                 &fetched[..count]
             }
         };
@@ -2639,7 +2667,7 @@ mod tests {
         const CODE_BASE: u64 = 0x4000_0000;
         const IMAGE_DATA_BASE: u64 = 0x1_4000_0000;
         const STACK_BASE: u64 = 0x7000_0000;
-        let budget = MemoryBudget::new(0x4000);
+        let budget = MemoryBudget::new(0x4004);
         let mut space = GuestAddressSpace::new();
         space.map_region(&budget, CODE_BASE, 0x1000).unwrap();
         space.map_region(&budget, IMAGE_DATA_BASE, 0x2000).unwrap();
@@ -2656,6 +2684,7 @@ mod tests {
             0xC3,
         ];
         space.region_mut(CODE_BASE, 0x1000).unwrap().write(CODE_BASE, &code).unwrap();
+        space.protect_range(CODE_BASE, code.len(), ixr_memory::GuestPageProtection::READ_EXECUTE).unwrap();
         let mut state = CpuState::try_with_address_space(space, STACK_BASE + 0x1000).unwrap();
         execute_x86_64_mapped_in_place(CODE_BASE, code.len(), &mut state, 16).unwrap();
         assert_eq!(state.rax(), 42);
@@ -2666,7 +2695,7 @@ mod tests {
         let mut stored = [0_u8; 4];
         retained_space.read(IMAGE_DATA_BASE + 0x1000, &mut stored).unwrap();
         assert_eq!(u32::from_le_bytes(stored), 42);
-        assert_eq!(budget.used_bytes(), 0x4000);
+        assert_eq!(budget.used_bytes(), 0x4004);
         drop(retained_space);
         assert_eq!(budget.used_bytes(), 0);
     }
@@ -2688,6 +2717,31 @@ mod tests {
                 address: CODE_BASE,
                 size: 4,
                 ..
+            })
+        ));
+    }
+
+    #[test]
+    fn mapped_execution_rejects_non_executable_guest_pages() {
+        use ixr_memory::{GuestAddressSpace, MemoryBudget};
+
+        const CODE_BASE: u64 = 0x4000_0000;
+        const STACK_BASE: u64 = 0x7000_0000;
+        let budget = MemoryBudget::new(0x1802);
+        let mut space = GuestAddressSpace::new();
+        space.map_region(&budget, CODE_BASE, 0x1000).unwrap();
+        space.map_region(&budget, STACK_BASE, 0x800).unwrap();
+        space.region_mut(CODE_BASE, 0x1000).unwrap()
+            .write(CODE_BASE, &[0xC3]).unwrap();
+        let mut state = CpuState::try_with_address_space(space, STACK_BASE + 0x800).unwrap();
+
+        assert!(matches!(
+            execute_x86_64_mapped_in_place(CODE_BASE, 1, &mut state, 4),
+            Err(CpuError::MemoryProtectionViolation {
+                ip: CODE_BASE,
+                address: CODE_BASE,
+                size: 1,
+                access: GuestMemoryAccess::Execute,
             })
         ));
     }
