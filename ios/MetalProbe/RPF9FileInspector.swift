@@ -227,7 +227,7 @@ struct RPF9FileInspectorHost<Content: View>: View {
         // Synthetic header values exercise the report/UI path only.
         // They are not derived from a real GTA VI archive.
         var bytes = [UInt8](repeating: 0, count: 64)
-        bytes.replaceSubrange(0..<4, with: Array("RPF9".utf8))
+        bytes.replaceSubrange(0..<4, with: [0x39, 0x46, 0x50, 0x52])
         bytes.replaceSubrange(4..<8, with: UInt32(4096).littleEndianBytes)
         bytes.replaceSubrange(8..<12, with: UInt32(4032).littleEndianBytes)
         bytes.replaceSubrange(12..<16, with: UInt32(128).littleEndianBytes)
