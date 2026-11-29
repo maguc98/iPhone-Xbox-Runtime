@@ -1166,10 +1166,52 @@ pub fn execute_x86_64_mapped_in_place(
     )
 }
 
+/// Executes mapped code while allowing a caller-supplied HLE dispatcher to
+/// intercept calls to registered guest shim addresses.
+pub fn execute_x86_64_mapped_in_place_with_handler(
+    code_base: u64,
+    code_length: usize,
+    state: &mut CpuState,
+    max_steps: usize,
+    handler: &mut dyn GuestCallHandler,
+) -> Result<(), CpuError> {
+    if code_length == 0 || !state.memory.contains(code_base, code_length) {
+        return Err(CpuError::MemoryOutOfBounds {
+            ip: code_base,
+            address: code_base,
+            size: code_length,
+        });
+    }
+    state.memory.check_access(code_base, code_length, GuestMemoryAccess::Execute)
+        .map_err(|error| map_guest_memory_error(code_base, code_base, code_length, error))?;
+    state.rip = code_base;
+    execute_x86_64_inner_with_handler(
+        CodeSource::Mapped { base: code_base, length: code_length },
+        state,
+        max_steps,
+        Some(handler),
+    )
+}
+
+/// Intercepts a registered HLE shim address before the CPU tries to decode it
+/// as guest machine code. A handled call must complete its guest return frame.
+pub trait GuestCallHandler {
+    fn handle_guest_call(&mut self, target: u64, state: &mut CpuState) -> Result<bool, CpuError>;
+}
+
 fn execute_x86_64_inner(
+    code_source: CodeSource<'_>,
+    state: &mut CpuState,
+    max_steps: usize,
+) -> Result<(), CpuError> {
+    execute_x86_64_inner_with_handler(code_source, state, max_steps, None)
+}
+
+fn execute_x86_64_inner_with_handler(
     code_source: CodeSource<'_>,
     mut state: &mut CpuState,
     max_steps: usize,
+    mut handler: Option<&mut dyn GuestCallHandler>,
 ) -> Result<(), CpuError> {
     let (code_base, code_length) = match &code_source {
         CodeSource::Slice(code) => (0, code.len()),
@@ -1180,6 +1222,11 @@ fn execute_x86_64_inner(
 
     for _ in 0..max_steps {
         let ip = state.rip;
+        if let Some(call_handler) = handler.as_deref_mut() {
+            if call_handler.handle_guest_call(ip, state)? {
+                continue;
+            }
+        }
         let mut fetched = [0_u8; 15];
         let bytes: &[u8] = match &code_source {
             CodeSource::Slice(code) => {
