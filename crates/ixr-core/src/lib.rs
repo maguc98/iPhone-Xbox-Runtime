@@ -4,7 +4,7 @@
 //! and the resource cache, validates CPU subsystem availability, and leaves the
 //! platform graphics device to the iOS bridge. It is not a game loader.
 
-use ixr_cpu::{execute_x86_64_in_place, CpuError, CpuState};
+use ixr_cpu::{execute_x86_64_mapped_in_place, CpuError, CpuState};
 use ixr_loader::{
     pe::{parse_pe32_plus, Pe32PlusImage, PeDataDirectory, PeError, PeImportError, PeMapError},
     read_cached_range_scoped, read_decoded_range_cached_scoped, CachedDecodeError, CachedRead, DecodedRangeRead,
@@ -19,6 +19,8 @@ use std::fs::File;
 use std::path::Path;
 
 const MAX_RUNTIME_V2_CHUNK_TABLES: usize = 32;
+const DEFAULT_GUEST_CODE_BASE: u64 = 0x4000_0000;
+const DEFAULT_GUEST_CODE_SIZE: usize = MAX_GUEST_PROGRAM_BYTES;
 const DEFAULT_GUEST_DATA_BASE: u64 = 0;
 const DEFAULT_GUEST_DATA_SIZE: usize = 1024 * 1024;
 const DEFAULT_GUEST_STACK_BASE: u64 = 0x7000_0000;
@@ -641,6 +643,25 @@ impl Runtime {
                 return Err(RuntimeError::GuestMemory(error));
             }
         }
+        if !address_space.contains(DEFAULT_GUEST_CODE_BASE, DEFAULT_GUEST_CODE_SIZE) {
+            if address_space.overlaps(DEFAULT_GUEST_CODE_BASE, DEFAULT_GUEST_CODE_SIZE) {
+                self.guest_memory = Some(address_space);
+                return Err(RuntimeError::GuestMemory(GuestMemoryError::RegionOverlap {
+                    address: DEFAULT_GUEST_CODE_BASE,
+                    size: DEFAULT_GUEST_CODE_SIZE,
+                }));
+            }
+            if let Err(error) = address_space.map_region(
+                &budget, DEFAULT_GUEST_CODE_BASE, DEFAULT_GUEST_CODE_SIZE,
+            ) {
+                self.guest_memory = Some(address_space);
+                return Err(RuntimeError::GuestMemory(error));
+            }
+        }
+        if let Err(error) = address_space.write(DEFAULT_GUEST_CODE_BASE, &code) {
+            self.guest_memory = Some(address_space);
+            return Err(RuntimeError::GuestMemory(error));
+        }
         let stack_top = DEFAULT_GUEST_STACK_BASE + DEFAULT_GUEST_STACK_SIZE as u64;
         let stack_probe = stack_top - 8;
         if !address_space.contains(stack_probe, 8) {
@@ -653,7 +674,9 @@ impl Runtime {
             Ok(state) => state,
             Err(error) => return Err(RuntimeError::Cpu(error)),
         };
-        let execution = execute_x86_64_in_place(&code, &mut state, max_steps);
+        let execution = execute_x86_64_mapped_in_place(
+            DEFAULT_GUEST_CODE_BASE, program_bytes, &mut state, max_steps,
+        );
         let report = GuestExecutionReport {
             resource_id,
             program_bytes,
@@ -1316,13 +1339,13 @@ mod tests {
 
         assert_eq!(report.rax, 42);
         assert_eq!(report.program_bytes, program.len());
-        assert_eq!(report.final_instruction_pointer, program.len() as u64);
+        assert_eq!(report.final_instruction_pointer, DEFAULT_GUEST_CODE_BASE + program.len() as u64);
         let mut guest_value = [0_u8; 4];
         runtime.guest_memory().unwrap().read(0x1000, &mut guest_value).unwrap();
         assert_eq!(u32::from_le_bytes(guest_value), 42, "CPU memory writes must be visible in Runtime's retained address space");
         let after_first_execution = budget.used_bytes();
         assert!(after_first_execution > before, "Runtime should retain its mapped data and stack regions");
-        assert_eq!(runtime.guest_memory().unwrap().region_count(), 2);
+        assert_eq!(runtime.guest_memory().unwrap().region_count(), 3);
 
         let second = runtime.execute_x86_64_resource(
             package_index, ixr_resource::ResourceId(7), 16,
