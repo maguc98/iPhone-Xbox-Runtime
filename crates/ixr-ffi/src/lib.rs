@@ -328,6 +328,87 @@ mod tests {
     }
 
     #[test]
+    fn rpf9_signature_scan_ffi_reports_candidates_and_respects_limits() {
+        let mut payload = vec![0x55; 32];
+        payload[2..6].copy_from_slice(&ixr_loader::rpf9::RPF9_MAGIC);
+        payload[11] = 0x78;
+        payload[12] = 0x9C;
+        let path = temporary_rpf9_file(&payload);
+        let handle = ixr_runtime_create();
+        assert!(!handle.is_null());
+        let controller = unsafe { &mut *handle };
+        controller.runtime.bootstrap().unwrap();
+        controller.runtime.mark_graphics_ready().unwrap();
+        controller.runtime.start().unwrap();
+
+        let path_c = std::ffi::CString::new(path.to_str().unwrap()).unwrap();
+        let mut archive_index = u32::MAX;
+        let mut file_size = 0u64;
+        let mut opaque_offset = 0u64;
+        let mut opaque_length = 0u64;
+        let mut message = [0_i8; 512];
+        assert_eq!(
+            ixr_runtime_open_rpf9_archive(
+                handle, path_c.as_ptr(), &mut archive_index, &mut file_size,
+                &mut opaque_offset, &mut opaque_length, message.as_mut_ptr(), message.len(),
+            ),
+            0,
+        );
+
+        let mut candidates = [IXRRpf9SignatureCandidate::default(); 16];
+        let mut candidate_count = 0usize;
+        let mut bytes_scanned = 0u64;
+        let mut truncated = 0u8;
+        let status = ixr_runtime_scan_rpf9_signatures(
+            handle,
+            archive_index,
+            1024,
+            8,
+            candidates.as_mut_ptr(),
+            candidates.len(),
+            &mut candidate_count,
+            &mut bytes_scanned,
+            &mut truncated,
+            message.as_mut_ptr(),
+            message.len(),
+        );
+        assert_eq!(status, 0);
+        assert_eq!(bytes_scanned, payload.len() as u64);
+        assert_eq!(truncated, 0);
+        assert!(candidates[..candidate_count].contains(&IXRRpf9SignatureCandidate {
+            offset: 66,
+            kind: 1,
+        }));
+        assert!(candidates[..candidate_count].contains(&IXRRpf9SignatureCandidate {
+            offset: 75,
+            kind: 2,
+        }));
+
+        assert_eq!(
+            ixr_runtime_scan_rpf9_signatures(
+                handle, archive_index, 1024, 8, ptr::null_mut(), 1,
+                &mut candidate_count, &mut bytes_scanned, &mut truncated,
+                message.as_mut_ptr(), message.len(),
+            ),
+            3,
+        );
+        assert_eq!(
+            ixr_runtime_scan_rpf9_signatures(
+                handle, archive_index, 1024, 8, ptr::null_mut(), 0,
+                &mut candidate_count, &mut bytes_scanned, &mut truncated,
+                message.as_mut_ptr(), message.len(),
+            ),
+            0,
+        );
+        assert_eq!(truncated, 1, "zero candidate capacity must report omitted hits");
+
+        let mut stop_message = [0_i8; 512];
+        assert_eq!(ixr_runtime_stop(handle, stop_message.as_mut_ptr(), stop_message.len()), 0);
+        ixr_runtime_destroy(handle);
+        std::fs::remove_file(path).unwrap();
+    }
+
+    #[test]
     fn non_ios_diagnostic_reports_platform_status_and_message() {
         let mut buffer = [0_i8; 64];
         let status = ixr_metal_diagnostic(buffer.as_mut_ptr(), buffer.len());
@@ -776,6 +857,121 @@ pub extern "C" fn ixr_runtime_read_rpf9_opaque_range(
         }
         Err(error) => {
             write_message(message_out, message_capacity, &format!("RPF9 range read failed: {error}"));
+            2
+        }
+    }
+}
+
+
+#[repr(C)]
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub struct IXRRpf9SignatureCandidate {
+    pub offset: u64,
+    /// 1 = nested RPF9 magic candidate; 2 = zlib CMF/FLG header candidate.
+    pub kind: u32,
+}
+
+/// Scans a bounded portion of an opened RPF9 archive and returns heuristic
+/// signature candidates. Caller-owned output storage is used throughout.
+#[unsafe(no_mangle)]
+pub extern "C" fn ixr_runtime_scan_rpf9_signatures(
+    handle: *mut IXRRuntimeHandle,
+    archive_index: u32,
+    max_scan_bytes: u64,
+    chunk_size: usize,
+    candidates_out: *mut IXRRpf9SignatureCandidate,
+    candidate_capacity: usize,
+    candidate_count_out: *mut usize,
+    bytes_scanned_out: *mut u64,
+    truncated_out: *mut u8,
+    message_out: *mut c_char,
+    message_capacity: usize,
+) -> i32 {
+    const MAX_SCAN_BYTES: u64 = 256 * 1024 * 1024;
+    const MAX_READ_BYTES: usize = 1024 * 1024;
+    const MAX_CANDIDATES: usize = 4096;
+
+    if handle.is_null()
+        || candidate_count_out.is_null()
+        || bytes_scanned_out.is_null()
+        || truncated_out.is_null()
+        || (candidate_capacity > 0 && candidates_out.is_null())
+    {
+        write_message(message_out, message_capacity, "RPF9 scan: required handle/output pointer is null");
+        return 3;
+    }
+    if max_scan_bytes > MAX_SCAN_BYTES
+        || chunk_size > MAX_READ_BYTES - 3
+        || candidate_capacity > MAX_CANDIDATES
+    {
+        write_message(
+            message_out,
+            message_capacity,
+            "RPF9 scan: limits exceeded (scan<=256 MiB, chunk<=1 MiB-3, candidates<=4096)",
+        );
+        return 2;
+    }
+
+    unsafe {
+        *candidate_count_out = 0;
+        *bytes_scanned_out = 0;
+        *truncated_out = 0;
+    }
+
+    let controller = unsafe { &mut *handle };
+    let Some(regions) = controller.runtime.rpf9_archive_regions(archive_index as usize) else {
+        write_message(message_out, message_capacity, "RPF9 scan: archive index does not exist");
+        return 2;
+    };
+
+    let options = ixr_loader::rpf9_scan::Rpf9SignatureScanOptions {
+        max_scan_bytes,
+        chunk_size,
+        max_candidates: candidate_capacity,
+    };
+    let report = ixr_loader::rpf9_scan::scan_rpf9_signature_ranges(
+        regions.file_size,
+        options,
+        |offset, output| {
+            controller.runtime
+                .read_rpf9_opaque_range(archive_index as usize, offset, output)
+                .map_err(|error| error.to_string())
+        },
+    );
+
+    match report {
+        Ok(report) => {
+            for (index, candidate) in report.candidates.iter().enumerate() {
+                let kind = match candidate.kind {
+                    ixr_loader::rpf9_scan::Rpf9SignatureKind::NestedRpf9Magic => 1,
+                    ixr_loader::rpf9_scan::Rpf9SignatureKind::ZlibHeaderCandidate => 2,
+                };
+                unsafe {
+                    candidates_out.add(index).write(IXRRpf9SignatureCandidate {
+                        offset: candidate.offset,
+                        kind,
+                    });
+                }
+            }
+            unsafe {
+                *candidate_count_out = report.candidates.len();
+                *bytes_scanned_out = report.bytes_scanned;
+                *truncated_out = u8::from(report.truncated);
+            }
+            write_message(
+                message_out,
+                message_capacity,
+                &format!(
+                    "RPF9 SIGNATURE SCAN PASS | bytes_scanned={} | candidates={} | truncated={} | RPF9=marker_only | zlib=header_heuristic",
+                    report.bytes_scanned,
+                    report.candidates.len(),
+                    report.truncated,
+                ),
+            );
+            0
+        }
+        Err(error) => {
+            write_message(message_out, message_capacity, &format!("RPF9 signature scan failed: {error}"));
             2
         }
     }

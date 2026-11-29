@@ -147,6 +147,20 @@ reproducible public fixture is still required before semantic parsing can be
 validated.
 
 
+## RPF9 signature inventory
+
+The loader crate includes an opt-in, bounded scanner for the opaque range after
+the 64-byte header. It reports candidate offsets for nested RPF9 magic bytes
+and structurally valid two-byte zlib headers. Reads are chunked, use a
+caller-supplied range callback, and are capped by a byte budget, chunk-size
+limit and candidate limit.
+
+These are triage hints only: an RPF9 magic hit does not prove a nested archive
+boundary, and a CMF/FLG match does not prove a complete or decompressible zlib
+stream. The scanner does not identify TOC entries, infer payload boundaries,
+decrypt, or decode resources. The Runtime C ABI exposes candidate records,
+and the iOS probe displays their offsets and heuristic type labels.
+
 ## GTA VI format research
 
 - [GTA VI RPF9 research ledger](docs/GTA_VI_RPF9_RESEARCH.md) — public observations, unresolved field conflicts and the read-only header inspector scope.

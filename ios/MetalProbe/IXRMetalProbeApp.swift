@@ -828,6 +828,58 @@ struct ProbeView: View {
                 lines.append("Opaque remainder is empty; no payload bytes to read.")
             }
 
+            if passed {
+                let scanLimit = min(opaqueLength, UInt64(16 * 1024 * 1024))
+                var candidates = [IXRRpf9SignatureCandidate](
+                    repeating: IXRRpf9SignatureCandidate(offset: 0, kind: 0),
+                    count: 64
+                )
+                var candidateCount = 0
+                var bytesScanned: UInt64 = 0
+                var truncated: UInt8 = 0
+                var scanMessage = [CChar](repeating: 0, count: 1024)
+
+                let scanStatus = candidates.withUnsafeMutableBufferPointer { candidatePointer in
+                    scanMessage.withUnsafeMutableBufferPointer { messagePointer in
+                        withUnsafeMutablePointer(to: &candidateCount) { countPointer in
+                            withUnsafeMutablePointer(to: &bytesScanned) { bytesPointer in
+                                withUnsafeMutablePointer(to: &truncated) { truncatedPointer in
+                                    ixr_runtime_scan_rpf9_signatures(
+                                        handle,
+                                        archiveIndex,
+                                        scanLimit,
+                                        64 * 1024,
+                                        candidatePointer.baseAddress!,
+                                        candidatePointer.count,
+                                        countPointer,
+                                        bytesPointer,
+                                        truncatedPointer,
+                                        messagePointer.baseAddress!,
+                                        messagePointer.count
+                                    )
+                                }
+                            }
+                        }
+                    }
+                }
+
+                lines.append("Signature scan status: \(scanStatus)")
+                lines.append(String(cString: scanMessage))
+                lines.append("Scanned opaque bytes: \(bytesScanned)")
+                lines.append("Candidate records: \(candidateCount)")
+                lines.append("Scan truncated: \(truncated != 0 ? "YES" : "NO")")
+                for candidate in candidates.prefix(candidateCount) {
+                    let label: String
+                    switch candidate.kind {
+                    case 1: label = "RPF9 magic candidate"
+                    case 2: label = "zlib header candidate"
+                    default: label = "unknown candidate"
+                    }
+                    lines.append("\(label) @ 0x\(String(candidate.offset, radix: 16))")
+                }
+                if scanStatus != 0 { passed = false }
+            }
+
             DispatchQueue.main.async {
                 report = lines.joined(separator: "\n")
                 rpf9RuntimeProbeCompleted = passed

@@ -2,6 +2,7 @@
 
 pub mod pe;
 pub mod rpf9;
+pub mod rpf9_scan;
 
 use ixr_resource::{
     codec::{decode_zlib, ZlibError},
