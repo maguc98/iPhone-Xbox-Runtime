@@ -187,12 +187,6 @@ impl CpuState {
     /// Writes bytes into virtual guest memory. The address is an offset in
     /// this bounded guest-only buffer, never a host pointer.
     pub fn write_memory(&mut self, address: u64, bytes: &[u8]) -> bool {
-        let Ok(start) = usize::try_from(address) else {
-            return false;
-        };
-        let Some(end) = start.checked_add(bytes.len()) else {
-            return false;
-        };
         self.memory.write(address, bytes).is_ok()
     }
 
@@ -610,7 +604,7 @@ fn store_u64(
     value: u64,
 ) -> Result<(), CpuError> {
     let range = memory_range(state, ip, address, 8)?;
-    state.memory[range].copy_from_slice(&value.to_le_bytes());
+    state.memory.as_mut_slice()[range].copy_from_slice(&value.to_le_bytes());
     Ok(())
 }
 
@@ -622,7 +616,7 @@ fn load_gpr_memory(
 ) -> Result<u64, CpuError> {
     let range = memory_range(state, ip, address, size)?;
     let mut value = 0_u64;
-    for (byte_index, byte) in state.memory[range].iter().enumerate() {
+    for (byte_index, byte) in state.memory.as_slice()[range].iter().enumerate() {
         value |= u64::from(*byte) << (byte_index * 8);
     }
     Ok(value)
@@ -636,7 +630,7 @@ fn store_gpr_memory(
     value: u64,
 ) -> Result<(), CpuError> {
     let range = memory_range(state, ip, address, size)?;
-    state.memory[range].copy_from_slice(&value.to_le_bytes()[..size]);
+    state.memory.as_mut_slice()[range].copy_from_slice(&value.to_le_bytes()[..size]);
     Ok(())
 }
 
@@ -647,7 +641,7 @@ fn load_xmm_memory(
 ) -> Result<[u8; 16], CpuError> {
     let range = memory_range(state, ip, address, 16)?;
     let mut value = [0_u8; 16];
-    value.copy_from_slice(&state.memory[range]);
+    value.copy_from_slice(&state.memory.as_slice()[range]);
     Ok(value)
 }
 
@@ -658,7 +652,7 @@ fn store_xmm_memory(
     value: &[u8; 16],
 ) -> Result<(), CpuError> {
     let range = memory_range(state, ip, address, 16)?;
-    state.memory[range].copy_from_slice(value);
+    state.memory.as_mut_slice()[range].copy_from_slice(value);
     Ok(())
 }
 
@@ -2527,6 +2521,31 @@ mod tests {
             &0x8877_6655_4433_2211_u64.to_le_bytes()
         );
         assert_eq!(popped.register(Register::RSP), Some(0x7008));
+    }
+
+    #[test]
+    fn configurable_guest_memory_is_page_aligned_and_charged_to_shared_budget() {
+        let budget = MemoryBudget::new(16 * 1024);
+        let state = CpuState::try_new_with_budget(&budget, 8 * 1024).unwrap();
+        assert_eq!(state.memory_size(), 8 * 1024);
+        assert_eq!(state.register(Register::RSP), Some(8 * 1024));
+        assert_eq!(budget.used_bytes(), 8 * 1024);
+        drop(state);
+        assert_eq!(budget.used_bytes(), 0);
+
+        assert!(matches!(
+            CpuState::try_new_with_budget(&budget, 4097),
+            Err(CpuError::InvalidMemorySize { requested_bytes: 4097 })
+        ));
+        assert!(matches!(
+            CpuState::try_new_with_budget(&budget, 0),
+            Err(CpuError::InvalidMemorySize { requested_bytes: 0 })
+        ));
+        assert!(matches!(
+            CpuState::try_new_with_budget(&budget, 20 * 1024),
+            Err(CpuError::GuestMemory(GuestMemoryError::Budget(_)))
+        ));
+        assert_eq!(budget.used_bytes(), 0);
     }
 
     #[test]
