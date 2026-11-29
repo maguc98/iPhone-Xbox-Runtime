@@ -4813,13 +4813,37 @@ mod tests {
         }
     }
 
+    fn test_state_with_executable_code(
+        code: &[u8],
+        iat: Option<(u64, u64)>,
+    ) -> CpuState {
+        let budget = MemoryBudget::new(DEFAULT_MEMORY_SIZE * 2);
+        let mut memory = GuestAddressSpace::new();
+        memory.map_region(&budget, 0, DEFAULT_MEMORY_SIZE).unwrap();
+        memory.write(0x1000, code).unwrap();
+        if let Some((slot, target)) = iat {
+            memory.write(slot, &target.to_le_bytes()).unwrap();
+        }
+        // Initialise while writable, then explicitly grant RX to both the
+        // caller page and the executable shim page.
+        memory.protect_range(
+            0x1000,
+            GUEST_PAGE_SIZE,
+            ixr_memory::GuestPageProtection::READ_EXECUTE,
+        ).unwrap();
+        memory.protect_range(
+            0x2000,
+            GUEST_PAGE_SIZE,
+            ixr_memory::GuestPageProtection::READ_EXECUTE,
+        ).unwrap();
+        CpuState::try_with_address_space(memory, DEFAULT_MEMORY_SIZE as u64).unwrap()
+    }
+
     #[test]
     fn indirect_iat_call_can_be_intercepted_and_return_to_guest_code() {
-        let mut state = CpuState::try_new().unwrap();
         // call qword ptr [rip + 0x7FA] ; ret; IAT slot 0x1800 -> shim 0x2000
         let code = [0xFF, 0x15, 0xFA, 0x07, 0x00, 0x00, 0xC3];
-        assert!(state.write_memory(0x1000, &code));
-        assert!(state.write_memory(0x1800, &0x2000_u64.to_le_bytes()));
+        let mut state = test_state_with_executable_code(&code, Some((0x1800, 0x2000)));
 
         let mut handler = ReturnConstantOnAddress {
             address: 0x2000,
@@ -4841,9 +4865,8 @@ mod tests {
 
     #[test]
     fn indirect_register_call_uses_guest_stack_and_handler_return() {
-        let mut state = CpuState::try_new().unwrap();
         let code = [0xFF, 0xD0, 0xC3]; // call rax ; ret
-        assert!(state.write_memory(0x1000, &code));
+        let mut state = test_state_with_executable_code(&code, None);
         assert!(state.set_register(Register::RAX, 0x2500));
 
         let mut handler = ReturnConstantOnAddress {
