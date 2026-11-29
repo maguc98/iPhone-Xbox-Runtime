@@ -1078,7 +1078,7 @@ pub fn execute_x86_64(
 /// guest address space after both successful and failed interpreter runs.
 pub fn execute_x86_64_in_place(
     code: &[u8],
-    state: &mut CpuState,
+    mut state: &mut CpuState,
     max_steps: usize,
 ) -> Result<(), CpuError> {
     for _ in 0..max_steps {
