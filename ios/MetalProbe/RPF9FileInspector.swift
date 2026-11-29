@@ -21,6 +21,7 @@ struct RPF9FileInspection {
 
         return [
             "File: \(fileName)",
+            fileName.hasPrefix("[SYNTHETIC]") ? "Sample type: SYNTHETIC TEST DATA — not a game archive." : "Sample type: USER-PROVIDED FILE.",
             "File size: \(fileSize) bytes",
             "Header bytes read: \(bytesRead.count)/64",
             "Inspector status: \(status)",
@@ -163,6 +164,14 @@ struct RPF9FileInspectorHost<Content: View>: View {
                         .font(.subheadline.weight(.semibold))
                 }
                 .disabled(isInspecting)
+
+                Button {
+                    inspectSyntheticFixture()
+                } label: {
+                    Label("模拟测试", systemImage: "testtube.2")
+                        .font(.subheadline.weight(.semibold))
+                }
+                .disabled(isInspecting)
             }
             .padding(.horizontal, 16)
             .padding(.vertical, 9)
@@ -214,6 +223,24 @@ struct RPF9FileInspectorHost<Content: View>: View {
         }
     }
 
+    private func inspectSyntheticFixture() {
+        // Synthetic header values exercise the report/UI path only.
+        // They are not derived from a real GTA VI archive.
+        var bytes = [UInt8](repeating: 0, count: 64)
+        bytes[0..<4] = Array("RPF9".utf8)
+        bytes[4..<8] = UInt32(4096).littleEndianBytes
+        bytes[8..<12] = UInt32(4032).littleEndianBytes
+        bytes[12..<16] = UInt32(128).littleEndianBytes
+        bytes[0x18..<0x1C] = UInt32(0x47A00).littleEndianBytes
+
+        let result = RPF9FileInspector.inspect(
+            data: bytes,
+            fileName: "[SYNTHETIC] Region Map UI Test",
+            fileSize: 4096
+        )
+        report = result.formattedReport
+    }
+
     private func inspect(_ url: URL) {
         isInspecting = true
         DispatchQueue.global(qos: .userInitiated).async {
@@ -234,5 +261,11 @@ struct RPF9FileInspectorHost<Content: View>: View {
                 isInspecting = false
             }
         }
+    }
+}
+
+private extension UInt32 {
+    var littleEndianBytes: [UInt8] {
+        withUnsafeBytes(of: littleEndian, Array.init)
     }
 }
