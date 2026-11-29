@@ -110,10 +110,12 @@
 - [ ] Add recoverable initialization errors, structured logs and diagnostics.
 
 ## Phase 10 — x86-64 Execution and ABI Foundation
-- [x] Connect a self-authored x86-64 program resource through Runtime and the C ABI into the bounded Rust interpreter; verify RAX/RIP/byte count and release the runtime budget on stop.
+- [x] Connect a self-authored x86-64 program resource through Runtime and the C ABI into the bounded Rust interpreter; verify RAX/RIP/byte count and release runtime-owned memory on stop.
 - [x] Add a bounded Windows x64 integer-call entry frame: RCX/RDX/R8/R9, 32-byte shadow space, fifth-and-later stack arguments, callee-entry RSP alignment, and guest return address; validate with a seven-argument synthetic function.
-- [ ] Replace the interpreter's fixed 64 KiB byte vector with a shared-budget guest address space integrated with ixr-memory.
-- [ ] Add PE image mapping, relocations/import resolution, and the minimum Windows API compatibility needed by the target engine.
+- [x] Replace the interpreter's private fixed-size byte vector with a shared-budget multi-region GuestAddressSpace supplied by ixr-memory; all CPU data and stack accesses now resolve through mapped guest virtual-address ranges.
+- [x] Let Runtime retain a 1 MiB data region and a separate 1 MiB stack region across interpreter calls; self-authored tests verify high-VA reads/writes, repeated-run reuse, allocation rollback and release on stop.
+- [ ] Map executable resource bytes into the guest address space and fetch instructions from mapped executable regions; connect PE image entry points to the CPU execution path.
+- [ ] Add page-level protection, heap allocation, guard regions, relocations/import resolution and the minimum Windows API compatibility needed by the target engine.
 - [ ] Extend ABI coverage to floating-point/vector arguments, aggregate classification, unwind metadata, and exceptions before claiming broader Windows x64 ABI compatibility.
 
 ## Phase 9 — RPF9 Header Inspection Bridge (Synthetic Probe)
