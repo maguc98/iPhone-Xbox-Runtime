@@ -429,21 +429,28 @@ impl Runtime {
         // Inspect the import graph before reserving or modifying guest memory.
         let import_module_count = image.parse_imports()
             .map_err(RuntimeError::PeImports)?.len();
-        self.allocate_guest_memory(load_base, image_size)?;
-
-        let mapping_result = match self.guest_memory.as_mut()
-            .and_then(|space| space.region_mut(load_base, image_size))
-        {
+        let budget = self.memory_budget.as_ref().ok_or(RuntimeError::InvalidTransition {
+            from: self.status.state,
+            to: RuntimeState::Ready,
+        })?.clone();
+        let mut address_space = self.guest_memory.take().unwrap_or_else(GuestAddressSpace::new);
+        if address_space.overlaps(load_base, image_size) {
+            self.guest_memory = Some(address_space);
+            return Err(RuntimeError::GuestMemory(GuestMemoryError::RegionOverlap {
+                address: load_base,
+                size: image_size,
+            }));
+        }
+        if let Err(error) = address_space.map_region(&budget, load_base, image_size) {
+            self.guest_memory = Some(address_space);
+            return Err(RuntimeError::GuestMemory(error));
+        }
+        let mapping_result = match address_space.region_mut(load_base, image_size) {
             Some(memory) => image.map_into_at(memory).map_err(RuntimeError::PeMapping),
             None => Err(RuntimeError::GuestMemoryAlreadyAllocated),
         };
-        let relocation_report = match mapping_result {
-            Ok(report) => report,
-            Err(error) => {
-                self.guest_memory = None;
-                return Err(error);
-            }
-        };
+        self.guest_memory = Some(address_space);
+        let relocation_report = mapping_result?;
 
         Ok(Pe32PlusLoadReport {
             image_base: image.image_base,
@@ -1320,6 +1327,12 @@ mod tests {
         runtime.mark_graphics_ready().unwrap();
         runtime.start().unwrap();
         let budget = runtime.memory_budget().unwrap().clone();
+        // Pre-map the normal data and stack regions first. PE mapping must
+        // extend the same guest address space rather than requiring it empty.
+        runtime.allocate_guest_memory(DEFAULT_GUEST_DATA_BASE, DEFAULT_GUEST_DATA_SIZE).unwrap();
+        runtime.guest_memory_mut().unwrap()
+            .map_region(&budget, DEFAULT_GUEST_STACK_BASE, DEFAULT_GUEST_STACK_SIZE)
+            .unwrap();
 
         let report = runtime.load_and_execute_pe32_plus(&bytes, 16).unwrap();
         assert_eq!(report.load.image_base, 0x1_4000_0000);
