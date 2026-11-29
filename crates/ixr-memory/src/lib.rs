@@ -251,6 +251,14 @@ impl GuestAddressSpace {
         })
     }
 
+    /// True when the proposed virtual range intersects any mapped region.
+    pub fn overlaps(&self, base_address: u64, size: usize) -> bool {
+        let Some(end) = base_address.checked_add(size as u64) else { return true; };
+        self.regions.iter().any(|region| {
+            base_address < region.end_address() && region.base_address() < end
+        })
+    }
+
     /// True only when the complete range belongs to one mapped region.
     pub fn contains(&self, address: u64, length: usize) -> bool {
         self.regions.iter().any(|region| region.contains(address, length))
