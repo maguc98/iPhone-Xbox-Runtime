@@ -1,10 +1,10 @@
-pub mod hle;
-
 //! IXR runtime lifecycle and bootstrap primitives.
 //!
 //! Bootstrap is deliberately conservative: it creates shared memory accounting
 //! and the resource cache, validates CPU subsystem availability, and leaves the
 //! platform graphics device to the iOS bridge. It is not a game loader.
+
+pub mod hle;
 
 use ixr_cpu::{execute_x86_64_mapped_in_place, CpuError, CpuState};
 use ixr_loader::{
