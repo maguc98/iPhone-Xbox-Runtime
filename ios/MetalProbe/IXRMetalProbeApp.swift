@@ -14,6 +14,7 @@ struct ProbeView: View {
     @State private var streamMetalProbeCompleted = false
     @State private var v2AssetProbeCompleted = false
     @State private var cpuInterpreterProbeCompleted = false
+    @State private var peEntryPointProbeCompleted = false
     @State private var rpf9HeaderProbeCompleted = false
     @State private var runtimeHandle: OpaquePointer?
 
@@ -114,6 +115,9 @@ struct ProbeView: View {
                 probeButton("x86-64 CPU Probe", icon: "cpu", disabled: running || !runtimeStarted || cpuInterpreterProbeCompleted || runtimeHandle == nil) {
                     runX86ExecutionProbe()
                 }
+                probeButton("PE Entry Point", icon: "shippingbox.and.arrow.down", disabled: running || !runtimeStarted || peEntryPointProbeCompleted || runtimeHandle == nil) {
+                    runPeEntryPointProbe()
+                }
                 probeButton("RPF9 Header Probe", icon: "doc.text.magnifyingglass", disabled: running || !runtimeStarted || rpf9HeaderProbeCompleted) {
                     runRpf9HeaderProbe()
                 }
@@ -195,6 +199,7 @@ struct ProbeView: View {
                 streamMetalProbeCompleted = false
                 v2AssetProbeCompleted = false
                 cpuInterpreterProbeCompleted = false
+                peEntryPointProbeCompleted = false
                 report = "Stop status: \(status)\n\(text)\nRuntime handle destroyed; next start will create a fresh Runtime."
                 running = false
             }
@@ -790,6 +795,121 @@ struct ProbeView: View {
             DispatchQueue.main.async {
                 report = lines.joined(separator: "\n")
                 cpuInterpreterProbeCompleted = passed
+                running = false
+            }
+        }
+    }
+
+    private func makeSyntheticPE32PlusFixture() -> Data {
+        // Minimal AMD64 PE32+ image with one executable .text section.
+        // Entry point: mov eax, 42 ; ret. All bytes are self-authored.
+        var image = Data(repeating: 0, count: 0x400)
+        func writeLE<T: FixedWidthInteger>(_ value: T, at offset: Int) {
+            var littleEndian = value.littleEndian
+            withUnsafeBytes(of: &littleEndian) { rawBytes in
+                image.replaceSubrange(offset..<(offset + rawBytes.count), with: rawBytes)
+            }
+        }
+
+        let peOffset = 0x80
+        let coffOffset = peOffset + 4
+        let optionalOffset = coffOffset + 20
+        let sectionOffset = optionalOffset + 0xF0
+
+        image.replaceSubrange(0..<2, with: [0x4D, 0x5A]) // MZ
+        writeLE(UInt32(peOffset), at: 0x3C)
+        image.replaceSubrange(peOffset..<(peOffset + 4), with: [0x50, 0x45, 0x00, 0x00])
+
+        writeLE(UInt16(0x8664), at: coffOffset) // IMAGE_FILE_MACHINE_AMD64
+        writeLE(UInt16(1), at: coffOffset + 2) // one section
+        writeLE(UInt16(0xF0), at: coffOffset + 16) // optional-header size
+        writeLE(UInt16(0x0022), at: coffOffset + 18)
+
+        writeLE(UInt16(0x020B), at: optionalOffset) // PE32+
+        writeLE(UInt32(0x1000), at: optionalOffset + 16) // entry-point RVA
+        writeLE(UInt64(0x1_4000_0000), at: optionalOffset + 24) // ImageBase
+        writeLE(UInt32(0x1000), at: optionalOffset + 32) // SectionAlignment
+        writeLE(UInt32(0x0200), at: optionalOffset + 36) // FileAlignment
+        writeLE(UInt32(0x2000), at: optionalOffset + 56) // SizeOfImage
+        writeLE(UInt32(0x0200), at: optionalOffset + 60) // SizeOfHeaders
+        writeLE(UInt32(16), at: optionalOffset + 108) // NumberOfRvaAndSizes
+
+        image.replaceSubrange(sectionOffset..<(sectionOffset + 8), with: [
+            0x2E, 0x74, 0x65, 0x78, 0x74, 0x00, 0x00, 0x00
+        ]) // .text
+        writeLE(UInt32(0x300), at: sectionOffset + 8) // VirtualSize
+        writeLE(UInt32(0x1000), at: sectionOffset + 12) // VirtualAddress
+        writeLE(UInt32(0x0200), at: sectionOffset + 16) // SizeOfRawData
+        writeLE(UInt32(0x0200), at: sectionOffset + 20) // PointerToRawData
+        writeLE(UInt32(0x6000_0000), at: sectionOffset + 36) // execute + read
+
+        image.replaceSubrange(0x200..<0x206, with: [
+            0xB8, 0x2A, 0x00, 0x00, 0x00, 0xC3
+        ])
+        return image
+    }
+
+    private func runPeEntryPointProbe() {
+        guard let handle = runtimeHandle, runtimeStarted else {
+            report = "Start Runtime before running the PE entry-point probe."
+            return
+        }
+
+        let image = makeSyntheticPE32PlusFixture()
+        running = true
+        report = "Mapping a self-authored AMD64 PE32+ image and executing its .text entry point…"
+        DispatchQueue.global(qos: .userInitiated).async {
+            var entryPoint: UInt64 = 0
+            var finalInstructionPointer: UInt64 = 0
+            var rax: UInt64 = 0
+            var executableBytes = 0
+            var message = [CChar](repeating: 0, count: 1536)
+
+            let status = image.withUnsafeBytes { imageBytes in
+                message.withUnsafeMutableBufferPointer { messagePointer in
+                    withUnsafeMutablePointer(to: &entryPoint) { entryPointer in
+                        withUnsafeMutablePointer(to: &finalInstructionPointer) { finalPointer in
+                            withUnsafeMutablePointer(to: &rax) { raxPointer in
+                                withUnsafeMutablePointer(to: &executableBytes) { sizePointer in
+                                    ixr_runtime_execute_pe32_plus_image(
+                                        handle,
+                                        imageBytes.bindMemory(to: UInt8.self).baseAddress!,
+                                        imageBytes.count,
+                                        16,
+                                        entryPointer,
+                                        finalPointer,
+                                        raxPointer,
+                                        sizePointer,
+                                        messagePointer.baseAddress!,
+                                        messagePointer.count
+                                    )
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+
+            let text = String(cString: message)
+            let passed = status == 0
+                && entryPoint == 0x1_4000_1000
+                && finalInstructionPointer == 0x1_4000_1006
+                && rax == 42
+                && executableBytes == 0x300
+            let lines = [
+                "PE32+ ENTRY-POINT PROBE \(passed ? "PASS" : "FAIL")",
+                "Status: \(status)",
+                text,
+                "Result: entry=0x\(String(entryPoint, radix: 16)) | final_rip=0x\(String(finalInstructionPointer, radix: 16)) | RAX=\(rax) | executable_bytes=\(executableBytes)",
+                "Expected: entry=0x140001000 | final_rip=0x140001006 | RAX=42 | executable_bytes=768",
+                "Fixture provenance: SELF-AUTHORED PE32+ TEST IMAGE",
+                "Imports resolved: NO",
+                "GTA VI code executed: NO"
+            ]
+
+            DispatchQueue.main.async {
+                report = lines.joined(separator: "\n")
+                peEntryPointProbeCompleted = passed
                 running = false
             }
         }
