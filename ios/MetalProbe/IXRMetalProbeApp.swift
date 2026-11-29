@@ -777,7 +777,7 @@ struct ProbeView: View {
             lines.append("Interpreter status: \(executeStatus)")
             lines.append(String(cString: message))
             lines.append("Result: RAX=\(resultRAX) | RIP=\(resultRIP) | program_bytes=\(resultBytes)")
-            lines.append("Expected: RAX=42 | RIP=6 | program_bytes=6")
+            lines.append("Expected: RAX=42 | RIP=0x40000006 | program_bytes=6")
             lines.append("Fixture provenance: SELF-AUTHORED TEST PROGRAM")
             lines.append("GTA VI code executed: NO")
 
@@ -785,7 +785,7 @@ struct ProbeView: View {
             let passed = openStatus == 0
                 && executeStatus == 0
                 && resultRAX == 42
-                && resultRIP == UInt64(program.count)
+                && resultRIP == (UInt64(0x4000_0000) + UInt64(program.count))
                 && resultBytes == program.count
             DispatchQueue.main.async {
                 report = lines.joined(separator: "\n")
