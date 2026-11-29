@@ -75,7 +75,7 @@ impl Default for RuntimeConfig {
     fn default() -> Self { Self::conservative_mobile() }
 }
 
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[derive(Debug, Clone, PartialEq, Eq)]
 pub enum RuntimeError {
     InvalidConfig(&'static str),
     InvalidTransition { from: RuntimeState, to: RuntimeState },
@@ -96,6 +96,7 @@ pub enum RuntimeError {
     GuestMemoryAlreadyAllocated,
     PeImage(PeError),
     PeImports(PeImportError),
+    PeImportResolution(PeImportResolutionError),
     PeMapping(PeMapError),
     PeImageTooLarge { bytes: u32 },
 }
@@ -122,6 +123,7 @@ impl core::fmt::Display for RuntimeError {
             Self::GuestMemoryAlreadyAllocated => f.write_str("runtime guest address space is already allocated"),
             Self::PeImage(error) => write!(f, "invalid PE32+ guest image: {error:?}"),
             Self::PeImports(error) => write!(f, "invalid PE32+ import table: {error:?}"),
+            Self::PeImportResolution(error) => write!(f, "PE32+ import resolution failed: {error}"),
             Self::PeMapping(error) => write!(f, "PE32+ guest image mapping failed: {error:?}"),
             Self::PeImageTooLarge { bytes } => write!(f, "PE32+ image size {bytes} cannot fit this host address space"),
         }
@@ -395,10 +397,9 @@ impl Runtime {
         self.load_parsed_pe32_plus(image, load_base)
     }
 
-    /// Maps a PE32+ image at its preferred base and executes the bounded code
-    /// span containing its declared entry point. This is a loader/interpreter
-    /// integration probe: imports are not resolved and this is not a Windows
-    /// process environment.
+    /// Maps a PE32+ image, resolves its imports through registered HLE guest
+    /// shims, and executes the bounded entry-point code. This is still a
+    /// synthetic loader/interpreter probe, not a Windows process environment.
     pub fn load_and_execute_pe32_plus(
         &mut self,
         bytes: &[u8],
@@ -438,6 +439,16 @@ impl Runtime {
 
         let load_base = image.image_base;
         let load = self.load_parsed_pe32_plus(image, load_base)?;
+
+        // Resolve all declared imports before entering guest code. Missing
+        // registrations/shims fail closed before any guest CALL can reach them.
+        let import_image = parse_pe32_plus(bytes).map_err(RuntimeError::PeImage)?;
+        let resolver = hle::HleImportResolver::new(&self.hle_registry, &self.hle_shims);
+        let guest_memory = self.guest_memory.as_mut()
+            .ok_or(RuntimeError::GuestMemoryAlreadyAllocated)?;
+        import_image.resolve_imports_into(guest_memory, load.mapped_base, &resolver)
+            .map_err(RuntimeError::PeImportResolution)?;
+
         let entry_point = load.mapped_base.checked_add(u64::from(entry_point_rva))
             .ok_or(RuntimeError::PeImage(PeError::InvalidEntryPoint {
                 address: entry_point_rva,
@@ -1106,6 +1117,12 @@ mod tests {
         let base = pe32_plus_fixture();
         bytes[..base.len()].copy_from_slice(&base);
 
+        // Entry code loads the IAT slot into RBX, calls its pointer, then returns.
+        let mut entry_code = vec![0x48, 0xBB];
+        entry_code.extend_from_slice(&0x1_4000_20A0u64.to_le_bytes());
+        entry_code.extend_from_slice(&[0xFF, 0x13, 0xC3]);
+        bytes[0x200..0x200 + entry_code.len()].copy_from_slice(&entry_code);
+
         bytes[COFF_OFFSET + 2..COFF_OFFSET + 4].copy_from_slice(&2u16.to_le_bytes());
         bytes[OPTIONAL_OFFSET + 56..OPTIONAL_OFFSET + 60].copy_from_slice(&0x3000u32.to_le_bytes());
         bytes[OPTIONAL_OFFSET + 112 + 8..OPTIONAL_OFFSET + 112 + 12].copy_from_slice(&0x2040u32.to_le_bytes());
@@ -1498,6 +1515,43 @@ mod tests {
 
         runtime.stop().unwrap();
         assert_eq!(budget.used_bytes(), 0);
+    }
+
+    #[test]
+    fn runtime_executes_a_pe_entry_point_through_a_registered_guest_shim() {
+        const SHIM_BASE: u64 = 0x5000_0000;
+        const SHIM_ENTRY: u64 = SHIM_BASE + 0x10;
+
+        let image_bytes = pe32_plus_writable_import_fixture();
+        let mut runtime = Runtime::new(RuntimeConfig {
+            memory_budget_bytes: 0x20_000,
+            resource_cache_bytes: 0x1000,
+        });
+        runtime.bootstrap().unwrap();
+
+        // This synthetic shim returns 42. It is not an implementation of the
+        // Windows Sleep API; it only proves the guest CALL/RET path.
+        runtime.allocate_guest_memory(SHIM_BASE, 0x1000).unwrap();
+        runtime.guest_memory_mut().unwrap()
+            .write(SHIM_ENTRY, &[0xB8, 42, 0, 0, 0, 0xC3]).unwrap();
+        runtime.guest_memory_mut().unwrap()
+            .protect_range(SHIM_BASE, 0x1000, GuestPageProtection::READ_EXECUTE).unwrap();
+
+        runtime.hle_registry_mut()
+            .register_name(b"KERNEL32.dll", b"Sleep", hle::HleApiId(11)).unwrap();
+        runtime.register_hle_shim(hle::HleApiId(11), SHIM_ENTRY).unwrap();
+        runtime.mark_graphics_ready().unwrap();
+        runtime.start().unwrap();
+
+        let report = runtime.load_and_execute_pe32_plus(&image_bytes, 32).unwrap();
+        assert_eq!(report.rax, 42);
+        assert_eq!(report.entry_point, 0x1_4000_1000);
+
+        let memory = runtime.guest_memory().unwrap();
+        let mut iat = [0u8; 8];
+        memory.read(0x1_4000_20A0, &mut iat).unwrap();
+        assert_eq!(u64::from_le_bytes(iat), SHIM_ENTRY);
+        assert_eq!(runtime.hle_shims().resolve(hle::HleApiId(11)), Some(SHIM_ENTRY));
     }
 
     #[test]
