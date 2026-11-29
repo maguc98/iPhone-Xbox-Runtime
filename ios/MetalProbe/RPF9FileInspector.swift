@@ -28,7 +28,9 @@ struct RPF9FileInspection {
             status == 0 ? "Validated raw 64-byte header:\n\(dump)"
                         : "Available leading bytes:\n\(dump.isEmpty ? "(empty file)" : dump)",
             "",
-            "Scope: magic + fixed header length only.",
+            "Region inventory status: \(regionStatus)",
+            regionMessage,
+            "Region inventory uses file length only; it does not decode disputed header fields.",
             "TOC parsing / field interpretation: NOT IMPLEMENTED.",
             "Archive payload: NOT READ."
         ].joined(separator: "\n")
