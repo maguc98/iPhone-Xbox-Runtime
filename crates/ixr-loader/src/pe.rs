@@ -5,7 +5,7 @@
 //! Mapping is explicit and separate: callers must invoke `map_into` only after
 //! validation and after allocating a bounded guest memory region.
 
-use ixr_memory::{GuestMemory, GuestMemoryError};
+use ixr_memory::{GuestMemory, GuestMemoryError, GuestPageProtection};
 
 const DOS_HEADER_MIN_SIZE: usize = 64;
 const COFF_HEADER_SIZE: usize = 20;
@@ -15,6 +15,8 @@ const IMAGE_FILE_MACHINE_AMD64: u16 = 0x8664;
 const MAX_SECTIONS: usize = 96;
 const OPTIONAL_HEADER_FIXED_SIZE: usize = 112;
 const IMAGE_SCN_MEM_EXECUTE: u32 = 0x2000_0000;
+const IMAGE_SCN_MEM_READ: u32 = 0x4000_0000;
+const IMAGE_SCN_MEM_WRITE: u32 = 0x8000_0000;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum PeError {
@@ -227,6 +229,35 @@ impl<'a> Pe32PlusImage<'a> {
                 PeMapError::RelocationAddressOverflow { rva: *rva }
             )?;
             memory.write(address, &value.to_le_bytes())?;
+        }
+
+        // Mapping and relocation writes happen while the region is writable.
+        // Apply guest-visible section permissions only after the image is complete.
+        memory.protect_range(load_base, required, GuestPageProtection::NONE)?;
+        if header_len > 0 {
+            memory.grant_range(load_base, header_len, GuestPageProtection::READ)?;
+        }
+        for section in &self.sections {
+            let section_size = usize::try_from(section.mapped_size()).map_err(|_| {
+                PeMapError::GuestMemoryTooSmall { required: usize::MAX, available: memory.size() }
+            })?;
+            if section_size == 0 {
+                continue;
+            }
+            let address = load_base.checked_add(u64::from(section.virtual_address)).ok_or(
+                PeMapError::GuestMemoryTooSmall { required, available: memory.size() }
+            )?;
+            let mut protection = GuestPageProtection::NONE;
+            if section.characteristics & IMAGE_SCN_MEM_READ != 0 {
+                protection = protection.union(GuestPageProtection::READ);
+            }
+            if section.characteristics & IMAGE_SCN_MEM_WRITE != 0 {
+                protection = protection.union(GuestPageProtection::WRITE);
+            }
+            if section.characteristics & IMAGE_SCN_MEM_EXECUTE != 0 {
+                protection = protection.union(GuestPageProtection::EXECUTE);
+            }
+            memory.grant_range(address, section_size, protection)?;
         }
 
         Ok(RelocationReport {
