@@ -1076,15 +1076,79 @@ pub fn execute_x86_64(
 
 /// Executes against a caller-owned state so Runtime can retain its mapped
 /// guest address space after both successful and failed interpreter runs.
+enum CodeSource<'a> {
+    Slice(&'a [u8]),
+    Mapped { base: u64, length: usize },
+}
+
+/// Executes against a caller-owned state using an independent code slice whose
+/// offsets are also the guest RIP values. Retained for existing probes/tests.
 pub fn execute_x86_64_in_place(
     code: &[u8],
+    state: &mut CpuState,
+    max_steps: usize,
+) -> Result<(), CpuError> {
+    execute_x86_64_inner(CodeSource::Slice(code), state, max_steps)
+}
+
+/// Executes code fetched from a mapped guest virtual-address range.
+///
+/// RIP and direct branch destinations are virtual addresses. Instruction bytes
+/// are fetched from GuestAddressSpace, not from a host-side code slice.
+pub fn execute_x86_64_mapped_in_place(
+    code_base: u64,
+    code_length: usize,
+    state: &mut CpuState,
+    max_steps: usize,
+) -> Result<(), CpuError> {
+    if code_length == 0 || !state.memory.contains(code_base, code_length) {
+        return Err(CpuError::MemoryOutOfBounds {
+            ip: code_base,
+            address: code_base,
+            size: code_length,
+        });
+    }
+    state.rip = code_base;
+    execute_x86_64_inner(
+        CodeSource::Mapped { base: code_base, length: code_length },
+        state,
+        max_steps,
+    )
+}
+
+fn execute_x86_64_inner(
+    code_source: CodeSource<'_>,
     mut state: &mut CpuState,
     max_steps: usize,
 ) -> Result<(), CpuError> {
+    let (code_base, code_length) = match code_source {
+        CodeSource::Slice(code) => (0, code.len()),
+        CodeSource::Mapped { base, length } => (base, length),
+    };
+    let code_end = code_base.checked_add(code_length as u64)
+        .ok_or(CpuError::InvalidBranchTarget { ip: code_base, target: u64::MAX })?;
+
     for _ in 0..max_steps {
         let ip = state.rip;
-        let offset = usize::try_from(ip).map_err(|_| CpuError::MissingReturn)?;
-        let bytes = code.get(offset..).ok_or(CpuError::MissingReturn)?;
+        let mut fetched = [0_u8; 15];
+        let bytes: &[u8] = match &code_source {
+            CodeSource::Slice(code) => {
+                let offset = usize::try_from(ip).map_err(|_| CpuError::MissingReturn)?;
+                let remaining = code.get(offset..).ok_or(CpuError::MissingReturn)?;
+                let count = remaining.len().min(fetched.len());
+                &remaining[..count]
+            }
+            CodeSource::Mapped { base, length } => {
+                let offset = usize::try_from(ip.checked_sub(*base).ok_or(CpuError::MissingReturn)?)
+                    .map_err(|_| CpuError::MissingReturn)?;
+                if offset >= *length {
+                    return Err(CpuError::MissingReturn);
+                }
+                let count = (*length - offset).min(fetched.len());
+                read_guest_memory(state, ip, ip, &mut fetched[..count])?;
+                &fetched[..count]
+            }
+        };
         if bytes.is_empty() {
             return Err(CpuError::MissingReturn);
         }
@@ -2310,7 +2374,7 @@ pub fn execute_x86_64_in_place(
                 if instruction.op0_kind() != OpKind::NearBranch64 {
                     return Err(CpuError::UnsupportedInstruction { ip, mnemonic });
                 }
-                state.rip = checked_branch_target(ip, instruction.near_branch_target(), code.len())?;
+                state.rip = checked_branch_target(ip, instruction.near_branch_target(), code_base, code_length)?;
             }
             Mnemonic::Jrcxz => {
                 if instruction.op0_kind() != OpKind::NearBranch64 {
@@ -2436,7 +2500,11 @@ pub fn execute_x86_64_in_place(
                 }
                 let return_ip = pop_u64(&mut state, ip)?;
                 state.call_depth -= 1;
-                state.rip = checked_branch_target(ip, return_ip, code.len())?;
+                if return_ip == code_end {
+                    state.rip = return_ip;
+                    return Ok(());
+                }
+                state.rip = checked_branch_target(ip, return_ip, code_base, code_length)?;
             }
             _ => return Err(CpuError::UnsupportedInstruction { ip, mnemonic }),
         }
@@ -2445,8 +2513,15 @@ pub fn execute_x86_64_in_place(
     Err(CpuError::StepLimit)
 }
 
-fn checked_branch_target(ip: u64, target: u64, code_len: usize) -> Result<u64, CpuError> {
-    if target >= code_len as u64 {
+fn checked_branch_target(
+    ip: u64,
+    target: u64,
+    code_base: u64,
+    code_length: usize,
+) -> Result<u64, CpuError> {
+    let code_end = code_base.checked_add(code_length as u64)
+        .ok_or(CpuError::InvalidBranchTarget { ip, target })?;
+    if target < code_base || target >= code_end {
         return Err(CpuError::InvalidBranchTarget { ip, target });
     }
     Ok(target)
@@ -2561,10 +2636,12 @@ mod tests {
     fn interpreter_reads_and_writes_across_separate_high_virtual_memory_regions() {
         use ixr_memory::{GuestAddressSpace, MemoryBudget};
 
+        const CODE_BASE: u64 = 0x4000_0000;
         const IMAGE_DATA_BASE: u64 = 0x1_4000_0000;
         const STACK_BASE: u64 = 0x7000_0000;
-        let budget = MemoryBudget::new(0x3000);
+        let budget = MemoryBudget::new(0x4000);
         let mut space = GuestAddressSpace::new();
+        space.map_region(&budget, CODE_BASE, 0x1000).unwrap();
         space.map_region(&budget, IMAGE_DATA_BASE, 0x2000).unwrap();
         space.map_region(&budget, STACK_BASE, 0x1000).unwrap();
 
@@ -2575,17 +2652,18 @@ mod tests {
             0x89, 0x03,
             0xC3,
         ];
-        let state = CpuState::try_with_address_space(space, STACK_BASE + 0x1000).unwrap();
-        let result = execute_x86_64(&code, state, 16).unwrap();
-        assert_eq!(result.rax(), 42);
-        assert_eq!(result.instruction_pointer(), code.len() as u64);
-        assert_eq!(result.guest_region_count(), 2);
+        space.region_mut(CODE_BASE, 0x1000).unwrap().write(CODE_BASE, &code).unwrap();
+        let mut state = CpuState::try_with_address_space(space, STACK_BASE + 0x1000).unwrap();
+        execute_x86_64_mapped_in_place(CODE_BASE, code.len(), &mut state, 16).unwrap();
+        assert_eq!(state.rax(), 42);
+        assert_eq!(state.instruction_pointer(), CODE_BASE + code.len() as u64);
+        assert_eq!(state.guest_region_count(), 3);
 
-        let mut retained_space = result.into_address_space();
+        let mut retained_space = state.into_address_space();
         let mut stored = [0_u8; 4];
         retained_space.read(IMAGE_DATA_BASE + 0x1000, &mut stored).unwrap();
         assert_eq!(u32::from_le_bytes(stored), 42);
-        assert_eq!(budget.used_bytes(), 0x3000);
+        assert_eq!(budget.used_bytes(), 0x4000);
         drop(retained_space);
         assert_eq!(budget.used_bytes(), 0);
     }
