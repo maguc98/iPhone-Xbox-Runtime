@@ -132,6 +132,21 @@ IXR is a compatibility/runtime research project. It will not distribute propriet
 License selection is pending. Until a license is added, the repository is not granted an open-source license by this README.
 
 
+## RPF9 read-only archive path
+
+The loader and Runtime can open a local RPF9 file in read-only mode. Opening
+validates only the 64-byte fixed header; the rest of the file remains
+file-backed instead of being copied into memory. Runtime accounts for the
+retained header against its shared memory budget and supports caller-buffered,
+bounds-checked reads from the opaque post-header range.
+
+This path deliberately does not infer TOC or payload boundaries from disputed
+header fields. It does not enumerate entries, decrypt the TOC, recover keys,
+walk nested archives, or decode GTA VI resources. A permitted real archive or
+reproducible public fixture is still required before semantic parsing can be
+validated.
+
+
 ## GTA VI format research
 
 - [GTA VI RPF9 research ledger](docs/GTA_VI_RPF9_RESEARCH.md) — public observations, unresolved field conflicts and the read-only header inspector scope.
