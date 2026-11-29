@@ -2509,20 +2509,24 @@ mod tests {
     #[test]
     fn windows_x64_call_frame_uses_registers_shadow_space_stack_args_and_alignment() {
         // Sum RCX/RDX/R8/R9 and three stack arguments at +0x28/+0x30/+0x38.
-        // The final RET is the caller's return trampoline.
+        // Load each stack value with MOV, then add through R10; the final RET
+        // is the caller's return trampoline.
         let code = [
             0x48, 0x89, 0xC8,
             0x48, 0x01, 0xD0,
             0x4C, 0x01, 0xC0,
             0x4C, 0x01, 0xC8,
-            0x48, 0x03, 0x44, 0x24, 0x28,
-            0x48, 0x03, 0x44, 0x24, 0x30,
-            0x48, 0x03, 0x44, 0x24, 0x38,
+            0x4C, 0x8B, 0x54, 0x24, 0x28,
+            0x4C, 0x01, 0xD0,
+            0x4C, 0x8B, 0x54, 0x24, 0x30,
+            0x4C, 0x01, 0xD0,
+            0x4C, 0x8B, 0x54, 0x24, 0x38,
+            0x4C, 0x01, 0xD0,
             0xC3,
             0xC3,
         ];
         let mut state = CpuState::new();
-        state.prepare_windows_x64_call(0, 28, &[1, 2, 3, 4, 5, 6, 7]).unwrap();
+        state.prepare_windows_x64_call(0, 37, &[1, 2, 3, 4, 5, 6, 7]).unwrap();
 
         let entry_rsp = state.register(Register::RSP).unwrap() as usize;
         assert_eq!(entry_rsp % 16, 8, "Windows x64 callee-entry RSP alignment");
@@ -2532,7 +2536,7 @@ mod tests {
         assert_eq!(state.register(Register::R9), Some(4));
         assert_eq!(
             u64::from_le_bytes(state.memory()[entry_rsp..entry_rsp + 8].try_into().unwrap()),
-            28
+            37
         );
         assert_eq!(&state.memory()[entry_rsp + 8..entry_rsp + 40], &[0; 32]);
         assert_eq!(
