@@ -204,6 +204,10 @@ impl GuestMemory {
 
     /// Exposes read-only bytes for diagnostics and controlled loader validation.
     pub fn as_slice(&self) -> &[u8] { &self.bytes }
+
+    /// Exposes the bounded backing slice for interpreter and loader hot paths.
+    /// The returned slice cannot address memory outside this allocated region.
+    pub fn as_mut_slice(&mut self) -> &mut [u8] { &mut self.bytes }
 }
 
 #[cfg(test)]
