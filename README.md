@@ -158,8 +158,8 @@ limit and candidate limit.
 These are triage hints only: an RPF9 magic hit does not prove a nested archive
 boundary, and a CMF/FLG match does not prove a complete or decompressible zlib
 stream. The scanner does not identify TOC entries, infer payload boundaries,
-decrypt, or decode resources. This first implementation is a Rust loader API;
-it is not yet exposed in the iOS interface.
+decrypt, or decode resources. The Runtime C ABI exposes candidate records,
+and the iOS probe displays their offsets and heuristic type labels.
 
 ## GTA VI format research
 
