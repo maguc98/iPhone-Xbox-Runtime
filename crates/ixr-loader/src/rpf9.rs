@@ -175,9 +175,179 @@ impl Rpf9RegionMap {
     }
 }
 
+
+
+/// Errors raised while opening an RPF9 file or reading an explicitly opaque range.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum Rpf9ArchiveError {
+    Io { kind: std::io::ErrorKind, message: String },
+    Header(Rpf9HeaderError),
+    RegionMap(Rpf9RegionMapError),
+    RangeOutOfBounds { offset: u64, length: usize, file_size: u64 },
+    NotOpaqueRange { offset: u64 },
+}
+
+impl fmt::Display for Rpf9ArchiveError {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        match self {
+            Self::Io { kind, message } => write!(f, "RPF9 file I/O failed ({kind:?}): {message}"),
+            Self::Header(error) => write!(f, "RPF9 header validation failed: {error}"),
+            Self::RegionMap(error) => write!(f, "RPF9 file region validation failed: {error}"),
+            Self::RangeOutOfBounds { offset, length, file_size } => write!(
+                f,
+                "RPF9 range {offset:#x}+{length:#x} exceeds file size {file_size:#x}"
+            ),
+            Self::NotOpaqueRange { offset } => write!(
+                f,
+                "RPF9 raw payload reads must start at or after the 64-byte header (got {offset:#x})"
+            ),
+        }
+    }
+}
+
+impl std::error::Error for Rpf9ArchiveError {}
+
+fn map_rpf9_io_error(error: std::io::Error) -> Rpf9ArchiveError {
+    Rpf9ArchiveError::Io {
+        kind: error.kind(),
+        message: error.to_string(),
+    }
+}
+
+/// Read-only, file-backed RPF9 header and opaque-byte reader.
+///
+/// Opening an archive reads only its fixed 64-byte header. The remaining file
+/// stays on disk; callers provide bounded output buffers for raw opaque reads.
+/// No TOC fields are interpreted and no archive-sized allocation is performed.
+#[derive(Debug)]
+pub struct Rpf9ArchiveReader<R> {
+    reader: R,
+    header: Rpf9Header,
+    regions: Rpf9RegionMap,
+}
+
+impl<R: std::io::Read + std::io::Seek> Rpf9ArchiveReader<R> {
+    pub fn new(mut reader: R) -> Result<Self, Rpf9ArchiveError> {
+        use std::io::{Read, Seek, SeekFrom};
+
+        let file_size = reader.seek(SeekFrom::End(0)).map_err(map_rpf9_io_error)?;
+        let regions = Rpf9RegionMap::from_file_size(file_size)
+            .map_err(Rpf9ArchiveError::RegionMap)?;
+        reader.seek(SeekFrom::Start(0)).map_err(map_rpf9_io_error)?;
+
+        let mut raw_header = [0u8; RPF9_HEADER_SIZE];
+        reader.read_exact(&mut raw_header).map_err(map_rpf9_io_error)?;
+        let header = Rpf9Header::parse(&raw_header).map_err(Rpf9ArchiveError::Header)?;
+
+        Ok(Self { reader, header, regions })
+    }
+
+    pub fn header(&self) -> &Rpf9Header { &self.header }
+
+    pub fn regions(&self) -> Rpf9RegionMap { self.regions }
+
+    pub fn file_size(&self) -> u64 { self.regions.file_size }
+
+    /// Reads bytes only from the conservatively classified opaque remainder.
+    /// The caller owns the fixed-size output buffer; the file is never loaded
+    /// wholesale. The offset is absolute and must be at least 64.
+    pub fn read_opaque_range(
+        &mut self,
+        offset: u64,
+        output: &mut [u8],
+    ) -> Result<usize, Rpf9ArchiveError> {
+        use std::io::{Read, Seek, SeekFrom};
+
+        if offset < RPF9_HEADER_SIZE as u64 {
+            return Err(Rpf9ArchiveError::NotOpaqueRange { offset });
+        }
+        let length = output.len();
+        let length_u64 = u64::try_from(length).map_err(|_| {
+            Rpf9ArchiveError::RangeOutOfBounds {
+                offset,
+                length,
+                file_size: self.file_size(),
+            }
+        })?;
+        let end = offset.checked_add(length_u64).ok_or(
+            Rpf9ArchiveError::RangeOutOfBounds {
+                offset,
+                length,
+                file_size: self.file_size(),
+            },
+        )?;
+        if end > self.file_size() {
+            return Err(Rpf9ArchiveError::RangeOutOfBounds {
+                offset,
+                length,
+                file_size: self.file_size(),
+            });
+        }
+
+        self.reader.seek(SeekFrom::Start(offset)).map_err(map_rpf9_io_error)?;
+        self.reader.read_exact(output).map_err(map_rpf9_io_error)?;
+        Ok(length)
+    }
+
+    pub fn into_inner(self) -> R { self.reader }
+}
+
+impl Rpf9ArchiveReader<std::fs::File> {
+    pub fn open(path: impl AsRef<std::path::Path>) -> Result<Self, Rpf9ArchiveError> {
+        let file = std::fs::File::open(path).map_err(map_rpf9_io_error)?;
+        Self::new(file)
+    }
+}
+
+
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn file_backed_reader_reads_only_header_and_bounded_opaque_ranges() {
+        use std::io::Cursor;
+
+        let mut bytes = fixture().to_vec();
+        bytes.extend_from_slice(b"opaque-fixture-bytes");
+        let mut reader = Rpf9ArchiveReader::new(Cursor::new(bytes)).unwrap();
+
+        assert_eq!(reader.file_size(), 64 + b"opaque-fixture-bytes".len() as u64);
+        assert_eq!(reader.header().magic(), RPF9_MAGIC);
+        assert_eq!(reader.regions().opaque_remainder.unwrap().offset, 64);
+
+        let mut output = [0u8; 6];
+        assert_eq!(reader.read_opaque_range(64, &mut output).unwrap(), 6);
+        assert_eq!(&output, b"opaque");
+
+        assert!(matches!(
+            reader.read_opaque_range(0, &mut [0u8; 4]),
+            Err(Rpf9ArchiveError::NotOpaqueRange { offset: 0 })
+        ));
+        assert!(matches!(
+            reader.read_opaque_range(80, &mut [0u8; 8]),
+            Err(Rpf9ArchiveError::RangeOutOfBounds { .. })
+        ));
+    }
+
+    #[test]
+    fn file_backed_reader_rejects_truncated_and_invalid_archives() {
+        use std::io::Cursor;
+
+        assert!(matches!(
+            Rpf9ArchiveReader::new(Cursor::new(vec![0u8; 63])),
+            Err(Rpf9ArchiveError::RegionMap(
+                Rpf9RegionMapError::FileSmallerThanHeader { file_size: 63 }
+            ))
+        ));
+
+        let mut invalid = fixture();
+        invalid[..4].copy_from_slice(b"RPF7");
+        assert!(matches!(
+            Rpf9ArchiveReader::new(Cursor::new(invalid.to_vec())),
+            Err(Rpf9ArchiveError::Header(Rpf9HeaderError::InvalidMagic { .. }))
+        ));
+    }
 
     #[test]
     fn region_map_marks_only_header_and_opaque_remainder() {

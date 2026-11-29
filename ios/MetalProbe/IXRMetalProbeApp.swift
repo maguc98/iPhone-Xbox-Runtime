@@ -1,4 +1,5 @@
 import SwiftUI
+import UniformTypeIdentifiers
 
 @main
 struct IXRMetalProbeApp: App {
@@ -16,6 +17,8 @@ struct ProbeView: View {
     @State private var cpuInterpreterProbeCompleted = false
     @State private var peEntryPointProbeCompleted = false
     @State private var rpf9HeaderProbeCompleted = false
+    @State private var rpf9RuntimeProbeCompleted = false
+    @State private var isRPF9RuntimeImporting = false
     @State private var runtimeHandle: OpaquePointer?
 
     var body: some View {
@@ -31,6 +34,19 @@ struct ProbeView: View {
             .background(Color(uiColor: .systemBackground))
         }
         .frame(maxWidth: .infinity, maxHeight: .infinity)
+        .fileImporter(
+            isPresented: $isRPF9RuntimeImporting,
+            allowedContentTypes: [.item],
+            allowsMultipleSelection: false
+        ) { result in
+            switch result {
+            case .success(let urls):
+                guard let url = urls.first else { return }
+                runRpf9RuntimeProbe(url: url, removeAfterRead: false)
+            case .failure(let error):
+                report = "RPF9 runtime file selection failed: \(error.localizedDescription)"
+            }
+        }
     }
 
     private var header: some View {
@@ -121,6 +137,12 @@ struct ProbeView: View {
                 probeButton("RPF9 Header Probe", icon: "doc.text.magnifyingglass", disabled: running || !runtimeStarted || rpf9HeaderProbeCompleted) {
                     runRpf9HeaderProbe()
                 }
+                probeButton("RPF9 Runtime File", icon: "folder.badge.gearshape", disabled: running || !runtimeStarted || rpf9RuntimeProbeCompleted || runtimeHandle == nil) {
+                    isRPF9RuntimeImporting = true
+                }
+                probeButton("RPF9 Runtime Synthetic", icon: "testtube.2", disabled: running || !runtimeStarted || rpf9RuntimeProbeCompleted || runtimeHandle == nil) {
+                    runRpf9RuntimeSyntheticProbe()
+                }
                 probeButton("Allocate GPU +1", icon: "memorychip", disabled: running || !runtimeStarted || retainedResourceSets >= 8 || runtimeHandle == nil) {
                     runGpuResourceAction(allocate: true, setCount: 1)
                 }
@@ -200,6 +222,7 @@ struct ProbeView: View {
                 v2AssetProbeCompleted = false
                 cpuInterpreterProbeCompleted = false
                 peEntryPointProbeCompleted = false
+                rpf9RuntimeProbeCompleted = false
                 report = "Stop status: \(status)\n\(text)\nRuntime handle destroyed; next start will create a fresh Runtime."
                 running = false
             }
@@ -694,6 +717,120 @@ struct ProbeView: View {
             DispatchQueue.main.async {
                 report = lines.joined(separator: "\n")
                 rpf9HeaderProbeCompleted = allPassed
+                running = false
+            }
+        }
+    }
+
+
+    private func runRpf9RuntimeSyntheticProbe() {
+        var archive = [UInt8](repeating: 0, count: 64)
+        archive[0] = 0x39
+        archive[1] = 0x46
+        archive[2] = 0x50
+        archive[3] = 0x52
+        archive.append(contentsOf: Array("IXR synthetic opaque payload".utf8))
+
+        let url = FileManager.default.temporaryDirectory
+            .appendingPathComponent("ixr-runtime-rpf9-\(UUID().uuidString).rpf9")
+        do {
+            try Data(archive).write(to: url, options: .atomic)
+        } catch {
+            report = "Could not create synthetic RPF9 fixture: \(error.localizedDescription)"
+            return
+        }
+        runRpf9RuntimeProbe(url: url, removeAfterRead: true)
+    }
+
+    private func runRpf9RuntimeProbe(url: URL, removeAfterRead: Bool) {
+        guard let handle = runtimeHandle, runtimeStarted else {
+            report = "Start Runtime before opening an RPF9 archive."
+            if removeAfterRead { try? FileManager.default.removeItem(at: url) }
+            return
+        }
+
+        running = true
+        report = "Opening RPF9 through Runtime → C ABI → Rust file-backed reader…"
+        DispatchQueue.global(qos: .userInitiated).async {
+            let hasScopedAccess = url.startAccessingSecurityScopedResource()
+            defer {
+                if hasScopedAccess { url.stopAccessingSecurityScopedResource() }
+                if removeAfterRead { try? FileManager.default.removeItem(at: url) }
+            }
+
+            var archiveIndex: UInt32 = UInt32.max
+            var fileSize: UInt64 = 0
+            var opaqueOffset: UInt64 = 0
+            var opaqueLength: UInt64 = 0
+            var message = [CChar](repeating: 0, count: 1024)
+            let openStatus = url.path.withCString { pathPointer in
+                message.withUnsafeMutableBufferPointer { messagePointer in
+                    withUnsafeMutablePointer(to: &archiveIndex) { indexPointer in
+                        withUnsafeMutablePointer(to: &fileSize) { sizePointer in
+                            withUnsafeMutablePointer(to: &opaqueOffset) { offsetPointer in
+                                withUnsafeMutablePointer(to: &opaqueLength) { lengthPointer in
+                                    ixr_runtime_open_rpf9_archive(
+                                        handle,
+                                        pathPointer,
+                                        indexPointer,
+                                        sizePointer,
+                                        offsetPointer,
+                                        lengthPointer,
+                                        messagePointer.baseAddress!,
+                                        messagePointer.count
+                                    )
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+
+            var lines = [
+                "RPF9 RUNTIME FILE PROBE",
+                "Open status: \(openStatus)",
+                String(cString: message),
+                "File size: \(fileSize) bytes",
+                "Header: [0, 64)",
+                "Opaque range: [\(opaqueOffset), \(opaqueOffset + opaqueLength))",
+                "TOC parsing: NOT IMPLEMENTED"
+            ]
+            var passed = openStatus == 0
+
+            if passed && opaqueLength > 0 {
+                let readCount = Int(min(opaqueLength, 128))
+                var output = [UInt8](repeating: 0, count: readCount)
+                var bytesRead = 0
+                var readMessage = [CChar](repeating: 0, count: 1024)
+                let readStatus = output.withUnsafeMutableBufferPointer { outputPointer in
+                    readMessage.withUnsafeMutableBufferPointer { messagePointer in
+                        withUnsafeMutablePointer(to: &bytesRead) { bytesReadPointer in
+                            ixr_runtime_read_rpf9_opaque_range(
+                                handle,
+                                archiveIndex,
+                                opaqueOffset,
+                                outputPointer.baseAddress!,
+                                outputPointer.count,
+                                bytesReadPointer,
+                                messagePointer.baseAddress!,
+                                messagePointer.count
+                            )
+                        }
+                    }
+                }
+                let hex = output.prefix(bytesRead).map { String(format: "%02X", $0) }.joined(separator: " ")
+                lines.append("Range read status: \(readStatus)")
+                lines.append(String(cString: readMessage))
+                lines.append("Bytes read: \(bytesRead)")
+                lines.append("Opaque prefix (raw hex): \(hex)")
+                passed = readStatus == 0 && bytesRead == readCount
+            } else if passed {
+                lines.append("Opaque remainder is empty; no payload bytes to read.")
+            }
+
+            DispatchQueue.main.async {
+                report = lines.joined(separator: "\n")
+                rpf9RuntimeProbeCompleted = passed
                 running = false
             }
         }

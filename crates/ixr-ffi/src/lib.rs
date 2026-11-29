@@ -242,6 +242,91 @@ pub extern "C" fn ixr_metal_diagnostic(message_out: *mut c_char, message_capacit
 mod tests {
     use super::*;
 
+    fn temporary_rpf9_file(payload: &[u8]) -> std::path::PathBuf {
+        use std::sync::atomic::{AtomicU64, Ordering};
+
+        static NEXT_ID: AtomicU64 = AtomicU64::new(0);
+        let path = std::env::temp_dir().join(format!(
+            "ixr-ffi-rpf9-{}-{}.rpf9",
+            std::process::id(),
+            NEXT_ID.fetch_add(1, Ordering::Relaxed),
+        ));
+        let mut bytes = vec![0u8; 64 + payload.len()];
+        bytes[..4].copy_from_slice(&ixr_loader::rpf9::RPF9_MAGIC);
+        bytes[64..].copy_from_slice(payload);
+        std::fs::write(&path, bytes).unwrap();
+        path
+    }
+
+    #[test]
+    fn rpf9_runtime_ffi_opens_and_reads_bounded_opaque_bytes() {
+        let path = temporary_rpf9_file(b"opaque-ffi-test");
+        let handle = ixr_runtime_create();
+        assert!(!handle.is_null());
+        let controller = unsafe { &mut *handle };
+        controller.runtime.bootstrap().unwrap();
+        controller.runtime.mark_graphics_ready().unwrap();
+        controller.runtime.start().unwrap();
+
+        let path_c = std::ffi::CString::new(path.to_str().unwrap()).unwrap();
+        let mut index = u32::MAX;
+        let mut file_size = 0u64;
+        let mut opaque_offset = 0u64;
+        let mut opaque_length = 0u64;
+        let mut message = [0_i8; 512];
+        let open_status = ixr_runtime_open_rpf9_archive(
+            handle,
+            path_c.as_ptr(),
+            &mut index,
+            &mut file_size,
+            &mut opaque_offset,
+            &mut opaque_length,
+            message.as_mut_ptr(),
+            message.len(),
+        );
+        assert_eq!(open_status, 0);
+        assert_eq!(index, 0);
+        assert_eq!(file_size, 64 + b"opaque-ffi-test".len() as u64);
+        assert_eq!((opaque_offset, opaque_length), (64, b"opaque-ffi-test".len() as u64));
+        assert!(unsafe { CStr::from_ptr(message.as_ptr()) }.to_str().unwrap().contains("TOC=UNPARSED"));
+
+        let mut output = [0u8; 6];
+        let mut bytes_read = usize::MAX;
+        let read_status = ixr_runtime_read_rpf9_opaque_range(
+            handle,
+            index,
+            64,
+            output.as_mut_ptr(),
+            output.len(),
+            &mut bytes_read,
+            message.as_mut_ptr(),
+            message.len(),
+        );
+        assert_eq!(read_status, 0);
+        assert_eq!(bytes_read, output.len());
+        assert_eq!(&output, b"opaque");
+
+        assert_eq!(
+            ixr_runtime_read_rpf9_opaque_range(
+                handle, index, 0, output.as_mut_ptr(), output.len(),
+                &mut bytes_read, message.as_mut_ptr(), message.len(),
+            ),
+            2,
+        );
+        assert_eq!(
+            ixr_runtime_read_rpf9_opaque_range(
+                handle, index, 64, ptr::null_mut(), 2 * 1024 * 1024,
+                &mut bytes_read, message.as_mut_ptr(), message.len(),
+            ),
+            2,
+        );
+
+        let mut stop_message = [0_i8; 512];
+        assert_eq!(ixr_runtime_stop(handle, stop_message.as_mut_ptr(), stop_message.len()), 0);
+        ixr_runtime_destroy(handle);
+        std::fs::remove_file(path).unwrap();
+    }
+
     #[test]
     fn non_ios_diagnostic_reports_platform_status_and_message() {
         let mut buffer = [0_i8; 64];
@@ -556,6 +641,141 @@ pub extern "C" fn ixr_runtime_open_package(
         }
         Err(error) => {
             write_message(message_out, message_capacity, &format!("Package open failed: {error}"));
+            2
+        }
+    }
+}
+
+
+/// Opens a local RPF9 file through the persistent Runtime without loading the
+/// archive into memory. Outputs its index, physical file size, and the
+/// conservative opaque range (which is not a decoded TOC or payload map).
+#[unsafe(no_mangle)]
+pub extern "C" fn ixr_runtime_open_rpf9_archive(
+    handle: *mut IXRRuntimeHandle,
+    path: *const c_char,
+    archive_index_out: *mut u32,
+    file_size_out: *mut u64,
+    opaque_offset_out: *mut u64,
+    opaque_length_out: *mut u64,
+    message_out: *mut c_char,
+    message_capacity: usize,
+) -> i32 {
+    if handle.is_null()
+        || path.is_null()
+        || archive_index_out.is_null()
+        || file_size_out.is_null()
+        || opaque_offset_out.is_null()
+        || opaque_length_out.is_null()
+    {
+        write_message(
+            message_out,
+            message_capacity,
+            "Runtime handle, RPF9 path, and all output pointers are required",
+        );
+        return 2;
+    }
+
+    let path = match unsafe { CStr::from_ptr(path) }.to_str() {
+        Ok(path) => path,
+        Err(_) => {
+            write_message(message_out, message_capacity, "RPF9 path is not valid UTF-8");
+            return 2;
+        }
+    };
+
+    let controller = unsafe { &mut *handle };
+    match controller.runtime.open_rpf9_archive(path) {
+        Ok(index) => {
+            let Ok(index_u32) = u32::try_from(index) else {
+                write_message(message_out, message_capacity, "RPF9 archive index exceeds C ABI range");
+                return 2;
+            };
+            let Some(regions) = controller.runtime.rpf9_archive_regions(index) else {
+                write_message(message_out, message_capacity, "RPF9 archive region metadata is unavailable");
+                return 2;
+            };
+            let (opaque_offset, opaque_length) = regions
+                .opaque_remainder
+                .map(|region| (region.offset, region.length))
+                .unwrap_or((0, 0));
+
+            unsafe {
+                *archive_index_out = index_u32;
+                *file_size_out = regions.file_size;
+                *opaque_offset_out = opaque_offset;
+                *opaque_length_out = opaque_length;
+            }
+
+            write_message(
+                message_out,
+                message_capacity,
+                &format!(
+                    "RPF9 OPENED READ-ONLY | index={index} | file_size={} | header=64 | opaque_offset={opaque_offset} | opaque_length={opaque_length} | TOC=UNPARSED",
+                    regions.file_size
+                ),
+            );
+            0
+        }
+        Err(error) => {
+            write_message(message_out, message_capacity, &format!("RPF9 open failed: {error}"));
+            2
+        }
+    }
+}
+
+/// Reads a bounded raw range from an opened RPF9 archive's opaque remainder.
+/// No allocation is performed inside this ABI function. The caller supplies
+/// the output buffer; requests are capped at 1 MiB per call.
+#[unsafe(no_mangle)]
+pub extern "C" fn ixr_runtime_read_rpf9_opaque_range(
+    handle: *mut IXRRuntimeHandle,
+    archive_index: u32,
+    offset: u64,
+    output_buffer: *mut u8,
+    output_capacity: usize,
+    bytes_read_out: *mut usize,
+    message_out: *mut c_char,
+    message_capacity: usize,
+) -> i32 {
+    const MAX_READ_BYTES: usize = 1024 * 1024;
+
+    if handle.is_null() || bytes_read_out.is_null() || (output_capacity > 0 && output_buffer.is_null()) {
+        write_message(
+            message_out,
+            message_capacity,
+            "Runtime handle, bytes-read output, and non-empty output buffer are required",
+        );
+        return 2;
+    }
+    if output_capacity > MAX_READ_BYTES {
+        write_message(
+            message_out,
+            message_capacity,
+            "RPF9 read capacity exceeds the 1 MiB per-call limit",
+        );
+        return 2;
+    }
+
+    let output: &mut [u8] = if output_capacity == 0 {
+        &mut []
+    } else {
+        unsafe { slice::from_raw_parts_mut(output_buffer, output_capacity) }
+    };
+
+    let controller = unsafe { &mut *handle };
+    match controller.runtime.read_rpf9_opaque_range(archive_index as usize, offset, output) {
+        Ok(bytes_read) => {
+            unsafe { *bytes_read_out = bytes_read; }
+            write_message(
+                message_out,
+                message_capacity,
+                &format!("RPF9 RANGE READ PASS | offset={offset:#x} | bytes={bytes_read} | source=OPAQUE_RAW_BYTES"),
+            );
+            0
+        }
+        Err(error) => {
+            write_message(message_out, message_capacity, &format!("RPF9 range read failed: {error}"));
             2
         }
     }
