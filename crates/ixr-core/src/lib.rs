@@ -474,6 +474,19 @@ impl Runtime {
         self.hle_registry = registry;
         self.hle_shims = shims;
         self.hle_functions = functions;
+        for definition in definitions.iter() {
+            let guest_address = SHIM_BASE + FIRST_SHIM_OFFSET
+                + self.hle_registry.resolve_name(b"kernel32.dll", definition.name)
+                    .map_err(RuntimeError::HleRegistry)?
+                    .map(|api_id| self.hle_shims.resolve(api_id).unwrap_or(0))
+                    .unwrap_or(0);
+            if guest_address != 0 {
+                self.hle_virtual_memory.register_kernel32_export(
+                    definition.name,
+                    guest_address,
+                );
+            }
+        }
         Ok(definitions.len())
     }
 
@@ -559,6 +572,7 @@ impl Runtime {
             self.resolve_pe32_plus_imports(bytes, load_base)
                 .map_err(RuntimeError::PeImportResolution)?;
         }
+        self.hle_virtual_memory.set_main_module_base(load.mapped_base);
         let entry_point = load.mapped_base.checked_add(u64::from(entry_point_rva))
             .ok_or(RuntimeError::PeImage(PeError::InvalidEntryPoint {
                 address: entry_point_rva,
@@ -1908,10 +1922,10 @@ mod tests {
             resource_cache_bytes: 0x100,
         });
         runtime.bootstrap().unwrap();
-        assert_eq!(runtime.install_kernel32_baseline_hle().unwrap(), 17);
-        assert_eq!(runtime.hle_registry().len(), 17);
-        assert_eq!(runtime.hle_shims().len(), 17);
-        assert_eq!(runtime.hle_functions().len(), 17);
+        assert_eq!(runtime.install_kernel32_baseline_hle().unwrap(), 20);
+        assert_eq!(runtime.hle_registry().len(), 20);
+        assert_eq!(runtime.hle_shims().len(), 20);
+        assert_eq!(runtime.hle_functions().len(), 20);
 
         runtime.mark_graphics_ready().unwrap();
         runtime.start().unwrap();
@@ -1953,7 +1967,7 @@ mod tests {
             resource_cache_bytes: 0x100,
         });
         runtime.bootstrap().unwrap();
-        assert_eq!(runtime.install_kernel32_baseline_hle().unwrap(), 17);
+        assert_eq!(runtime.install_kernel32_baseline_hle().unwrap(), 20);
         runtime.mark_graphics_ready().unwrap();
         runtime.start().unwrap();
 
@@ -2027,7 +2041,7 @@ mod tests {
             resource_cache_bytes: 0x100,
         });
         runtime.bootstrap().unwrap();
-        assert_eq!(runtime.install_kernel32_baseline_hle().unwrap(), 17);
+        assert_eq!(runtime.install_kernel32_baseline_hle().unwrap(), 20);
         runtime.mark_graphics_ready().unwrap();
         runtime.start().unwrap();
 
