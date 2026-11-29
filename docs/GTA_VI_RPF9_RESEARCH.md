@@ -52,6 +52,29 @@ Two disagreements materially affect a correct parser:
 
 The current raw-header inspector therefore returns preserved bytes and generic raw integer reads only. It does not expose guessed field names or automatically calculate a data start.
 
+## Conservative region inventory contract
+
+The runtime now exposes a deliberately limited region inventory based only on
+physical file length:
+
+| Region | Range | Classification |
+|---|---|---|
+| Fixed header | `[0, 64)` | Known fixed-size RPF9 header |
+| Opaque remainder | `[64, file_size)` | Unclassified bytes; may contain TOC, payloads, trailers, or other structures |
+
+For a file whose size is exactly 64 bytes, the opaque remainder is empty. Files
+smaller than 64 bytes are rejected by the inventory API.
+
+This inventory is **not** a semantic archive map. It does not claim that the
+opaque remainder begins with the TOC, does not derive a TOC end, and does not
+identify a payload start. The conflicting public interpretations of header
+fields at `0x04` and `0x0C` remain unresolved. The same conservative result is
+available through the iOS C ABI and is shown alongside the raw-header report.
+
+Tests cover a file exactly one header long, a larger file, a truncated file,
+and checked end-offset arithmetic. Until a reproducible permitted fixture
+settles the disputed fields, the opaque remainder must stay unclassified.
+
 ## Resource and rendering implications
 
 Public RPF9 research reports zlib streams and nested containers in the data area, while public viewer notes report TTPF texture stores and Xbox-oriented texture decoding paths such as BC formats and BCPack. These are useful leads for designing future format-specific modules, but they do not mean our existing IXRP zlib codec can decode all GTA VI resources.
@@ -61,15 +84,17 @@ Our current IXRP v2/IXCT format is self-authored and generic. It is only a runti
 Potential later modules, each requiring independently verified fixtures:
 
 1. **RPF9 header validation** — magic, fixed header size, raw field capture and checked file bounds.
-2. **Read-only archive region inventory** — only after TOC boundary semantics can be determined from permitted samples; record unknown ranges rather than guessing.
-3. **Payload signature inventory** — identify only signatures supported by reproducible evidence.
-4. **Resource-family readers** — separate modules for each confirmed family rather than assuming one universal codec.
-5. **Texture conversion** — confirm TTPF layout, detiling, mip metadata and block formats independently before attempting an iOS Metal upload path.
+2. **Conservative region inventory** — implemented as a fixed header plus one opaque remainder; it does not infer TOC or payload boundaries.
+3. **Semantic TOC / payload region map** — still gated on permitted samples that resolve the conflicting field interpretations; until then, unknown ranges remain opaque.
+4. **Payload signature inventory** — identify only signatures supported by reproducible evidence.
+5. **Resource-family readers** — separate modules for each confirmed family rather than assuming one universal codec.
+6. **Texture conversion** — confirm TTPF layout, detiling, mip metadata and block formats independently before attempting an iOS Metal upload path.
 
 ## Implementation status in this repository
 
 - **Implemented:** `ixr-loader::rpf9::Rpf9Header` checks that at least 64 bytes are available, validates the four-byte RPF9 magic, preserves all 64 raw header bytes and offers bounds-checked raw little-endian reads.
-- **Not implemented:** TOC parsing, TOC decryption, key recovery, trailer parsing, archive entry enumeration, nested-archive traversal, TTPF parsing, BCPack decoding, texture detiling, GTA VI shader translation, or game execution.
+- **Implemented:** `Rpf9RegionMap` marks `[0, 64)` as the fixed header and `[64, file_size)` as an opaque, unclassified remainder; the same inventory is exposed through the iOS C ABI and displayed in the file report.
+- **Not implemented:** semantic TOC/payload boundaries, TOC parsing or decryption, key recovery, trailer parsing, archive entry enumeration, nested-archive traversal, TTPF parsing, BCPack decoding, texture detiling, GTA VI shader translation, or game execution.
 - **Required before expanding the parser:** a legally accessible sample or a reproducible public fixture with its provenance and expected field interpretations. Every new field interpretation must be backed by a fixture and a test. Unknown values remain unknown.
 
 ## Safety and provenance rules
