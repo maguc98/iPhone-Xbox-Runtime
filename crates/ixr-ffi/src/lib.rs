@@ -561,6 +561,80 @@ pub extern "C" fn ixr_runtime_open_package(
     }
 }
 
+/// Executes a bounded x86-64 guest validation program from an opened IXRP v1 resource.
+/// This is the existing Rust interpreter path exposed to iOS; it is not a Windows
+/// process loader and does not execute native ARM64 or unrestricted guest code.
+/// max_steps must be in 1..=1,000,000. Output pointers must each reference writable storage.
+#[unsafe(no_mangle)]
+pub extern "C" fn ixr_runtime_execute_x86_64_resource(
+    handle: *mut IXRRuntimeHandle,
+    package_index: u32,
+    resource_id: u64,
+    max_steps: usize,
+    rax_out: *mut u64,
+    instruction_pointer_out: *mut u64,
+    program_bytes_out: *mut usize,
+    message_out: *mut c_char,
+    message_capacity: usize,
+) -> i32 {
+    if handle.is_null()
+        || rax_out.is_null()
+        || instruction_pointer_out.is_null()
+        || program_bytes_out.is_null()
+    {
+        write_message(
+            message_out,
+            message_capacity,
+            "x86-64 execution requires a Runtime handle and all result output pointers",
+        );
+        return 2;
+    }
+    if max_steps == 0 || max_steps > 1_000_000 {
+        write_message(
+            message_out,
+            message_capacity,
+            "x86-64 instruction limit must be in 1..=1000000",
+        );
+        return 2;
+    }
+
+    let controller = unsafe { &mut *handle };
+    match controller.runtime.execute_x86_64_resource(
+        package_index as usize,
+        ixr_resource::ResourceId(resource_id),
+        max_steps,
+    ) {
+        Ok(result) => {
+            unsafe {
+                ptr::write(rax_out, result.rax);
+                ptr::write(instruction_pointer_out, result.final_instruction_pointer);
+                ptr::write(program_bytes_out, result.program_bytes);
+            }
+            write_message(
+                message_out,
+                message_capacity,
+                &format!(
+                    "X86_64 INTERPRETER PASS | resource={} | program_bytes={} | final_rip={} | rax={} | max_steps={} | execution=native-Rust-interpreter",
+                    resource_id,
+                    result.program_bytes,
+                    result.final_instruction_pointer,
+                    result.rax,
+                    max_steps
+                ),
+            );
+            0
+        }
+        Err(error) => {
+            write_message(
+                message_out,
+                message_capacity,
+                &format!("x86-64 guest execution failed: {error}"),
+            );
+            2
+        }
+    }
+}
+
 /// Opens a file-backed IXRP v2 package through the persistent Runtime.
 /// The v2 package embeds per-resource IXCT chunk tables in its package data.
 #[unsafe(no_mangle)]
@@ -1541,6 +1615,37 @@ mod persistent_runtime_tests {
 
         let message = unsafe { core::ffi::CStr::from_ptr(buffer.as_ptr()) }.to_str().unwrap();
         assert!(message.contains("between 1 and 8"));
+        ixr_runtime_destroy(handle);
+    }
+
+    #[test]
+    fn x86_execution_ffi_rejects_null_handles_and_invalid_step_limits() {
+        let mut buffer = [0_i8; 160];
+        let mut rax = 0_u64;
+        let mut rip = 0_u64;
+        let mut bytes = 0_usize;
+        assert_eq!(
+            ixr_runtime_execute_x86_64_resource(
+                ptr::null_mut(), 0, 7, 16,
+                &mut rax, &mut rip, &mut bytes,
+                buffer.as_mut_ptr(), buffer.len(),
+            ),
+            2,
+        );
+        assert!(unsafe { CStr::from_ptr(buffer.as_ptr()) }
+            .to_str().unwrap().contains("requires a Runtime handle"));
+
+        let handle = ixr_runtime_create();
+        assert_eq!(
+            ixr_runtime_execute_x86_64_resource(
+                handle, 0, 7, 1_000_001,
+                &mut rax, &mut rip, &mut bytes,
+                buffer.as_mut_ptr(), buffer.len(),
+            ),
+            2,
+        );
+        assert!(unsafe { CStr::from_ptr(buffer.as_ptr()) }
+            .to_str().unwrap().contains("instruction limit"));
         ixr_runtime_destroy(handle);
     }
 
