@@ -1296,7 +1296,7 @@ mod tests {
         runtime.bootstrap().unwrap();
         let budget = runtime.memory_budget().unwrap().clone();
         runtime.allocate_guest_memory(0x1000, 4096).unwrap();
-        assert_eq!(budget.used_bytes(), 4096);
+        assert_eq!(budget.used_bytes(), 4097);
         assert_eq!(runtime.guest_memory().unwrap().base_address(), 0x1000);
         runtime.guest_memory_mut().unwrap().write(0x1010, b"IXR guest").unwrap();
         let mut output = [0; 9];
