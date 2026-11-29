@@ -614,8 +614,8 @@ mod tests {
             Err(HleShimError::DuplicateApiId)
         );
     }
-    fn return_rcx(state: &mut CpuState) -> Result<u64, CpuError> {
-        Ok(state.windows_x64_integer_argument(0).unwrap_or(0))
+    fn return_rcx(context: &mut HleExecutionContext<'_>) -> Result<u64, CpuError> {
+        Ok(context.argument(0).unwrap_or(0))
     }
 
     #[test]
@@ -631,7 +631,9 @@ mod tests {
 
         let mut state = CpuState::try_new().unwrap();
         state.prepare_windows_x64_call(0x1000, 0x2000, &[0xCAFE]).unwrap();
-        let mut dispatcher = HleCallDispatcher::new(&shims, &functions);
+        let budget = MemoryBudget::new(64 * 1024);
+        let mut virtual_memory = HleVirtualMemory::new();
+        let mut dispatcher = HleCallDispatcher::new(&shims, &functions, &budget, &mut virtual_memory);
 
         assert!(dispatcher.handle_guest_call(shim_address, &mut state).unwrap());
         assert_eq!(state.rax(), 0xCAFE);
@@ -647,7 +649,9 @@ mod tests {
         let functions = HleFunctionTable::new();
         let mut state = CpuState::try_new().unwrap();
         state.prepare_windows_x64_call(0x1000, 0x2000, &[]).unwrap();
-        let mut dispatcher = HleCallDispatcher::new(&shims, &functions);
+        let budget = MemoryBudget::new(64 * 1024);
+        let mut virtual_memory = HleVirtualMemory::new();
+        let mut dispatcher = HleCallDispatcher::new(&shims, &functions, &budget, &mut virtual_memory);
 
         assert_eq!(
             dispatcher.handle_guest_call(shim_address, &mut state),
@@ -676,6 +680,9 @@ mod tests {
             b"GetCurrentThread".as_slice(),
             b"IsDebuggerPresent".as_slice(),
             b"GetCurrentProcessorNumber".as_slice(),
+            b"VirtualAlloc".as_slice(),
+            b"VirtualFree".as_slice(),
+            b"VirtualProtect".as_slice(),
         ]);
         assert_eq!(definitions.map(|definition| definition.api_id), [
             API_GET_CURRENT_PROCESS_ID,
@@ -684,6 +691,9 @@ mod tests {
             API_GET_CURRENT_THREAD,
             API_IS_DEBUGGER_PRESENT,
             API_GET_CURRENT_PROCESSOR_NUMBER,
+            API_VIRTUAL_ALLOC,
+            API_VIRTUAL_FREE,
+            API_VIRTUAL_PROTECT,
         ]);
     }
 
@@ -691,8 +701,136 @@ mod tests {
     fn kernel32_baseline_handlers_return_deterministic_virtual_values() {
         let definitions = kernel32_baseline_api_definitions();
         let mut state = CpuState::try_new().unwrap();
-        let values = definitions.map(|definition| (definition.function)(&mut state).unwrap());
-        assert_eq!(values, [1, 1, u64::MAX, u64::MAX - 1, 0, 0]);
+        state.prepare_windows_x64_call(0x1000, 0x2000, &[]).unwrap();
+        let budget = MemoryBudget::new(64 * 1024);
+        let mut virtual_memory = HleVirtualMemory::new();
+        let mut context = HleExecutionContext {
+            cpu: &mut state,
+            memory_budget: &budget,
+            virtual_memory: &mut virtual_memory,
+        };
+        let values = definitions.map(|definition| (definition.function)(&mut context).unwrap());
+        assert_eq!(values, [1, 1, u64::MAX, u64::MAX - 1, 0, 0, 0, 0, 0]);
+    }
+
+    #[test]
+    fn virtual_alloc_rounds_to_pages_and_virtual_free_releases_budget() {
+        let mut state = CpuState::try_new().unwrap();
+        state.prepare_windows_x64_call(
+            0x1000, 0x2000, &[0, 0x1800, 0x3000, 0x04],
+        ).unwrap();
+        let budget = MemoryBudget::new(64 * 1024);
+        let mut virtual_memory = HleVirtualMemory::new();
+
+        let address = {
+            let mut context = HleExecutionContext {
+                cpu: &mut state,
+                memory_budget: &budget,
+                virtual_memory: &mut virtual_memory,
+            };
+            api_virtual_alloc(&mut context).unwrap()
+        };
+
+        assert_eq!(address, 0x2_0000_0000);
+        assert_eq!(virtual_memory.allocation_count(), 1);
+        assert_eq!(virtual_memory.allocated_bytes(), 0x2000);
+        assert!(state.check_guest_memory_access(
+            address, 0x2000, GuestMemoryAccess::Write,
+        ).is_ok());
+        assert_eq!(budget.used_bytes(), 0x2000 + 2);
+
+        state.prepare_windows_x64_call(
+            0x1000, 0x2000, &[address, 0, 0x8000],
+        ).unwrap();
+        {
+            let mut context = HleExecutionContext {
+                cpu: &mut state,
+                memory_budget: &budget,
+                virtual_memory: &mut virtual_memory,
+            };
+            assert_eq!(api_virtual_free(&mut context).unwrap(), 1);
+        }
+
+        assert_eq!(virtual_memory.allocation_count(), 0);
+        assert_eq!(budget.used_bytes(), 0);
+        assert!(state.check_guest_memory_access(
+            address, 1, GuestMemoryAccess::Read,
+        ).is_err());
+    }
+
+    #[test]
+    fn virtual_protect_returns_previous_protection_and_enforces_execute_read() {
+        let mut state = CpuState::try_new().unwrap();
+        let budget = MemoryBudget::new(64 * 1024);
+        let mut virtual_memory = HleVirtualMemory::new();
+        state.prepare_windows_x64_call(
+            0x1000, 0x2000, &[0, 0x1000, 0x3000, 0x04],
+        ).unwrap();
+        let address = {
+            let mut context = HleExecutionContext {
+                cpu: &mut state,
+                memory_budget: &budget,
+                virtual_memory: &mut virtual_memory,
+            };
+            api_virtual_alloc(&mut context).unwrap()
+        };
+        assert_ne!(address, 0);
+
+        // The previous-protection output points into the ordinary writable
+        // guest data region supplied by the CPU test state.
+        state.prepare_windows_x64_call(
+            0x1000, 0x2000, &[address, 0x1000, 0x20, 0x1000],
+        ).unwrap();
+        {
+            let mut context = HleExecutionContext {
+                cpu: &mut state,
+                memory_budget: &budget,
+                virtual_memory: &mut virtual_memory,
+            };
+            assert_eq!(api_virtual_protect(&mut context).unwrap(), 1);
+        }
+
+        let mut old = [0u8; 4];
+        assert!(state.read_memory(0x1000, &mut old));
+        assert_eq!(u32::from_le_bytes(old), 0x04);
+        assert!(state.check_guest_memory_access(
+            address, 1, GuestMemoryAccess::Execute,
+        ).is_ok());
+        assert!(state.check_guest_memory_access(
+            address, 1, GuestMemoryAccess::Write,
+        ).is_err());
+    }
+
+    #[test]
+    fn virtual_memory_apis_reject_writable_executable_pages_and_invalid_free() {
+        let mut state = CpuState::try_new().unwrap();
+        let budget = MemoryBudget::new(64 * 1024);
+        let mut virtual_memory = HleVirtualMemory::new();
+        state.prepare_windows_x64_call(
+            0x1000, 0x2000, &[0, 0x1000, 0x3000, 0x40],
+        ).unwrap();
+        {
+            let mut context = HleExecutionContext {
+                cpu: &mut state,
+                memory_budget: &budget,
+                virtual_memory: &mut virtual_memory,
+            };
+            assert_eq!(api_virtual_alloc(&mut context).unwrap(), 0);
+        }
+        assert_eq!(budget.used_bytes(), 0);
+        assert_eq!(virtual_memory.allocation_count(), 0);
+
+        state.prepare_windows_x64_call(
+            0x1000, 0x2000, &[0x2000_0000, 0, 0x8000],
+        ).unwrap();
+        {
+            let mut context = HleExecutionContext {
+                cpu: &mut state,
+                memory_budget: &budget,
+                virtual_memory: &mut virtual_memory,
+            };
+            assert_eq!(api_virtual_free(&mut context).unwrap(), 0);
+        }
     }
 
     #[test]
