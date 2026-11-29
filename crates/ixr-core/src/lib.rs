@@ -1280,8 +1280,14 @@ mod tests {
 
     #[test]
     fn runtime_executes_x86_64_code_loaded_from_a_package_resource() {
-        // mov eax, 42 ; ret — self-authored interpreter fixture, not game code.
-        let program = [0xB8, 0x2A, 0x00, 0x00, 0x00, 0xC3];
+        // mov ebx,0x1000 ; mov eax,42 ; mov [rbx],eax ; ret.
+        // Self-authored fixture proves CPU writes reach Runtime-owned memory.
+        let program = [
+            0xBB, 0x00, 0x10, 0x00, 0x00,
+            0xB8, 0x2A, 0x00, 0x00, 0x00,
+            0x89, 0x03,
+            0xC3,
+        ];
         let path = temporary_package_file_with_payload(&program);
         let mut runtime = Runtime::new(RuntimeConfig {
             memory_budget_bytes: 1024 * 1024, resource_cache_bytes: 128,
@@ -1300,6 +1306,9 @@ mod tests {
         assert_eq!(report.rax, 42);
         assert_eq!(report.program_bytes, program.len());
         assert_eq!(report.final_instruction_pointer, program.len() as u64);
+        let mut guest_value = [0_u8; 4];
+        runtime.guest_memory().unwrap().read(0x1000, &mut guest_value).unwrap();
+        assert_eq!(u32::from_le_bytes(guest_value), 42, "CPU memory writes must be visible in Runtime's retained address space");
         let after_first_execution = budget.used_bytes();
         assert!(after_first_execution > before, "Runtime should retain its mapped data and stack regions");
         assert_eq!(runtime.guest_memory().unwrap().region_count(), 2);
