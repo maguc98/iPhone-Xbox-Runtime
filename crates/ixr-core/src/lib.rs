@@ -621,7 +621,9 @@ impl Runtime {
         // data and stack mappings are deliberately bounded and separately
         // budget-reserved; future image/heap mappings can share this same space.
         let mut address_space = self.guest_memory.take().unwrap_or_else(GuestAddressSpace::new);
-        if !address_space.contains(DEFAULT_GUEST_DATA_BASE, DEFAULT_GUEST_DATA_SIZE) {
+        if !address_space.contains(DEFAULT_GUEST_DATA_BASE, DEFAULT_GUEST_DATA_SIZE)
+            && !address_space.overlaps(DEFAULT_GUEST_DATA_BASE, DEFAULT_GUEST_DATA_SIZE)
+        {
             if let Err(error) = address_space.map_region(
                 &budget, DEFAULT_GUEST_DATA_BASE, DEFAULT_GUEST_DATA_SIZE,
             ) {
@@ -638,6 +640,13 @@ impl Runtime {
             }
         }
         let stack_top = DEFAULT_GUEST_STACK_BASE + DEFAULT_GUEST_STACK_SIZE as u64;
+        let stack_probe = stack_top - 8;
+        if !address_space.contains(stack_probe, 8) {
+            self.guest_memory = Some(address_space);
+            return Err(RuntimeError::Cpu(CpuError::MemoryOutOfBounds {
+                ip: 0, address: stack_probe, size: 8,
+            }));
+        }
         let mut state = match CpuState::try_with_address_space(address_space, stack_top) {
             Ok(state) => state,
             Err(error) => return Err(RuntimeError::Cpu(error)),
