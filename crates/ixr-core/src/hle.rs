@@ -1,5 +1,6 @@
 //! Bounded HLE import registry metadata and guest-shim address resolution.
 //! This module does not execute native host functions or emulate Windows APIs.
+use ixr_cpu::{CpuError, CpuState, GuestCallHandler};
 use ixr_loader::pe::{PeImportResolver, PeImportSymbol};
 use std::collections::BTreeMap;
 
@@ -85,6 +86,7 @@ impl HleRegistry {
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum HleShimError {
     DuplicateApiId,
+    DuplicateGuestAddress,
     CapacityExceeded,
 }
 
@@ -92,6 +94,7 @@ impl std::fmt::Display for HleShimError {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         f.write_str(match self {
             Self::DuplicateApiId => "duplicate HLE shim API ID",
+            Self::DuplicateGuestAddress => "duplicate HLE shim guest address",
             Self::CapacityExceeded => "HLE shim table capacity exceeded",
         })
     }
@@ -111,6 +114,9 @@ impl HleShimTable {
         if self.entries.contains_key(&api_id) {
             return Err(HleShimError::DuplicateApiId);
         }
+        if self.entries.values().any(|address| *address == guest_address) {
+            return Err(HleShimError::DuplicateGuestAddress);
+        }
         if self.entries.len() >= MAX_HLE_ENTRIES {
             return Err(HleShimError::CapacityExceeded);
         }
@@ -122,8 +128,99 @@ impl HleShimTable {
         self.entries.get(&api_id).copied()
     }
 
+    pub fn resolve_address(&self, guest_address: u64) -> Option<HleApiId> {
+        self.entries.iter().find_map(|(api_id, address)| {
+            (*address == guest_address).then_some(*api_id)
+        })
+    }
+
     pub fn len(&self) -> usize { self.entries.len() }
     pub fn is_empty(&self) -> bool { self.entries.is_empty() }
+}
+
+
+/// A host-side HLE implementation for one registered Windows API identity.
+/// The callback reads Windows x64 integer arguments from CpuState and returns
+/// the API's integer/pointer result; the dispatcher performs the guest RET.
+pub type HleApiFunction = fn(&mut CpuState) -> Result<u64, CpuError>;
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum HleFunctionError {
+    DuplicateApiId,
+    CapacityExceeded,
+}
+
+impl std::fmt::Display for HleFunctionError {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str(match self {
+            Self::DuplicateApiId => "duplicate HLE function API ID",
+            Self::CapacityExceeded => "HLE function table capacity exceeded",
+        })
+    }
+}
+impl std::error::Error for HleFunctionError {}
+
+#[derive(Debug, Default, Clone)]
+pub struct HleFunctionTable {
+    entries: BTreeMap<HleApiId, HleApiFunction>,
+}
+
+impl HleFunctionTable {
+    pub const fn new() -> Self { Self { entries: BTreeMap::new() } }
+
+    pub fn register(
+        &mut self,
+        api_id: HleApiId,
+        function: HleApiFunction,
+    ) -> Result<(), HleFunctionError> {
+        if self.entries.contains_key(&api_id) {
+            return Err(HleFunctionError::DuplicateApiId);
+        }
+        if self.entries.len() >= MAX_HLE_ENTRIES {
+            return Err(HleFunctionError::CapacityExceeded);
+        }
+        self.entries.insert(api_id, function);
+        Ok(())
+    }
+
+    pub fn resolve(&self, api_id: HleApiId) -> Option<HleApiFunction> {
+        self.entries.get(&api_id).copied()
+    }
+
+    pub fn len(&self) -> usize { self.entries.len() }
+    pub fn is_empty(&self) -> bool { self.entries.is_empty() }
+}
+
+/// Converts an instruction pointer at a guest shim into its registered HLE
+/// implementation. Unknown shim functions fail explicitly rather than running
+/// placeholder bytes as if they were a Windows API.
+pub struct HleCallDispatcher<'a> {
+    shims: &'a HleShimTable,
+    functions: &'a HleFunctionTable,
+}
+
+impl<'a> HleCallDispatcher<'a> {
+    pub fn new(shims: &'a HleShimTable, functions: &'a HleFunctionTable) -> Self {
+        Self { shims, functions }
+    }
+}
+
+impl GuestCallHandler for HleCallDispatcher<'_> {
+    fn handle_guest_call(
+        &mut self,
+        target: u64,
+        state: &mut CpuState,
+    ) -> Result<bool, CpuError> {
+        let Some(api_id) = self.shims.resolve_address(target) else {
+            return Ok(false);
+        };
+        let Some(function) = self.functions.resolve(api_id) else {
+            return Err(CpuError::UnimplementedHleCall { ip: target });
+        };
+        let return_value = function(state)?;
+        state.complete_guest_call(return_value)?;
+        Ok(true)
+    }
 }
 
 /// Adapts PE name/ordinal imports through the HLE registry to guest shim addresses.
@@ -222,4 +319,65 @@ mod tests {
             Err(HleShimError::DuplicateApiId)
         );
     }
+    fn return_rcx(state: &mut CpuState) -> Result<u64, CpuError> {
+        Ok(state.register(iced_x86::Register::RCX).unwrap_or(0))
+    }
+
+    #[test]
+    fn shim_address_dispatches_registered_handler_and_returns_windows_abi_value() {
+        let api_id = HleApiId(91);
+        let shim_address = 0x5000_0010;
+        let mut shims = HleShimTable::new();
+        shims.register(api_id, shim_address).unwrap();
+        assert_eq!(shims.resolve_address(shim_address), Some(api_id));
+
+        let mut functions = HleFunctionTable::new();
+        functions.register(api_id, return_rcx).unwrap();
+
+        let mut state = CpuState::try_new().unwrap();
+        state.prepare_windows_x64_call(0x1000, 0x2000, &[0xCAFE]).unwrap();
+        let mut dispatcher = HleCallDispatcher::new(&shims, &functions);
+
+        assert!(dispatcher.handle_guest_call(shim_address, &mut state).unwrap());
+        assert_eq!(state.rax(), 0xCAFE);
+        assert_eq!(state.instruction_pointer(), 0x2000);
+    }
+
+    #[test]
+    fn registered_shim_without_handler_fails_explicitly() {
+        let api_id = HleApiId(92);
+        let shim_address = 0x5000_0020;
+        let mut shims = HleShimTable::new();
+        shims.register(api_id, shim_address).unwrap();
+        let functions = HleFunctionTable::new();
+        let mut state = CpuState::try_new().unwrap();
+        state.prepare_windows_x64_call(0x1000, 0x2000, &[]).unwrap();
+        let mut dispatcher = HleCallDispatcher::new(&shims, &functions);
+
+        assert_eq!(
+            dispatcher.handle_guest_call(shim_address, &mut state),
+            Err(CpuError::UnimplementedHleCall { ip: shim_address }),
+        );
+    }
+
+    #[test]
+    fn shim_table_rejects_duplicate_guest_addresses() {
+        let mut shims = HleShimTable::new();
+        shims.register(HleApiId(1), 0x5000_0010).unwrap();
+        assert_eq!(
+            shims.register(HleApiId(2), 0x5000_0010),
+            Err(HleShimError::DuplicateGuestAddress),
+        );
+    }
+
+    #[test]
+    fn function_table_rejects_duplicate_api_ids() {
+        let mut functions = HleFunctionTable::new();
+        functions.register(HleApiId(1), return_rcx).unwrap();
+        assert_eq!(
+            functions.register(HleApiId(1), return_rcx),
+            Err(HleFunctionError::DuplicateApiId),
+        );
+    }
+
 }
