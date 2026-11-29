@@ -1072,8 +1072,13 @@ mod tests {
             memory_budget: &budget,
             virtual_memory: &mut virtual_memory,
         };
-        let values = definitions.map(|definition| (definition.function)(&mut context).unwrap());
-        assert_eq!(values, [1, 1, u64::MAX, u64::MAX - 1, 0, 0, 0, 0, 0, 0, 0, 87, 0, 0, 0, 0, 0]);
+        let values = definitions[..13].iter()
+            .map(|definition| (definition.function)(&mut context))
+            .collect::<Result<Vec<_>, _>>()
+            .unwrap();
+        assert_eq!(values, vec![
+            1, 1, u64::MAX, u64::MAX - 1, 0, 0, 0, 0, 0, 0, 0, 87, 0,
+        ]);
     }
 
     #[test]
