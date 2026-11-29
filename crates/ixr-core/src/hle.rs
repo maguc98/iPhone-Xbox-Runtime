@@ -256,13 +256,23 @@ impl<'a> HleExecutionContext<'a> {
             Ok(value) => value,
             Err(_) => return false,
         };
-        if self.cpu.protect_guest_memory_range(
-            rounded_start, rounded_length, protection,
-        ).is_err() {
+        let mut previous_output = [0u8; 4];
+        if !self.cpu.read_memory(old_protection_pointer, &mut previous_output) {
             return false;
         }
         let old_windows = protection_to_windows(previous);
-        self.cpu.write_memory(old_protection_pointer, &old_windows.to_le_bytes())
+        // Write the output before changing permissions: lpflOldProtect may
+        // itself point into the range that is about to become read-only.
+        if !self.cpu.write_memory(old_protection_pointer, &old_windows.to_le_bytes()) {
+            return false;
+        }
+        if self.cpu.protect_guest_memory_range(
+            rounded_start, rounded_length, protection,
+        ).is_err() {
+            let _ = self.cpu.write_memory(old_protection_pointer, &previous_output);
+            return false;
+        }
+        true
     }
 }
 
