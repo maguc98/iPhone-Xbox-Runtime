@@ -1712,6 +1712,29 @@ mod persistent_runtime_tests {
         );
         assert!(unsafe { CStr::from_ptr(buffer.as_ptr()) }
             .to_str().unwrap().contains("instruction limit"));
+
+        assert_eq!(
+            ixr_runtime_execute_x86_64_resource_with_memory_size(
+                handle, 0, 7, 16, 130 * 1024,
+                &mut rax, &mut rip, &mut bytes,
+                buffer.as_mut_ptr(), buffer.len(),
+            ),
+            2,
+        );
+        assert!(unsafe { CStr::from_ptr(buffer.as_ptr()) }
+            .to_str().unwrap().contains("4 KiB aligned"));
+
+        assert_eq!(
+            ixr_runtime_execute_x86_64_resource_with_memory_size(
+                handle, 0, 7, 16, 17 * 1024 * 1024,
+                &mut rax, &mut rip, &mut bytes,
+                buffer.as_mut_ptr(), buffer.len(),
+            ),
+            2,
+        );
+        assert!(unsafe { CStr::from_ptr(buffer.as_ptr()) }
+            .to_str().unwrap().contains("16 MiB"));
+
         ixr_runtime_destroy(handle);
     }
 
