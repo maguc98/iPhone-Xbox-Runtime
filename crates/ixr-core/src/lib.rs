@@ -6,7 +6,10 @@
 
 pub mod hle;
 
-use ixr_cpu::{execute_x86_64_mapped_in_place, CpuError, CpuState};
+use ixr_cpu::{
+    execute_x86_64_mapped_in_place, execute_x86_64_mapped_in_place_with_handler,
+    CpuError, CpuState,
+};
 use ixr_loader::{
     pe::{parse_pe32_plus, Pe32PlusImage, PeDataDirectory, PeError, PeImportError, PeImportResolutionError, PeImportResolutionReport, PeMapError},
     read_cached_range_scoped, read_decoded_range_cached_scoped, CachedDecodeError, CachedRead, DecodedRangeRead,
@@ -75,7 +78,7 @@ impl Default for RuntimeConfig {
     fn default() -> Self { Self::conservative_mobile() }
 }
 
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[derive(Debug, Clone, PartialEq, Eq)]
 pub enum RuntimeError {
     InvalidConfig(&'static str),
     InvalidTransition { from: RuntimeState, to: RuntimeState },
@@ -97,6 +100,7 @@ pub enum RuntimeError {
     PeImage(PeError),
     PeImports(PeImportError),
     PeMapping(PeMapError),
+    PeImportResolution(RuntimePeImportError),
     PeImageTooLarge { bytes: u32 },
 }
 
@@ -123,6 +127,7 @@ impl core::fmt::Display for RuntimeError {
             Self::PeImage(error) => write!(f, "invalid PE32+ guest image: {error:?}"),
             Self::PeImports(error) => write!(f, "invalid PE32+ import table: {error:?}"),
             Self::PeMapping(error) => write!(f, "PE32+ guest image mapping failed: {error:?}"),
+            Self::PeImportResolution(error) => write!(f, "PE32+ HLE import setup failed: {error}"),
             Self::PeImageTooLarge { bytes } => write!(f, "PE32+ image size {bytes} cannot fit this host address space"),
         }
     }
@@ -135,6 +140,7 @@ pub enum RuntimeHleError {
     GuestMemoryUnavailable,
     ShimAddressNotExecutable { address: u64 },
     ShimTable(hle::HleShimError),
+    FunctionTable(hle::HleFunctionError),
 }
 
 impl core::fmt::Display for RuntimeHleError {
@@ -144,6 +150,7 @@ impl core::fmt::Display for RuntimeHleError {
             Self::ShimAddressNotExecutable { address } =>
                 write!(f, "HLE shim address {address:#x} is not executable guest memory"),
             Self::ShimTable(error) => write!(f, "HLE shim registration failed: {error}"),
+            Self::FunctionTable(error) => write!(f, "HLE function registration failed: {error}"),
         }
     }
 }
@@ -277,6 +284,7 @@ pub struct Runtime {
     guest_memory: Option<GuestAddressSpace>,
     hle_registry: hle::HleRegistry,
     hle_shims: hle::HleShimTable,
+    hle_functions: hle::HleFunctionTable,
 }
 
 fn section_end(section: &ixr_loader::pe::PeSection) -> u64 {
@@ -297,6 +305,7 @@ impl Runtime {
             guest_memory: None,
             hle_registry: hle::HleRegistry::new(),
             hle_shims: hle::HleShimTable::new(),
+            hle_functions: hle::HleFunctionTable::new(),
         }
     }
 
@@ -359,6 +368,18 @@ impl Runtime {
     }
 
     pub fn hle_shims(&self) -> &hle::HleShimTable { &self.hle_shims }
+
+    /// Registers the host implementation for a previously identified HLE API.
+    pub fn register_hle_function(
+        &mut self,
+        api_id: hle::HleApiId,
+        function: hle::HleApiFunction,
+    ) -> Result<(), RuntimeHleError> {
+        self.hle_functions.register(api_id, function)
+            .map_err(RuntimeHleError::FunctionTable)
+    }
+
+    pub fn hle_functions(&self) -> &hle::HleFunctionTable { &self.hle_functions }
 
     /// Resolves a mapped PE32+ image's imports through the Runtime-owned HLE
     /// registry and shim table. IAT patching remains transactional. This only
