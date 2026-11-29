@@ -3,7 +3,7 @@
 use ixr_cpu::{CpuError, CpuState, GuestCallHandler};
 use ixr_loader::pe::{PeImportResolver, PeImportSymbol};
 use ixr_memory::{GuestMemoryAccess, GuestPageProtection, MemoryBudget, GUEST_PAGE_SIZE};
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, BTreeSet};
 
 pub const MAX_HLE_MODULE_NAME_BYTES: usize = 128;
 pub const MAX_HLE_SYMBOL_NAME_BYTES: usize = 256;
@@ -154,6 +154,69 @@ impl<'a> HleExecutionContext<'a> {
 
     pub fn cpu(&mut self) -> &mut CpuState { self.cpu }
 
+    pub fn last_error(&self) -> u32 { self.virtual_memory.last_error }
+    pub fn set_last_error(&mut self, error: u32) {
+        self.virtual_memory.last_error = error;
+    }
+
+    fn write_guest_bytes(&mut self, address: u64, bytes: &[u8]) -> bool {
+        if self.cpu.check_guest_memory_access(
+            address, bytes.len(), GuestMemoryAccess::Write,
+        ).is_err() {
+            return false;
+        }
+        self.cpu.write_memory(address, bytes)
+    }
+
+    fn read_guest_utf16_z(&self, address: u64, maximum_units: usize) -> Option<Vec<u16>> {
+        if address == 0 || maximum_units == 0 {
+            return None;
+        }
+        let mut units = Vec::new();
+        for index in 0..maximum_units {
+            let byte_offset = u64::try_from(index).ok()?.checked_mul(2)?;
+            let current = address.checked_add(byte_offset)?;
+            if self.cpu.check_guest_memory_access(
+                current, 2, GuestMemoryAccess::Read,
+            ).is_err() {
+                return None;
+            }
+            let mut pair = [0u8; 2];
+            if !self.cpu.read_memory(current, &mut pair) {
+                return None;
+            }
+            let unit = u16::from_le_bytes(pair);
+            if unit == 0 {
+                return Some(units);
+            }
+            units.push(unit);
+        }
+        None
+    }
+
+    fn command_line_address(&self) -> Option<u64> {
+        self.virtual_memory.command_line_address
+    }
+
+    fn set_command_line_address(&mut self, address: u64) {
+        self.virtual_memory.command_line_address = Some(address);
+    }
+
+    fn track_environment_block(&mut self, address: u64) {
+        self.virtual_memory.environment_string_blocks.insert(address);
+    }
+
+    fn free_environment_block(&mut self, address: u64) -> bool {
+        if !self.virtual_memory.environment_string_blocks.contains(&address) {
+            return false;
+        }
+        if !self.release_region_unchecked(address) {
+            return false;
+        }
+        self.virtual_memory.environment_string_blocks.remove(&address);
+        true
+    }
+
     fn allocate_region(
         &mut self,
         requested_address: u64,
@@ -213,6 +276,15 @@ impl<'a> HleExecutionContext<'a> {
     }
 
     fn release_region(&mut self, base: u64) -> bool {
+        if self.virtual_memory.command_line_address == Some(base)
+            || self.virtual_memory.environment_string_blocks.contains(&base)
+        {
+            return false;
+        }
+        self.release_region_unchecked(base)
+    }
+
+    fn release_region_unchecked(&mut self, base: u64) -> bool {
         let Some(size) = self.virtual_memory.allocations.get(&base).copied() else {
             return false;
         };
@@ -284,15 +356,25 @@ pub type HleApiFunction = for<'a> fn(&mut HleExecutionContext<'a>) -> Result<u64
 pub struct HleVirtualMemory {
     next_base: u64,
     allocations: BTreeMap<u64, usize>,
+    last_error: u32,
+    command_line_address: Option<u64>,
+    environment_string_blocks: BTreeSet<u64>,
 }
 
 impl HleVirtualMemory {
     pub const fn new() -> Self {
-        Self { next_base: 0x2_0000_0000, allocations: BTreeMap::new() }
+        Self {
+            next_base: 0x2_0000_0000,
+            allocations: BTreeMap::new(),
+            last_error: 0,
+            command_line_address: None,
+            environment_string_blocks: BTreeSet::new(),
+        }
     }
 
     pub fn allocation_count(&self) -> usize { self.allocations.len() }
     pub fn allocated_bytes(&self) -> usize { self.allocations.values().copied().sum() }
+    pub fn last_error(&self) -> u32 { self.last_error }
 }
 
 impl Default for HleVirtualMemory {
@@ -335,6 +417,14 @@ pub const API_GET_CURRENT_PROCESSOR_NUMBER: HleApiId = HleApiId(0x1005);
 pub const API_VIRTUAL_ALLOC: HleApiId = HleApiId(0x1100);
 pub const API_VIRTUAL_FREE: HleApiId = HleApiId(0x1101);
 pub const API_VIRTUAL_PROTECT: HleApiId = HleApiId(0x1102);
+pub const API_GET_SYSTEM_INFO: HleApiId = HleApiId(0x1006);
+pub const API_GET_NATIVE_SYSTEM_INFO: HleApiId = HleApiId(0x1007);
+pub const API_GET_LAST_ERROR: HleApiId = HleApiId(0x1008);
+pub const API_SET_LAST_ERROR: HleApiId = HleApiId(0x1009);
+pub const API_GET_COMMAND_LINE_W: HleApiId = HleApiId(0x100A);
+pub const API_GET_ENVIRONMENT_STRINGS_W: HleApiId = HleApiId(0x100B);
+pub const API_FREE_ENVIRONMENT_STRINGS_W: HleApiId = HleApiId(0x100C);
+pub const API_GET_ENVIRONMENT_VARIABLE_W: HleApiId = HleApiId(0x100D);
 
 /// One named export and its host implementation for a built-in HLE module.
 #[derive(Clone, Copy)]
@@ -358,10 +448,20 @@ fn api_virtual_alloc(context: &mut HleExecutionContext<'_>) -> Result<u64, CpuEr
     let allocation_type = context.argument(2).unwrap_or(0);
     let protection = context.argument(3).and_then(protection_from_windows);
     if allocation_type != MEM_RESERVE_COMMIT {
+        context.set_last_error(87); // ERROR_INVALID_PARAMETER
         return Ok(0);
     }
-    let Some(protection) = protection else { return Ok(0); };
-    Ok(context.allocate_region(address, size, protection).unwrap_or(0))
+    let Some(protection) = protection else {
+        context.set_last_error(87);
+        return Ok(0);
+    };
+    match context.allocate_region(address, size, protection) {
+        Ok(address) => Ok(address),
+        Err(_) => {
+            context.set_last_error(8); // ERROR_NOT_ENOUGH_MEMORY
+            Ok(0)
+        }
+    }
 }
 
 fn api_virtual_free(context: &mut HleExecutionContext<'_>) -> Result<u64, CpuError> {
@@ -370,9 +470,15 @@ fn api_virtual_free(context: &mut HleExecutionContext<'_>) -> Result<u64, CpuErr
     let size = context.argument(1).unwrap_or(u64::MAX);
     let free_type = context.argument(2).unwrap_or(0);
     if free_type != MEM_RELEASE || size != 0 {
+        context.set_last_error(87);
         return Ok(0);
     }
-    Ok(if context.release_region(address) { 1 } else { 0 })
+    if context.release_region(address) {
+        Ok(1)
+    } else {
+        context.set_last_error(87);
+        Ok(0)
+    }
 }
 
 fn api_virtual_protect(context: &mut HleExecutionContext<'_>) -> Result<u64, CpuError> {
@@ -380,14 +486,205 @@ fn api_virtual_protect(context: &mut HleExecutionContext<'_>) -> Result<u64, Cpu
     let size = context.argument(1).unwrap_or(0);
     let protection = context.argument(2).and_then(protection_from_windows);
     let old_pointer = context.argument(3).unwrap_or(0);
-    let Some(protection) = protection else { return Ok(0); };
-    Ok(if context.protect_region(address, size, protection, old_pointer) { 1 } else { 0 })
+    let Some(protection) = protection else {
+        context.set_last_error(87); // ERROR_INVALID_PARAMETER
+        return Ok(0);
+    };
+    if context.protect_region(address, size, protection, old_pointer) {
+        Ok(1)
+    } else {
+        context.set_last_error(87);
+        Ok(0)
+    }
+}
+
+fn api_get_last_error(context: &mut HleExecutionContext<'_>) -> Result<u64, CpuError> {
+    Ok(context.last_error() as u64)
+}
+
+fn api_set_last_error(context: &mut HleExecutionContext<'_>) -> Result<u64, CpuError> {
+    let value = context.argument(0).unwrap_or(0) as u32;
+    context.set_last_error(value);
+    Ok(0)
+}
+
+
+const DEFAULT_VIRTUAL_COMMAND_LINE: &str = "C:\\IXR\\Game.exe";
+const MAX_WIN32_WIDE_STRING_UNITS: usize = 32 * 1024;
+const ERROR_INVALID_PARAMETER: u32 = 87;
+const ERROR_NOT_ENOUGH_MEMORY: u32 = 8;
+const ERROR_INSUFFICIENT_BUFFER: u32 = 122;
+const ERROR_ENVVAR_NOT_FOUND: u32 = 203;
+
+const DEFAULT_VIRTUAL_ENVIRONMENT: [(&str, &str); 5] = [
+    ("COMSPEC", "C:\\Windows\\System32\\cmd.exe"),
+    ("PATH", "C:\\Windows\\System32"),
+    ("SystemRoot", "C:\\Windows"),
+    ("TEMP", "C:\\Temp"),
+    ("TMP", "C:\\Temp"),
+];
+
+fn utf16_z_bytes(units: impl IntoIterator<Item = u16>) -> Vec<u8> {
+    let mut bytes = Vec::new();
+    for unit in units {
+        bytes.extend_from_slice(&unit.to_le_bytes());
+    }
+    bytes.extend_from_slice(&0u16.to_le_bytes());
+    bytes
+}
+
+fn api_get_command_line_w(context: &mut HleExecutionContext<'_>) -> Result<u64, CpuError> {
+    if let Some(address) = context.command_line_address() {
+        return Ok(address);
+    }
+    let bytes = utf16_z_bytes(DEFAULT_VIRTUAL_COMMAND_LINE.encode_utf16());
+    if bytes.len() > MAX_WIN32_WIDE_STRING_UNITS * 2 {
+        context.set_last_error(ERROR_NOT_ENOUGH_MEMORY);
+        return Ok(0);
+    }
+    let address = match context.allocate_region(
+        0, bytes.len() as u64, GuestPageProtection::READ_WRITE,
+    ) {
+        Ok(address) => address,
+        Err(_) => {
+            context.set_last_error(ERROR_NOT_ENOUGH_MEMORY);
+            return Ok(0);
+        }
+    };
+    if !context.write_guest_bytes(address, &bytes) {
+        let _ = context.release_region_unchecked(address);
+        context.set_last_error(ERROR_INVALID_PARAMETER);
+        return Ok(0);
+    }
+    context.set_command_line_address(address);
+    Ok(address)
+}
+
+fn build_environment_block() -> Vec<u8> {
+    let mut bytes = Vec::new();
+    for (name, value) in DEFAULT_VIRTUAL_ENVIRONMENT {
+        for unit in name.encode_utf16()
+            .chain(core::iter::once(u16::from(b'=')))
+            .chain(value.encode_utf16())
+        {
+            bytes.extend_from_slice(&unit.to_le_bytes());
+        }
+        bytes.extend_from_slice(&0u16.to_le_bytes());
+    }
+    // Each entry is NUL-terminated; the final extra NUL terminates the block.
+    bytes.extend_from_slice(&0u16.to_le_bytes());
+    bytes
+}
+
+fn api_get_environment_strings_w(context: &mut HleExecutionContext<'_>) -> Result<u64, CpuError> {
+    let bytes = build_environment_block();
+    let address = match context.allocate_region(
+        0, bytes.len() as u64, GuestPageProtection::READ_WRITE,
+    ) {
+        Ok(address) => address,
+        Err(_) => {
+            context.set_last_error(ERROR_NOT_ENOUGH_MEMORY);
+            return Ok(0);
+        }
+    };
+    if !context.write_guest_bytes(address, &bytes) {
+        let _ = context.release_region_unchecked(address);
+        context.set_last_error(ERROR_INVALID_PARAMETER);
+        return Ok(0);
+    }
+    context.track_environment_block(address);
+    Ok(address)
+}
+
+fn api_free_environment_strings_w(context: &mut HleExecutionContext<'_>) -> Result<u64, CpuError> {
+    let address = context.argument(0).unwrap_or(0);
+    if address != 0 && context.free_environment_block(address) {
+        Ok(1)
+    } else {
+        context.set_last_error(ERROR_INVALID_PARAMETER);
+        Ok(0)
+    }
+}
+
+fn api_get_environment_variable_w(context: &mut HleExecutionContext<'_>) -> Result<u64, CpuError> {
+    let name_address = context.argument(0).unwrap_or(0);
+    let output_address = context.argument(1).unwrap_or(0);
+    let output_capacity = context.argument(2).unwrap_or(0) as usize;
+
+    let Some(name_units) = context.read_guest_utf16_z(name_address, MAX_WIN32_WIDE_STRING_UNITS) else {
+        context.set_last_error(ERROR_INVALID_PARAMETER);
+        return Ok(0);
+    };
+    let Ok(name) = String::from_utf16(&name_units) else {
+        context.set_last_error(ERROR_INVALID_PARAMETER);
+        return Ok(0);
+    };
+    if name.is_empty() || name.contains('=') {
+        context.set_last_error(ERROR_INVALID_PARAMETER);
+        return Ok(0);
+    }
+
+    let Some((_, value)) = DEFAULT_VIRTUAL_ENVIRONMENT.iter()
+        .find(|(candidate, _)| candidate.eq_ignore_ascii_case(&name))
+    else {
+        context.set_last_error(ERROR_ENVVAR_NOT_FOUND);
+        return Ok(0);
+    };
+    let value_units = value.encode_utf16().collect::<Vec<_>>();
+    let required = value_units.len().saturating_add(1);
+
+    // A NULL output pointer with zero capacity is the documented size query.
+    if output_capacity == 0 && output_address == 0 {
+        return Ok(required as u64);
+    }
+    if output_address == 0 {
+        context.set_last_error(ERROR_INVALID_PARAMETER);
+        return Ok(0);
+    }
+    if output_capacity < required {
+        context.set_last_error(ERROR_INSUFFICIENT_BUFFER);
+        return Ok(required as u64);
+    }
+
+    let mut output = Vec::with_capacity(required * 2);
+    for unit in value_units.iter().copied().chain(core::iter::once(0)) {
+        output.extend_from_slice(&unit.to_le_bytes());
+    }
+    if !context.write_guest_bytes(output_address, &output) {
+        context.set_last_error(ERROR_INVALID_PARAMETER);
+        return Ok(0);
+    }
+    Ok(value_units.len() as u64)
+}
+
+fn system_info_bytes() -> [u8; 48] {
+    let mut bytes = [0u8; 48];
+    bytes[0..2].copy_from_slice(&9u16.to_le_bytes()); // PROCESSOR_ARCHITECTURE_AMD64
+    bytes[2..4].copy_from_slice(&0u16.to_le_bytes());
+    bytes[4..8].copy_from_slice(&(GUEST_PAGE_SIZE as u32).to_le_bytes());
+    bytes[8..16].copy_from_slice(&0x0000_0000_0001_0000u64.to_le_bytes());
+    bytes[16..24].copy_from_slice(&0x0000_7FFF_FFFE_FFFFu64.to_le_bytes());
+    bytes[24..32].copy_from_slice(&1u64.to_le_bytes()); // one virtual processor
+    bytes[32..36].copy_from_slice(&1u32.to_le_bytes());
+    bytes[36..40].copy_from_slice(&8664u32.to_le_bytes()); // PROCESSOR_AMD_X8664
+    bytes[40..44].copy_from_slice(&0x1_0000u32.to_le_bytes()); // allocation granularity
+    bytes[44..46].copy_from_slice(&6u16.to_le_bytes());
+    bytes[46..48].copy_from_slice(&0u16.to_le_bytes());
+    bytes
+}
+
+fn api_get_system_info(context: &mut HleExecutionContext<'_>) -> Result<u64, CpuError> {
+    let output = context.argument(0).unwrap_or(0);
+    if output == 0 || !context.write_guest_bytes(output, &system_info_bytes()) {
+        context.set_last_error(87); // ERROR_INVALID_PARAMETER
+    }
+    Ok(0)
 }
 
 /// Minimal, deterministic kernel32 surface for a single virtual process and
 /// its initial thread. These APIs do not imply support for process creation,
 /// multi-threading, debugger services, or real host process handles.
-pub const fn kernel32_baseline_api_definitions() -> [HleApiDefinition; 9] {
+pub const fn kernel32_baseline_api_definitions() -> [HleApiDefinition; 17] {
     [
         HleApiDefinition {
             name: b"GetCurrentProcessId",
@@ -433,6 +730,46 @@ pub const fn kernel32_baseline_api_definitions() -> [HleApiDefinition; 9] {
             name: b"VirtualProtect",
             api_id: API_VIRTUAL_PROTECT,
             function: api_virtual_protect,
+        },
+        HleApiDefinition {
+            name: b"GetSystemInfo",
+            api_id: API_GET_SYSTEM_INFO,
+            function: api_get_system_info,
+        },
+        HleApiDefinition {
+            name: b"GetNativeSystemInfo",
+            api_id: API_GET_NATIVE_SYSTEM_INFO,
+            function: api_get_system_info,
+        },
+        HleApiDefinition {
+            name: b"GetLastError",
+            api_id: API_GET_LAST_ERROR,
+            function: api_get_last_error,
+        },
+        HleApiDefinition {
+            name: b"SetLastError",
+            api_id: API_SET_LAST_ERROR,
+            function: api_set_last_error,
+        },
+        HleApiDefinition {
+            name: b"GetCommandLineW",
+            api_id: API_GET_COMMAND_LINE_W,
+            function: api_get_command_line_w,
+        },
+        HleApiDefinition {
+            name: b"GetEnvironmentStringsW",
+            api_id: API_GET_ENVIRONMENT_STRINGS_W,
+            function: api_get_environment_strings_w,
+        },
+        HleApiDefinition {
+            name: b"FreeEnvironmentStringsW",
+            api_id: API_FREE_ENVIRONMENT_STRINGS_W,
+            function: api_free_environment_strings_w,
+        },
+        HleApiDefinition {
+            name: b"GetEnvironmentVariableW",
+            api_id: API_GET_ENVIRONMENT_VARIABLE_W,
+            function: api_get_environment_variable_w,
         },
     ]
 }
@@ -693,6 +1030,14 @@ mod tests {
             b"VirtualAlloc".as_slice(),
             b"VirtualFree".as_slice(),
             b"VirtualProtect".as_slice(),
+            b"GetSystemInfo".as_slice(),
+            b"GetNativeSystemInfo".as_slice(),
+            b"GetLastError".as_slice(),
+            b"SetLastError".as_slice(),
+            b"GetCommandLineW".as_slice(),
+            b"GetEnvironmentStringsW".as_slice(),
+            b"FreeEnvironmentStringsW".as_slice(),
+            b"GetEnvironmentVariableW".as_slice(),
         ]);
         assert_eq!(definitions.map(|definition| definition.api_id), [
             API_GET_CURRENT_PROCESS_ID,
@@ -704,6 +1049,14 @@ mod tests {
             API_VIRTUAL_ALLOC,
             API_VIRTUAL_FREE,
             API_VIRTUAL_PROTECT,
+            API_GET_SYSTEM_INFO,
+            API_GET_NATIVE_SYSTEM_INFO,
+            API_GET_LAST_ERROR,
+            API_SET_LAST_ERROR,
+            API_GET_COMMAND_LINE_W,
+            API_GET_ENVIRONMENT_STRINGS_W,
+            API_FREE_ENVIRONMENT_STRINGS_W,
+            API_GET_ENVIRONMENT_VARIABLE_W,
         ]);
     }
 
@@ -719,8 +1072,13 @@ mod tests {
             memory_budget: &budget,
             virtual_memory: &mut virtual_memory,
         };
-        let values = definitions.map(|definition| (definition.function)(&mut context).unwrap());
-        assert_eq!(values, [1, 1, u64::MAX, u64::MAX - 1, 0, 0, 0, 0, 0]);
+        let values = definitions[..13].iter()
+            .map(|definition| (definition.function)(&mut context))
+            .collect::<Result<Vec<_>, _>>()
+            .unwrap();
+        assert_eq!(values, vec![
+            1, 1, u64::MAX, u64::MAX - 1, 0, 0, 0, 0, 0, 0, 0, 87, 0,
+        ]);
     }
 
     #[test]
@@ -841,6 +1199,256 @@ mod tests {
             };
             assert_eq!(api_virtual_free(&mut context).unwrap(), 0);
         }
+    }
+
+    #[test]
+    fn get_and_set_last_error_share_virtual_process_state() {
+        let mut state = CpuState::try_new().unwrap();
+        let budget = MemoryBudget::new(64 * 1024);
+        let mut virtual_memory = HleVirtualMemory::new();
+
+        state.prepare_windows_x64_call(0x1000, 0x2000, &[0x1234_5678]).unwrap();
+        {
+            let mut context = HleExecutionContext {
+                cpu: &mut state,
+                memory_budget: &budget,
+                virtual_memory: &mut virtual_memory,
+            };
+            assert_eq!(api_set_last_error(&mut context).unwrap(), 0);
+        }
+        state.prepare_windows_x64_call(0x1000, 0x2000, &[]).unwrap();
+        {
+            let mut context = HleExecutionContext {
+                cpu: &mut state,
+                memory_budget: &budget,
+                virtual_memory: &mut virtual_memory,
+            };
+            assert_eq!(api_get_last_error(&mut context).unwrap(), 0x1234_5678);
+        }
+    }
+
+    #[test]
+    fn get_system_info_writes_stable_windows_x64_structure() {
+        let mut state = CpuState::try_new().unwrap();
+        let budget = MemoryBudget::new(64 * 1024);
+        let mut virtual_memory = HleVirtualMemory::new();
+        state.prepare_windows_x64_call(0x1000, 0x2000, &[0x2000]).unwrap();
+        {
+            let mut context = HleExecutionContext {
+                cpu: &mut state,
+                memory_budget: &budget,
+                virtual_memory: &mut virtual_memory,
+            };
+            assert_eq!(api_get_system_info(&mut context).unwrap(), 0);
+            assert_eq!(context.last_error(), 0);
+        }
+
+        let mut bytes = [0u8; 48];
+        assert!(state.read_memory(0x2000, &mut bytes));
+        assert_eq!(u16::from_le_bytes(bytes[0..2].try_into().unwrap()), 9);
+        assert_eq!(u32::from_le_bytes(bytes[4..8].try_into().unwrap()), 4096);
+        assert_eq!(
+            u64::from_le_bytes(bytes[8..16].try_into().unwrap()),
+            0x1_0000,
+        );
+        assert_eq!(
+            u64::from_le_bytes(bytes[16..24].try_into().unwrap()),
+            0x0000_7FFF_FFFE_FFFF,
+        );
+        assert_eq!(u64::from_le_bytes(bytes[24..32].try_into().unwrap()), 1);
+        assert_eq!(u32::from_le_bytes(bytes[32..36].try_into().unwrap()), 1);
+        assert_eq!(u32::from_le_bytes(bytes[36..40].try_into().unwrap()), 8664);
+        assert_eq!(u32::from_le_bytes(bytes[40..44].try_into().unwrap()), 65536);
+    }
+
+    #[test]
+    fn invalid_system_info_pointer_sets_last_error() {
+        let mut state = CpuState::try_new().unwrap();
+        let budget = MemoryBudget::new(64 * 1024);
+        let mut virtual_memory = HleVirtualMemory::new();
+        state.prepare_windows_x64_call(0x1000, 0x2000, &[0]).unwrap();
+        let mut context = HleExecutionContext {
+            cpu: &mut state,
+            memory_budget: &budget,
+            virtual_memory: &mut virtual_memory,
+        };
+        assert_eq!(api_get_system_info(&mut context).unwrap(), 0);
+        assert_eq!(context.last_error(), 87);
+    }
+
+
+    fn write_test_utf16(state: &mut CpuState, address: u64, value: &str) {
+        let bytes = utf16_z_bytes(value.encode_utf16());
+        assert!(state.write_memory(address, &bytes));
+    }
+
+    fn read_test_utf16(state: &CpuState, address: u64, max_units: usize) -> String {
+        let mut units = Vec::new();
+        for index in 0..max_units {
+            let mut pair = [0u8; 2];
+            assert!(state.read_memory(address + (index * 2) as u64, &mut pair));
+            let unit = u16::from_le_bytes(pair);
+            if unit == 0 { return String::from_utf16(&units).unwrap(); }
+            units.push(unit);
+        }
+        panic!("unterminated test UTF-16 string");
+    }
+
+    fn read_test_utf16_block(state: &CpuState, address: u64, max_units: usize) -> String {
+        let mut units = Vec::new();
+        let mut previous_was_nul = false;
+        for index in 0..max_units {
+            let mut pair = [0u8; 2];
+            assert!(state.read_memory(address + (index * 2) as u64, &mut pair));
+            let unit = u16::from_le_bytes(pair);
+            if unit == 0 && previous_was_nul {
+                break;
+            }
+            units.push(unit);
+            previous_was_nul = unit == 0;
+        }
+        String::from_utf16(&units).unwrap()
+    }
+
+    #[test]
+    fn get_command_line_w_returns_a_stable_guest_pointer_owned_by_the_process() {
+        let mut state = CpuState::try_new().unwrap();
+        let budget = MemoryBudget::new(128 * 1024);
+        let mut virtual_memory = HleVirtualMemory::new();
+
+        state.prepare_windows_x64_call(0x1000, 0x2000, &[]).unwrap();
+        let first = {
+            let mut context = HleExecutionContext {
+                cpu: &mut state, memory_budget: &budget, virtual_memory: &mut virtual_memory,
+            };
+            api_get_command_line_w(&mut context).unwrap()
+        };
+        state.prepare_windows_x64_call(0x1000, 0x2000, &[]).unwrap();
+        let second = {
+            let mut context = HleExecutionContext {
+                cpu: &mut state, memory_budget: &budget, virtual_memory: &mut virtual_memory,
+            };
+            api_get_command_line_w(&mut context).unwrap()
+        };
+
+        assert_ne!(first, 0);
+        assert_eq!(first, second);
+        assert_eq!(read_test_utf16(&state, first, 128), DEFAULT_VIRTUAL_COMMAND_LINE);
+        state.prepare_windows_x64_call(0x1000, 0x2000, &[first, 0, 0x8000]).unwrap();
+        {
+            let mut context = HleExecutionContext {
+                cpu: &mut state, memory_budget: &budget, virtual_memory: &mut virtual_memory,
+            };
+            assert_eq!(api_virtual_free(&mut context).unwrap(), 0,
+                "VirtualFree must not release process-owned command-line storage");
+        }
+        assert_eq!(virtual_memory.allocation_count(), 1);
+    }
+
+    #[test]
+    fn environment_strings_block_is_double_nul_terminated_and_freeable() {
+        let mut state = CpuState::try_new().unwrap();
+        let budget = MemoryBudget::new(128 * 1024);
+        let mut virtual_memory = HleVirtualMemory::new();
+
+        state.prepare_windows_x64_call(0x1000, 0x2000, &[]).unwrap();
+        let address = {
+            let mut context = HleExecutionContext {
+                cpu: &mut state, memory_budget: &budget, virtual_memory: &mut virtual_memory,
+            };
+            api_get_environment_strings_w(&mut context).unwrap()
+        };
+        assert_ne!(address, 0);
+        let content = read_test_utf16_block(&state, address, 512);
+        assert!(content.contains("COMSPEC=C:\\Windows\\System32\\cmd.exe"));
+        assert!(content.contains("PATH=C:\\Windows\\System32"));
+        assert!(virtual_memory.environment_string_blocks.contains(&address));
+
+        let mut last_unit = [0u8; 2];
+        assert!(state.read_memory(address + build_environment_block().len() as u64 - 2, &mut last_unit));
+        assert_eq!(u16::from_le_bytes(last_unit), 0);
+
+        state.prepare_windows_x64_call(0x1000, 0x2000, &[address]).unwrap();
+        {
+            let mut context = HleExecutionContext {
+                cpu: &mut state, memory_budget: &budget, virtual_memory: &mut virtual_memory,
+            };
+            assert_eq!(api_free_environment_strings_w(&mut context).unwrap(), 1);
+        }
+        assert_eq!(virtual_memory.environment_string_blocks.len(), 0);
+        assert_eq!(virtual_memory.allocation_count(), 0);
+        assert_eq!(budget.used_bytes(), 0);
+    }
+
+    #[test]
+    fn get_environment_variable_w_supports_case_insensitive_size_query_and_copy() {
+        let mut state = CpuState::try_new().unwrap();
+        let budget = MemoryBudget::new(128 * 1024);
+        let mut virtual_memory = HleVirtualMemory::new();
+        write_test_utf16(&mut state, 0x1000, "systemroot");
+
+        state.prepare_windows_x64_call(0x1000, 0x2000, &[0x1000, 0, 0]).unwrap();
+        let required = {
+            let mut context = HleExecutionContext {
+                cpu: &mut state, memory_budget: &budget, virtual_memory: &mut virtual_memory,
+            };
+            api_get_environment_variable_w(&mut context).unwrap()
+        };
+        assert_eq!(required, "C:\\Windows".encode_utf16().count() as u64 + 1);
+
+        state.prepare_windows_x64_call(0x1000, 0x2000, &[0x1000, 0x1100, required]).unwrap();
+        let written = {
+            let mut context = HleExecutionContext {
+                cpu: &mut state, memory_budget: &budget, virtual_memory: &mut virtual_memory,
+            };
+            api_get_environment_variable_w(&mut context).unwrap()
+        };
+        assert_eq!(written, required - 1);
+        assert_eq!(read_test_utf16(&state, 0x1100, 64), "C:\\Windows");
+        assert_eq!(virtual_memory.last_error(), 0);
+    }
+
+    #[test]
+    fn get_environment_variable_w_reports_required_size_and_missing_variables() {
+        let mut state = CpuState::try_new().unwrap();
+        let budget = MemoryBudget::new(128 * 1024);
+        let mut virtual_memory = HleVirtualMemory::new();
+        write_test_utf16(&mut state, 0x1000, "PATH");
+
+        state.prepare_windows_x64_call(0x1000, 0x2000, &[0x1000, 0x1100, 2]).unwrap();
+        let required = {
+            let mut context = HleExecutionContext {
+                cpu: &mut state, memory_budget: &budget, virtual_memory: &mut virtual_memory,
+            };
+            api_get_environment_variable_w(&mut context).unwrap()
+        };
+        assert_eq!(required, "C:\\Windows\\System32".encode_utf16().count() as u64 + 1);
+        assert_eq!(virtual_memory.last_error(), ERROR_INSUFFICIENT_BUFFER);
+
+        write_test_utf16(&mut state, 0x1000, "DOES_NOT_EXIST");
+        state.prepare_windows_x64_call(0x1000, 0x2000, &[0x1000, 0, 0]).unwrap();
+        let missing = {
+            let mut context = HleExecutionContext {
+                cpu: &mut state, memory_budget: &budget, virtual_memory: &mut virtual_memory,
+            };
+            api_get_environment_variable_w(&mut context).unwrap()
+        };
+        assert_eq!(missing, 0);
+        assert_eq!(virtual_memory.last_error(), ERROR_ENVVAR_NOT_FOUND);
+    }
+
+    #[test]
+    fn free_environment_strings_rejects_unknown_or_double_freed_pointers() {
+        let mut state = CpuState::try_new().unwrap();
+        let budget = MemoryBudget::new(128 * 1024);
+        let mut virtual_memory = HleVirtualMemory::new();
+
+        state.prepare_windows_x64_call(0x1000, 0x2000, &[0xDEAD]).unwrap();
+        let mut context = HleExecutionContext {
+            cpu: &mut state, memory_budget: &budget, virtual_memory: &mut virtual_memory,
+        };
+        assert_eq!(api_free_environment_strings_w(&mut context).unwrap(), 0);
+        assert_eq!(context.last_error(), ERROR_INVALID_PARAMETER);
     }
 
     #[test]

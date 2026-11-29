@@ -1908,10 +1908,10 @@ mod tests {
             resource_cache_bytes: 0x100,
         });
         runtime.bootstrap().unwrap();
-        assert_eq!(runtime.install_kernel32_baseline_hle().unwrap(), 9);
-        assert_eq!(runtime.hle_registry().len(), 9);
-        assert_eq!(runtime.hle_shims().len(), 9);
-        assert_eq!(runtime.hle_functions().len(), 9);
+        assert_eq!(runtime.install_kernel32_baseline_hle().unwrap(), 17);
+        assert_eq!(runtime.hle_registry().len(), 17);
+        assert_eq!(runtime.hle_shims().len(), 17);
+        assert_eq!(runtime.hle_functions().len(), 17);
 
         runtime.mark_graphics_ready().unwrap();
         runtime.start().unwrap();
@@ -1936,6 +1936,49 @@ mod tests {
         assert!(runtime.hle_registry().is_empty());
         assert!(runtime.hle_shims().is_empty());
         assert!(runtime.hle_functions().is_empty());
+    }
+
+    #[test]
+    fn runtime_executes_get_command_line_w_through_pe_import_and_returns_guest_storage() {
+        // Self-authored PE entry point: call [IAT:GetCommandLineW] ; ret.
+        let mut bytes = pe32_plus_writable_import_fixture();
+        bytes[0x200..0x207].copy_from_slice(&[
+            0xFF, 0x15, 0x9A, 0x10, 0x00, 0x00, 0xC3,
+        ]);
+        bytes[0x488..0x490].fill(0);
+        bytes[0x502..0x512].copy_from_slice(b"GetCommandLineW\0");
+
+        let mut runtime = Runtime::new(RuntimeConfig {
+            memory_budget_bytes: 4 * 1024 * 1024,
+            resource_cache_bytes: 0x100,
+        });
+        runtime.bootstrap().unwrap();
+        assert_eq!(runtime.install_kernel32_baseline_hle().unwrap(), 17);
+        runtime.mark_graphics_ready().unwrap();
+        runtime.start().unwrap();
+
+        let report = runtime.load_and_execute_pe32_plus(&bytes, 16).unwrap();
+        assert_eq!(report.rax, 0x2_0000_0000);
+        assert_eq!(report.final_instruction_pointer, 0x1_4000_1007);
+        assert_eq!(runtime.hle_virtual_memory.allocation_count(), 1);
+        assert_eq!(runtime.hle_virtual_memory.allocated_bytes(), 0x1000);
+
+        let memory = runtime.guest_memory().unwrap();
+        let mut raw = [0u8; 64];
+        memory.read(report.rax, &mut raw).unwrap();
+        let units = raw.chunks_exact(2)
+            .map(|pair| u16::from_le_bytes([pair[0], pair[1]]))
+            .take_while(|unit| *unit != 0)
+            .collect::<Vec<_>>();
+        assert_eq!(String::from_utf16(&units).unwrap(), "C:\\IXR\\Game.exe");
+
+        let mut iat_entry = [0u8; 8];
+        memory.read(0x1_4000_20A0, &mut iat_entry).unwrap();
+        assert_eq!(u64::from_le_bytes(iat_entry), 0x6000_00E0);
+
+        runtime.stop().unwrap();
+        assert_eq!(runtime.hle_virtual_memory.allocation_count(), 0);
+        assert!(runtime.guest_memory().is_none());
     }
 
     #[test]
@@ -1984,7 +2027,7 @@ mod tests {
             resource_cache_bytes: 0x100,
         });
         runtime.bootstrap().unwrap();
-        assert_eq!(runtime.install_kernel32_baseline_hle().unwrap(), 9);
+        assert_eq!(runtime.install_kernel32_baseline_hle().unwrap(), 17);
         runtime.mark_graphics_ready().unwrap();
         runtime.start().unwrap();
 

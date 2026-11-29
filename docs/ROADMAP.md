@@ -130,6 +130,11 @@
 - [x] Verify Phase 10.7 loader-level IAT resolution with CI Run #522: Rust host tests, iOS ARM64 and simulator builds, SwiftUI Metal Probe builds, and unsigned device IPA packaging all passed.
 - [x] Add a Runtime-owned, bounded HLE import metadata registry (DLL normalization, named and ordinal keys, duplicate/capacity checks). This records API IDs only; it does not execute host APIs or install guest shims.
 - [ ] Expose controlled HLE registration through the iOS C ABI and integrate the registry with PE import resolution.
+- [x] Install a deterministic 17-entry kernel32 baseline with executable guest shims and host handlers for process/thread identity, virtual memory, system information, last-error state, and a narrow process-parameter API subset.
+- [x] Implement guest-owned UTF-16 command-line storage through GetCommandLineW and bounded environment-block ownership through GetEnvironmentStringsW / FreeEnvironmentStringsW.
+- [x] Implement case-insensitive GetEnvironmentVariableW lookup, size queries, UTF-16 output, and Win32 error reporting for insufficient buffers and missing variables; validate buffer ownership and freeing with synthetic guest-memory tests.
+- [ ] Implement configurable process startup parameters, PEB/TEB structures, loader data, TLS, and module enumeration; the current environment is fixed and does not emulate PEB/TEB.
+- [ ] Expand kernel32/ntdll file, synchronization, heap, exception, and loader APIs based on verified target import traces.
 - [ ] Implement actual Windows API behavior behind HLE shims and connect x86-64 CALL dispatch to those shims. IAT address patching alone is not API emulation.
 - [ ] Add import forwarding, delay-load import handling, TLS callbacks, and process-startup ordering only as required by verified target binaries.
 - [ ] Run the updated IPA on a physical iPhone and validate guest import-call behavior; no GTA VI execution claim is made.
