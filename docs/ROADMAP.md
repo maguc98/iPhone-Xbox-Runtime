@@ -109,6 +109,13 @@
 - [x] Attach the Metal backend lifetime to the persistent Runtime handle and share its MemoryBudget.
 - [ ] Add recoverable initialization errors, structured logs and diagnostics.
 
+## Phase 10 — x86-64 Execution and ABI Foundation
+- [x] Connect a self-authored x86-64 program resource through Runtime and the C ABI into the bounded Rust interpreter; verify RAX/RIP/byte count and release the runtime budget on stop.
+- [x] Add a bounded Windows x64 integer-call entry frame: RCX/RDX/R8/R9, 32-byte shadow space, fifth-and-later stack arguments, callee-entry RSP alignment, and guest return address; validate with a seven-argument synthetic function.
+- [ ] Replace the interpreter's fixed 64 KiB byte vector with a shared-budget guest address space integrated with ixr-memory.
+- [ ] Add PE image mapping, relocations/import resolution, and the minimum Windows API compatibility needed by the target engine.
+- [ ] Extend ABI coverage to floating-point/vector arguments, aggregate classification, unwind metadata, and exceptions before claiming broader Windows x64 ABI compatibility.
+
 ## Phase 9 — RPF9 Header Inspection Bridge (Synthetic Probe)
 - [x] Expose the conservative 64-byte RPF9 header recognizer through the iOS C ABI.
 - [x] Copy the validated raw header to a caller-provided fixed-size buffer; report raw bytes only, without guessed field names.
