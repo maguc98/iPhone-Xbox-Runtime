@@ -1670,6 +1670,15 @@ mod tests {
             assert_eq!(api_get_module_handle_w(&mut context).unwrap(), KERNEL32_VIRTUAL_MODULE_HANDLE);
         }
 
+        write_test_utf16(&mut state, 0x1000, "Game.exe");
+        state.prepare_windows_x64_call(0x1000, 0x2000, &[0x1000]).unwrap();
+        {
+            let mut context = HleExecutionContext {
+                cpu: &mut state, memory_budget: &budget, virtual_memory: &mut virtual_memory,
+            };
+            assert_eq!(api_get_module_handle_w(&mut context).unwrap(), 0x1_4000_0000);
+        }
+
         write_test_utf16(&mut state, 0x1000, "unknown.dll");
         state.prepare_windows_x64_call(0x1000, 0x2000, &[0x1000]).unwrap();
         {
@@ -1691,6 +1700,19 @@ mod tests {
         state.prepare_windows_x64_call(
             0x1000, 0x2000,
             &[0x1_4000_0000, 0x1000, 128],
+        ).unwrap();
+        {
+            let mut context = HleExecutionContext {
+                cpu: &mut state, memory_budget: &budget, virtual_memory: &mut virtual_memory,
+            };
+            let written = api_get_module_file_name_w(&mut context).unwrap();
+            assert_eq!(written, DEFAULT_VIRTUAL_IMAGE_PATH.encode_utf16().count() as u64);
+        }
+        assert_eq!(read_test_utf16(&state, 0x1000, 128), DEFAULT_VIRTUAL_IMAGE_PATH);
+
+        state.prepare_windows_x64_call(
+            0x1000, 0x2000,
+            &[0, 0x1000, 128],
         ).unwrap();
         {
             let mut context = HleExecutionContext {
@@ -1748,142 +1770,6 @@ mod tests {
         }
 
         assert!(state.write_memory(0x10000, b"MissingExport\0"));
-        state.prepare_windows_x64_call(
-            0x1000, 0x2000,
-            &[KERNEL32_VIRTUAL_MODULE_HANDLE, 0x10000],
-        ).unwrap();
-        {
-            let mut context = HleExecutionContext {
-                cpu: &mut state, memory_budget: &budget, virtual_memory: &mut virtual_memory,
-            };
-            assert_eq!(api_get_proc_address(&mut context).unwrap(), 0);
-            assert_eq!(context.last_error(), ERROR_PROC_NOT_FOUND);
-        }
-
-        state.prepare_windows_x64_call(
-            0x1000, 0x2000,
-            &[KERNEL32_VIRTUAL_MODULE_HANDLE, 7],
-        ).unwrap();
-        {
-            let mut context = HleExecutionContext {
-                cpu: &mut state, memory_budget: &budget, virtual_memory: &mut virtual_memory,
-            };
-            assert_eq!(api_get_proc_address(&mut context).unwrap(), 0);
-            assert_eq!(context.last_error(), ERROR_PROC_NOT_FOUND);
-        }
-    }
-
-    #[test]
-    fn get_module_handle_w_resolves_virtual_kernel32_and_main_image() {
-        let mut state = CpuState::try_new().unwrap();
-        let budget = MemoryBudget::new(64 * 1024);
-        let mut virtual_memory = HleVirtualMemory::new();
-        virtual_memory.set_main_module_base(0x1_4000_0000);
-
-        state.prepare_windows_x64_call(0x1000, 0x2000, &[0]).unwrap();
-        {
-            let mut context = HleExecutionContext {
-                cpu: &mut state, memory_budget: &budget, virtual_memory: &mut virtual_memory,
-            };
-            assert_eq!(api_get_module_handle_w(&mut context).unwrap(), 0x1_4000_0000);
-        }
-
-        write_test_utf16(&mut state, 0x1000, "KERNEL32.DLL");
-        state.prepare_windows_x64_call(0x1000, 0x2000, &[0x1000]).unwrap();
-        {
-            let mut context = HleExecutionContext {
-                cpu: &mut state, memory_budget: &budget, virtual_memory: &mut virtual_memory,
-            };
-            assert_eq!(api_get_module_handle_w(&mut context).unwrap(), KERNEL32_VIRTUAL_MODULE_HANDLE);
-        }
-
-        write_test_utf16(&mut state, 0x1000, "Game.exe");
-        state.prepare_windows_x64_call(0x1000, 0x2000, &[0x1000]).unwrap();
-        {
-            let mut context = HleExecutionContext {
-                cpu: &mut state, memory_budget: &budget, virtual_memory: &mut virtual_memory,
-            };
-            assert_eq!(api_get_module_handle_w(&mut context).unwrap(), 0x1_4000_0000);
-        }
-
-        write_test_utf16(&mut state, 0x1000, "unknown.dll");
-        state.prepare_windows_x64_call(0x1000, 0x2000, &[0x1000]).unwrap();
-        {
-            let mut context = HleExecutionContext {
-                cpu: &mut state, memory_budget: &budget, virtual_memory: &mut virtual_memory,
-            };
-            assert_eq!(api_get_module_handle_w(&mut context).unwrap(), 0);
-            assert_eq!(context.last_error(), ERROR_MOD_NOT_FOUND);
-        }
-    }
-
-    #[test]
-    fn get_module_file_name_w_returns_virtual_paths_and_reports_truncation() {
-        let mut state = CpuState::try_new().unwrap();
-        let budget = MemoryBudget::new(64 * 1024);
-        let mut virtual_memory = HleVirtualMemory::new();
-        virtual_memory.set_main_module_base(0x1_4000_0000);
-
-        state.prepare_windows_x64_call(
-            0x1000, 0x2000,
-            &[0x1_4000_0000, 0x1000, 128],
-        ).unwrap();
-        {
-            let mut context = HleExecutionContext {
-                cpu: &mut state, memory_budget: &budget, virtual_memory: &mut virtual_memory,
-            };
-            let written = api_get_module_file_name_w(&mut context).unwrap();
-            assert_eq!(written, DEFAULT_VIRTUAL_IMAGE_PATH.encode_utf16().count() as u64);
-        }
-        assert_eq!(read_test_utf16(&state, 0x1000, 128), DEFAULT_VIRTUAL_IMAGE_PATH);
-
-        state.prepare_windows_x64_call(
-            0x1000, 0x2000,
-            &[KERNEL32_VIRTUAL_MODULE_HANDLE, 0x1000, 128],
-        ).unwrap();
-        {
-            let mut context = HleExecutionContext {
-                cpu: &mut state, memory_budget: &budget, virtual_memory: &mut virtual_memory,
-            };
-            let written = api_get_module_file_name_w(&mut context).unwrap();
-            assert_eq!(written, DEFAULT_VIRTUAL_KERNEL32_PATH.encode_utf16().count() as u64);
-        }
-        assert_eq!(read_test_utf16(&state, 0x1000, 128), DEFAULT_VIRTUAL_KERNEL32_PATH);
-
-        state.prepare_windows_x64_call(
-            0x1000, 0x2000,
-            &[0x1_4000_0000, 0x1000, 4],
-        ).unwrap();
-        {
-            let mut context = HleExecutionContext {
-                cpu: &mut state, memory_budget: &budget, virtual_memory: &mut virtual_memory,
-            };
-            assert_eq!(api_get_module_file_name_w(&mut context).unwrap(), 4);
-            assert_eq!(context.last_error(), ERROR_INSUFFICIENT_BUFFER);
-        }
-        assert_eq!(read_test_utf16(&state, 0x1000, 4), "C:\\");
-    }
-
-    #[test]
-    fn get_proc_address_resolves_registered_name_and_rejects_missing_or_ordinal_exports() {
-        let mut state = CpuState::try_new().unwrap();
-        let budget = MemoryBudget::new(64 * 1024);
-        let mut virtual_memory = HleVirtualMemory::new();
-        virtual_memory.register_kernel32_export(b"GetCommandLineW", 0x6000_00E0);
-        assert!(state.write_memory(0x10000, b"GetCommandLineW\\0"));
-
-        state.prepare_windows_x64_call(
-            0x1000, 0x2000,
-            &[KERNEL32_VIRTUAL_MODULE_HANDLE, 0x10000],
-        ).unwrap();
-        {
-            let mut context = HleExecutionContext {
-                cpu: &mut state, memory_budget: &budget, virtual_memory: &mut virtual_memory,
-            };
-            assert_eq!(api_get_proc_address(&mut context).unwrap(), 0x6000_00E0);
-        }
-
-        assert!(state.write_memory(0x10000, b"MissingExport\\0"));
         state.prepare_windows_x64_call(
             0x1000, 0x2000,
             &[KERNEL32_VIRTUAL_MODULE_HANDLE, 0x10000],
