@@ -30,7 +30,6 @@ impl GuestPageProtection {
     pub const EXECUTE: Self = Self(0b100);
     pub const READ_WRITE: Self = Self(0b011);
     pub const READ_EXECUTE: Self = Self(0b101);
-    pub const READ_WRITE_EXECUTE: Self = Self(0b111);
 
     pub const fn union(self, other: Self) -> Self {
         Self(self.0 | other.0)
@@ -87,6 +86,7 @@ pub enum GuestMemoryError {
     RegionOverlap { address: u64, size: usize },
     UnalignedProtectionBase { base: u64 },
     ProtectionViolation { address: u64, length: usize, access: GuestMemoryAccess },
+    WritableExecutableProtection { address: u64, length: usize },
     AllocationFailed { bytes: usize },
     Budget(ReserveError),
 }
@@ -106,6 +106,9 @@ impl fmt::Display for GuestMemoryError {
             }
             Self::ProtectionViolation { address, length, access } => {
                 write!(f, "guest memory {access:?} access {address:#x}+{length} violates page protection")
+            }
+            Self::WritableExecutableProtection { address, length } => {
+                write!(f, "guest memory protection {address:#x}+{length} would create a writable executable page")
             }
             Self::AllocationFailed { bytes } => {
                 write!(f, "could not allocate {bytes} bytes for guest memory")
@@ -227,7 +230,8 @@ impl GuestMemory {
     pub fn try_new(budget: &MemoryBudget, base_address: u64, size: usize) -> Result<Self, GuestMemoryError> {
         let size_u64 = u64::try_from(size).map_err(|_| GuestMemoryError::AddressOverflow)?;
         base_address.checked_add(size_u64).ok_or(GuestMemoryError::AddressOverflow)?;
-        let page_count = size / GUEST_PAGE_SIZE + usize::from(size % GUEST_PAGE_SIZE != 0);
+        let page_count = size / GUEST_PAGE_SIZE
+            + if size % GUEST_PAGE_SIZE == 0 { 0 } else { 1 };
         let metadata_bytes = page_count
             .checked_mul(std::mem::size_of::<GuestPageProtection>())
             .ok_or(GuestMemoryError::AddressOverflow)?;
@@ -321,6 +325,11 @@ impl GuestMemory {
         protection: GuestPageProtection,
         merge: bool,
     ) -> Result<(), GuestMemoryError> {
+        if protection.allows(GuestMemoryAccess::Write)
+            && protection.allows(GuestMemoryAccess::Execute)
+        {
+            return Err(GuestMemoryError::WritableExecutableProtection { address, length });
+        }
         if self.base_address % GUEST_PAGE_SIZE as u64 != 0 {
             return Err(GuestMemoryError::UnalignedProtectionBase { base: self.base_address });
         }
@@ -330,6 +339,21 @@ impl GuestMemory {
         }
         let first_page = range.start / GUEST_PAGE_SIZE;
         let last_page = (range.end - 1) / GUEST_PAGE_SIZE;
+
+        // Validate the full range before changing any page, so a conflict
+        // cannot leave a partially updated protection map.
+        if merge {
+            for page in first_page..=last_page {
+                let current = *self.page_protections.get(page)
+                    .ok_or(GuestMemoryError::AddressOverflow)?;
+                let combined = current.union(protection);
+                if combined.allows(GuestMemoryAccess::Write)
+                    && combined.allows(GuestMemoryAccess::Execute)
+                {
+                    return Err(GuestMemoryError::WritableExecutableProtection { address, length });
+                }
+            }
+        }
         for page in first_page..=last_page {
             let slot = self.page_protections.get_mut(page)
                 .ok_or(GuestMemoryError::AddressOverflow)?;
@@ -587,11 +611,17 @@ mod guest_memory_tests {
         memory.write(0x1_0000, b"code").unwrap();
         memory.protect_range(0x1_0000, 0x2000, GuestPageProtection::NONE).unwrap();
         memory.grant_range(0x1_0000, 0x1000, GuestPageProtection::READ_EXECUTE).unwrap();
-        memory.grant_range(0x1_0000, 1, GuestPageProtection::WRITE).unwrap();
 
         assert!(memory.check_access(0x1_0000, 4, GuestMemoryAccess::Read).is_ok());
-        assert!(memory.check_access(0x1_0000, 4, GuestMemoryAccess::Write).is_ok());
         assert!(memory.check_access(0x1_0000, 4, GuestMemoryAccess::Execute).is_ok());
+        assert!(matches!(
+            memory.grant_range(0x1_0000, 1, GuestPageProtection::WRITE),
+            Err(GuestMemoryError::WritableExecutableProtection { .. })
+        ));
+        assert!(matches!(
+            memory.check_access(0x1_0000, 4, GuestMemoryAccess::Write),
+            Err(GuestMemoryError::ProtectionViolation { .. })
+        ));
         assert!(matches!(
             memory.write(0x1_1000, b"no"),
             Err(GuestMemoryError::ProtectionViolation { access: GuestMemoryAccess::Write, .. })
@@ -605,7 +635,6 @@ mod guest_memory_tests {
             Err(GuestMemoryError::ProtectionViolation { access: GuestMemoryAccess::Execute, .. })
         ));
 
-        memory.protect_range(0x1_0000, 0x1000, GuestPageProtection::READ_EXECUTE).unwrap();
         assert!(matches!(
             memory.write(0x1_0000, b"deny"),
             Err(GuestMemoryError::ProtectionViolation { access: GuestMemoryAccess::Write, .. })
