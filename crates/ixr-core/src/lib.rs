@@ -1539,7 +1539,10 @@ mod tests {
 
         runtime.hle_registry_mut()
             .register_name(b"KERNEL32.dll", b"Sleep", hle::HleApiId(11)).unwrap();
+        runtime.hle_registry_mut()
+            .register_ordinal(b"KERNEL32.dll", 7, hle::HleApiId(12)).unwrap();
         runtime.register_hle_shim(hle::HleApiId(11), SHIM_ENTRY).unwrap();
+        runtime.register_hle_shim(hle::HleApiId(12), SHIM_ENTRY).unwrap();
         runtime.mark_graphics_ready().unwrap();
         runtime.start().unwrap();
 
@@ -1548,10 +1551,14 @@ mod tests {
         assert_eq!(report.entry_point, 0x1_4000_1000);
 
         let memory = runtime.guest_memory().unwrap();
-        let mut iat = [0u8; 8];
-        memory.read(0x1_4000_20A0, &mut iat).unwrap();
-        assert_eq!(u64::from_le_bytes(iat), SHIM_ENTRY);
+        let mut named_iat = [0u8; 8];
+        let mut ordinal_iat = [0u8; 8];
+        memory.read(0x1_4000_20A0, &mut named_iat).unwrap();
+        memory.read(0x1_4000_20A8, &mut ordinal_iat).unwrap();
+        assert_eq!(u64::from_le_bytes(named_iat), SHIM_ENTRY);
+        assert_eq!(u64::from_le_bytes(ordinal_iat), SHIM_ENTRY);
         assert_eq!(runtime.hle_shims().resolve(hle::HleApiId(11)), Some(SHIM_ENTRY));
+        assert_eq!(runtime.hle_shims().resolve(hle::HleApiId(12)), Some(SHIM_ENTRY));
     }
 
     #[test]
