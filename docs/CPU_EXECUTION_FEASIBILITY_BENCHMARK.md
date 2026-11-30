@@ -76,11 +76,11 @@ The branch now includes `crates/ixr-cpu/examples/cpu_bench.rs` with six determin
 | `sse2_pxor` | XMM register setup and PXOR | low 64 bits = `0xFFFFFFFFFFFFFFFF` | 2 |
 | `mixed_alu_branch_memory` | arithmetic, loop/branch, guest store/load | RDX = 10 | 14 |
 
-Every timed fixture checks its golden result before warm-up and timing. It then performs 100 warm-up invocations and five timed samples (default one second per sample; configurable from 1–10 seconds). The summary reports median, minimum and maximum guest instructions per second. A separate AVX VADDPS probe must return a structured `UnsupportedInstruction` error; it is a correctness/coverage probe and is not included in throughput.
+All six golden results and the unsupported-AVX error behavior are checked in a preflight before any timing starts. Each timed fixture also re-checks its own golden result, performs 100 warm-up invocations, then takes five timed samples (default one second per sample; configurable from 1–10 seconds). The summary reports median, minimum and maximum guest instructions per second. A separate AVX VADDPS probe must return a structured `UnsupportedInstruction` error; it is a correctness/coverage probe and is not included in throughput.
 
 **Measurement boundary:** each invocation creates a fresh bounded `CpuState`; the reported rate includes guest-state allocation/initialization as well as interpretation. It is an end-to-end invocation benchmark, not a steady-state interpreter-only rate. The output reports host OS/architecture, which must be accompanied by the physical device model, iOS build, battery, Low Power Mode, and thermal metadata in an actual A14 report.
 
-The harness is now a meaningful multi-path test candidate, but its source has not yet been compiled or run in this session. The six fixture checks, AVX error behavior, and the instruction counts still require automated build/test confirmation before the harness is treated as validated. No iPhone 12 mini/A14 throughput, memory, battery, or thermal measurements are claimed.
+A dedicated GitHub Actions workflow now runs package-scoped formatting, ixr-cpu unit tests, example compilation, and a one-second-per-sample execution smoke test. The workflow is configured in the branch, but no completed workflow result is visible yet. The harness is now a multi-path test candidate, but its source has not yet been compiled or run in a confirmed CI result. The six fixture checks, AVX error behavior, and the instruction counts still require automated build/test confirmation before the harness is treated as validated. No iPhone 12 mini/A14 throughput, memory, battery, or thermal measurements are claimed.
 
 ### Next steps
 
