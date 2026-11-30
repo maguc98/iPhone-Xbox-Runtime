@@ -1,0 +1,36 @@
+name: IXR CPU Benchmark Checks
+
+on:
+  push:
+    branches:
+      - "phase10.19/**"
+  pull_request:
+    branches:
+      - "main"
+      - "phase10.17/**"
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+jobs:
+  cpu-benchmark:
+    name: Format, test, and compile CPU benchmark
+    runs-on: ubuntu-latest
+    steps:
+      - name: Check out source
+        uses: actions/checkout@v4
+
+      - name: Install stable Rust
+        uses: dtolnay/rust-toolchain@stable
+        with:
+          components: rustfmt
+
+      - name: Check formatting
+        run: cargo fmt --all -- --check
+
+      - name: Run ixr-cpu unit tests
+        run: cargo test -p ixr-cpu
+
+      - name: Compile benchmark example
+        run: cargo check -p ixr-cpu --example cpu_bench
