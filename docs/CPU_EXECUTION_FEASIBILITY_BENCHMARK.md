@@ -63,8 +63,28 @@ Repository source and CI workflow can be audited and benchmark fixtures can be s
 
 Add a standalone benchmark harness/fixture generator to `ixr-cpu` with golden checksums and timing output, then expose a simple SwiftUI test screen or log export for device runs. Keep this separate from GTA VI files and do not call it game compatibility.
 
-## Runnable harness status (first increment)
+## Runnable harness status (multi-workload increment)
 
-The branch now includes `crates/ixr-cpu/examples/cpu_bench.rs`, a portable CLI harness for the first deterministic Integer ALU fixture. It performs a golden RAX correctness check before timing, warms up 10,000 executions, then runs for a configurable 1–120 second interval (default 5 seconds) and prints instruction throughput and checksum. The fixture is intentionally narrow and does **not** yet cover branches, guest memory, stack/call, SSE2, mixed workloads, unsupported-instruction probes, thermal sampling, or iOS result export. No compile/test or device run is claimed from this session.
+The branch now includes `crates/ixr-cpu/examples/cpu_bench.rs` with six deterministic workloads:
 
-Next: build/test the example in CI or a Rust environment, add the remaining fixtures, then expose the harness through the iOS app and capture A14 results.
+| Fixture | Coverage | Golden result | Guest instructions per invocation |
+|---|---|---:|---:|
+| `integer_alu` | MOV, ADD, IMUL, XOR | RAX = `0x7E` | 5 |
+| `branch_loop_64` | register loop and conditional branch | RAX = 64 | 195 |
+| `guest_memory` | bounded guest store/load and arithmetic | RCX = `0x12345679` | 5 |
+| `stack_call` | direct CALL/RET and virtual guest stack | RAX = 42 | 4 |
+| `sse2_pxor` | XMM register setup and PXOR | low 64 bits = `0xFFFFFFFFFFFFFFFF` | 2 |
+| `mixed_alu_branch_memory` | arithmetic, loop/branch, guest store/load | RDX = 10 | 14 |
+
+Every timed fixture checks its golden result before warm-up and timing. It then performs 100 warm-up invocations and five timed samples (default one second per sample; configurable from 1–10 seconds). The summary reports median, minimum and maximum guest instructions per second. A separate AVX VADDPS probe must return a structured `UnsupportedInstruction` error; it is a correctness/coverage probe and is not included in throughput.
+
+**Measurement boundary:** each invocation creates a fresh bounded `CpuState`; the reported rate includes guest-state allocation/initialization as well as interpretation. It is an end-to-end invocation benchmark, not a steady-state interpreter-only rate. The output reports host OS/architecture, which must be accompanied by the physical device model, iOS build, battery, Low Power Mode, and thermal metadata in an actual A14 report.
+
+The harness is now a meaningful multi-path test candidate, but its source has not yet been compiled or run in this session. The six fixture checks, AVX error behavior, and the instruction counts still require automated build/test confirmation before the harness is treated as validated. No iPhone 12 mini/A14 throughput, memory, battery, or thermal measurements are claimed.
+
+### Next steps
+
+1. Run `cargo fmt --check`, `cargo test -p ixr-cpu`, and `cargo check -p ixr-cpu --example cpu_bench` in a Rust CI environment.
+2. Fix any fixture or compile failures before collecting performance values.
+3. Add an iOS-facing execution/export path and record real device metadata and sustained thermal behavior on the iPhone 12 mini.
+4. Only then compare interpreter throughput and decide whether block translation work is justified.
