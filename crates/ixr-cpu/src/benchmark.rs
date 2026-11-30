@@ -11,7 +11,7 @@ use std::time::{Duration, Instant};
 
 use iced_x86::Register;
 
-use crate::{CpuError, CpuState, execute_x86_64};
+use crate::{CpuError, CpuState, execute_x86_64, execute_x86_64_in_place};
 
 const ALU_PROGRAM: &[u8] = &[
     0xB9, 0x00, 0x10, 0x00, 0x00, // mov ecx, 4096
@@ -137,6 +137,63 @@ fn run_mixed() -> Result<u64, String> {
         .ok_or_else(|| "RDX unavailable after mixed fixture".into())
 }
 
+// Reuse one guest state to isolate interpreter execution from per-invocation
+// state allocation. Each fixture resets only the architectural inputs it needs.
+fn run_alu_reused(state: &mut CpuState) -> Result<u64, String> {
+    state.rip = 0;
+    execute_x86_64_in_place(ALU_PROGRAM, state, 20_000)
+        .map_err(|error| format!("reused integer ALU fixture failed: {error}"))?;
+    Ok(state.rax())
+}
+
+fn run_branch_reused(state: &mut CpuState) -> Result<u64, String> {
+    state.rip = 0;
+    execute_x86_64_in_place(BRANCH_PROGRAM, state, 20_000)
+        .map_err(|error| format!("reused branch fixture failed: {error}"))?;
+    Ok(state.rax())
+}
+
+fn run_memory_reused(state: &mut CpuState) -> Result<u64, String> {
+    state.rip = 0;
+    execute_x86_64_in_place(MEMORY_PROGRAM, state, 25_000)
+        .map_err(|error| format!("reused guest-memory fixture failed: {error}"))?;
+    state.register(Register::RDX)
+        .ok_or_else(|| "RDX unavailable after reused memory fixture".into())
+}
+
+fn run_stack_call_reused(state: &mut CpuState) -> Result<u64, String> {
+    state.rip = 0;
+    state.set_register(Register::RAX, 0);
+    execute_x86_64_in_place(CALL_PROGRAM, state, 6_000)
+        .map_err(|error| format!("reused stack/call fixture failed: {error}"))?;
+    Ok(state.rax())
+}
+
+fn run_sse2_reused(state: &mut CpuState) -> Result<u64, String> {
+    state.rip = 0;
+    if !state.set_xmm_register(Register::XMM0, [0xAA; 16])
+        || !state.set_xmm_register(Register::XMM1, [0x55; 16])
+    {
+        return Err("reused SSE2 fixture could not initialize XMM registers".into());
+    }
+    execute_x86_64_in_place(SSE2_PROGRAM, state, 15_000)
+        .map_err(|error| format!("reused SSE2 fixture failed: {error}"))?;
+    let bytes = state.xmm_register(Register::XMM0)
+        .ok_or_else(|| "XMM0 unavailable after reused SSE2 fixture".to_string())?;
+    let lane: [u8; 8] = bytes[..8]
+        .try_into()
+        .map_err(|_| "invalid XMM lane width".to_string())?;
+    Ok(u64::from_le_bytes(lane))
+}
+
+fn run_mixed_reused(state: &mut CpuState) -> Result<u64, String> {
+    state.rip = 0;
+    execute_x86_64_in_place(MIXED_PROGRAM, state, 7_000)
+        .map_err(|error| format!("reused mixed fixture failed: {error}"))?;
+    state.register(Register::RDX)
+        .ok_or_else(|| "RDX unavailable after reused mixed fixture".into())
+}
+
 fn verify_unsupported_instruction() -> Result<(), String> {
     // VADDPS ymm0, ymm0, ymm1: AVX is intentionally outside this interpreter's
     // current subset and must produce a structured unsupported-instruction error.
@@ -173,6 +230,7 @@ fn benchmark<F>(
     guest_instructions_per_run: u64,
     expected: u64,
     sample_duration: Duration,
+    scope: &str,
     mut run_once: F,
 ) -> Result<(), String>
 where
@@ -210,7 +268,7 @@ where
 
         writeln!(
             output,
-            "sample fixture={name} index={sample} runs={runs} guest_instructions={guest_instructions} elapsed_seconds={:.4} guest_instructions_per_second={rate:.0} checksum={checksum:#018x}",
+            "sample scope={scope} fixture={name} index={sample} runs={runs} guest_instructions={guest_instructions} elapsed_seconds={:.4} guest_instructions_per_second={rate:.0} checksum={checksum:#018x}",
             elapsed.as_secs_f64()
         )
         .map_err(|_| "could not format benchmark sample output".to_string())?;
@@ -227,7 +285,7 @@ where
 
     writeln!(
         output,
-        "summary fixture={name} samples=5 total_runs={total_runs} median_guest_instructions_per_second={median:.0} min_guest_instructions_per_second={minimum:.0} max_guest_instructions_per_second={maximum:.0} final_sample_checksum={last_checksum:#018x} correctness=PASS"
+        "summary scope={scope} fixture={name} samples=5 total_runs={total_runs} median_guest_instructions_per_second={median:.0} min_guest_instructions_per_second={minimum:.0} max_guest_instructions_per_second={maximum:.0} final_sample_checksum={last_checksum:#018x} correctness=PASS"
     )
     .map_err(|_| "could not format benchmark summary output".to_string())
 }
@@ -257,7 +315,7 @@ pub fn run_feasibility_benchmark(sample_seconds: u64) -> Result<String, String> 
         .map_err(|_| "could not format benchmark header".to_string())?;
     writeln!(
         output,
-        "measurement_scope=end_to_end_including_guest_state_creation"
+        "measurement_scopes=fresh_state_end_to_end,persistent_state_execute_only"
     )
     .map_err(|_| "could not format benchmark header".to_string())?;
 
@@ -282,6 +340,7 @@ pub fn run_feasibility_benchmark(sample_seconds: u64) -> Result<String, String> 
         16_387,
         836_165_632,
         sample_duration,
+        "fresh_state_end_to_end",
         run_alu,
     )?;
     benchmark(
@@ -290,6 +349,7 @@ pub fn run_feasibility_benchmark(sample_seconds: u64) -> Result<String, String> 
         12_291,
         4096,
         sample_duration,
+        "fresh_state_end_to_end",
         run_branch,
     )?;
     benchmark(
@@ -298,6 +358,7 @@ pub fn run_feasibility_benchmark(sample_seconds: u64) -> Result<String, String> 
         20_483,
         4096,
         sample_duration,
+        "fresh_state_end_to_end",
         run_memory,
     )?;
     benchmark(
@@ -306,6 +367,7 @@ pub fn run_feasibility_benchmark(sample_seconds: u64) -> Result<String, String> 
         5_122,
         1024,
         sample_duration,
+        "fresh_state_end_to_end",
         run_stack_call,
     )?;
     benchmark(
@@ -314,6 +376,7 @@ pub fn run_feasibility_benchmark(sample_seconds: u64) -> Result<String, String> 
         12_287,
         u64::MAX,
         sample_duration,
+        "fresh_state_end_to_end",
         run_sse2,
     )?;
     benchmark(
@@ -322,7 +385,82 @@ pub fn run_feasibility_benchmark(sample_seconds: u64) -> Result<String, String> 
         5_123,
         524_800,
         sample_duration,
+        "fresh_state_end_to_end",
         run_mixed,
+    )?;
+
+    // Second pass: retain the guest CPU state across invocations. Comparing
+    // these rates with fresh_state_end_to_end quantifies setup/allocation cost.
+    let mut reused_alu_state = new_state()?;
+    benchmark(
+        &mut output,
+        "integer_alu",
+        16_387,
+        836_165_632,
+        sample_duration,
+        "persistent_state_execute_only",
+        || run_alu_reused(&mut reused_alu_state),
+    )?;
+
+    let mut reused_branch_state = new_state()?;
+    benchmark(
+        &mut output,
+        "branch_loop_4096",
+        12_291,
+        4096,
+        sample_duration,
+        "persistent_state_execute_only",
+        || run_branch_reused(&mut reused_branch_state),
+    )?;
+
+    let mut reused_memory_state = new_state()?;
+    if !reused_memory_state.set_register(Register::RBX, 0x1000) {
+        return Err("reused guest-memory fixture could not initialize RBX".into());
+    }
+    benchmark(
+        &mut output,
+        "guest_memory_4096",
+        20_483,
+        4096,
+        sample_duration,
+        "persistent_state_execute_only",
+        || run_memory_reused(&mut reused_memory_state),
+    )?;
+
+    let mut reused_call_state = new_state()?;
+    benchmark(
+        &mut output,
+        "stack_call_1024",
+        5_122,
+        1024,
+        sample_duration,
+        "persistent_state_execute_only",
+        || run_stack_call_reused(&mut reused_call_state),
+    )?;
+
+    let mut reused_sse2_state = new_state()?;
+    benchmark(
+        &mut output,
+        "sse2_pxor_4095",
+        12_287,
+        u64::MAX,
+        sample_duration,
+        "persistent_state_execute_only",
+        || run_sse2_reused(&mut reused_sse2_state),
+    )?;
+
+    let mut reused_mixed_state = new_state()?;
+    if !reused_mixed_state.set_register(Register::RBX, 0x1800) {
+        return Err("reused mixed fixture could not initialize RBX".into());
+    }
+    benchmark(
+        &mut output,
+        "mixed_alu_branch_memory_1024",
+        5_123,
+        524_800,
+        sample_duration,
+        "persistent_state_execute_only",
+        || run_mixed_reused(&mut reused_mixed_state),
     )?;
 
     writeln!(
