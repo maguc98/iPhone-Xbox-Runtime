@@ -1,5 +1,7 @@
 import SwiftUI
 import UniformTypeIdentifiers
+import UIKit
+import Darwin
 
 @main
 struct IXRMetalProbeApp: App {
@@ -15,6 +17,7 @@ struct ProbeView: View {
     @State private var streamMetalProbeCompleted = false
     @State private var v2AssetProbeCompleted = false
     @State private var cpuInterpreterProbeCompleted = false
+    @State private var cpuBenchmarkCompleted = false
     @State private var peEntryPointProbeCompleted = false
     @State private var rpf9HeaderProbeCompleted = false
     @State private var rpf9RuntimeProbeCompleted = false
@@ -131,6 +134,9 @@ struct ProbeView: View {
                 probeButton("x86-64 CPU Probe", icon: "cpu", disabled: running || !runtimeStarted || cpuInterpreterProbeCompleted || runtimeHandle == nil) {
                     runX86ExecutionProbe()
                 }
+                probeButton("CPU Benchmark", icon: "speedometer", disabled: running || !runtimeStarted || cpuBenchmarkCompleted || runtimeHandle == nil) {
+                    runCpuBenchmark()
+                }
                 probeButton("PE Entry Point", icon: "shippingbox.and.arrow.down", disabled: running || !runtimeStarted || peEntryPointProbeCompleted || runtimeHandle == nil) {
                     runPeEntryPointProbe()
                 }
@@ -221,6 +227,7 @@ struct ProbeView: View {
                 streamMetalProbeCompleted = false
                 v2AssetProbeCompleted = false
                 cpuInterpreterProbeCompleted = false
+                cpuBenchmarkCompleted = false
                 peEntryPointProbeCompleted = false
                 rpf9RuntimeProbeCompleted = false
                 report = "Stop status: \(status)\n\(text)\nRuntime handle destroyed; next start will create a fresh Runtime."
@@ -884,6 +891,96 @@ struct ProbeView: View {
                 report = lines.joined(separator: "\n")
                 rpf9RuntimeProbeCompleted = passed
                 running = false
+            }
+        }
+    }
+
+    private func hardwareIdentifier() -> String {
+        var size = 0
+        guard sysctlbyname("hw.machine", nil, &size, nil, 0) == 0, size > 0 else {
+            return UIDevice.current.model
+        }
+        var value = [CChar](repeating: 0, count: size)
+        let status = value.withUnsafeMutableBufferPointer { buffer in
+            sysctlbyname("hw.machine", buffer.baseAddress, &size, nil, 0)
+        }
+        return status == 0 ? String(cString: value) : UIDevice.current.model
+    }
+
+    private func thermalStateDescription() -> String {
+        switch ProcessInfo.processInfo.thermalState {
+        case .nominal: return "nominal"
+        case .fair: return "fair"
+        case .serious: return "serious"
+        case .critical: return "critical"
+        @unknown default: return "unknown"
+        }
+    }
+
+    private func batteryDescription(_ level: Float) -> String {
+        guard level >= 0 else { return "unavailable" }
+        return "\(Int((level * 100).rounded()))%"
+    }
+
+    private func runCpuBenchmark() {
+        guard let handle = runtimeHandle, runtimeStarted else {
+            report = "Start Runtime before running the CPU benchmark."
+            return
+        }
+
+        let previousBatteryMonitoring = UIDevice.current.isBatteryMonitoringEnabled
+        UIDevice.current.isBatteryMonitoringEnabled = true
+        let batteryBefore = UIDevice.current.batteryLevel
+        let thermalBefore = thermalStateDescription()
+        let device = hardwareIdentifier()
+        let systemVersion = UIDevice.current.systemVersion
+        let lowPowerMode = ProcessInfo.processInfo.isLowPowerModeEnabled
+
+        running = true
+        report = "Running six CPU workloads × five timed samples. This takes about 30 seconds. Keep the app in the foreground and avoid other heavy workloads…"
+
+        DispatchQueue.global(qos: .userInitiated).async {
+            var message = [CChar](repeating: 0, count: 32_768)
+            let status = message.withUnsafeMutableBufferPointer { pointer in
+                ixr_runtime_cpu_benchmark(
+                    handle,
+                    1,
+                    pointer.baseAddress!,
+                    pointer.count
+                )
+            }
+            let benchmarkReport = String(cString: message)
+
+            DispatchQueue.main.async {
+                let batteryAfter = UIDevice.current.batteryLevel
+                let thermalAfter = self.thermalStateDescription()
+                let batteryDelta: String
+                if batteryBefore >= 0 && batteryAfter >= 0 {
+                    let delta = Int(((batteryAfter - batteryBefore) * 100).rounded())
+                    batteryDelta = delta >= 0 ? "+\(delta) percentage points" : "\(delta) percentage points"
+                } else {
+                    batteryDelta = "unavailable"
+                }
+
+                let metadata = [
+                    "DEVICE METADATA",
+                    "hardware_identifier=\(device)",
+                    "device_model=\(UIDevice.current.model)",
+                    "ios_version=\(systemVersion)",
+                    "low_power_mode=\(lowPowerMode)",
+                    "thermal_before=\(thermalBefore)",
+                    "thermal_after=\(thermalAfter)",
+                    "battery_before=\(self.batteryDescription(batteryBefore))",
+                    "battery_after=\(self.batteryDescription(batteryAfter))",
+                    "battery_delta=\(batteryDelta)",
+                    "plugged_in=\(UIDevice.current.batteryState == .charging || UIDevice.current.batteryState == .full)",
+                    "BENCHMARK STATUS=\(status == 0 ? "PASS" : "FAIL (status=\(status))")"
+                ]
+
+                self.report = metadata.joined(separator: "\n") + "\n\n" + benchmarkReport
+                self.cpuBenchmarkCompleted = status == 0
+                self.running = false
+                UIDevice.current.isBatteryMonitoringEnabled = previousBatteryMonitoring
             }
         }
     }
