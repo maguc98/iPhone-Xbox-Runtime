@@ -157,7 +157,8 @@ fn run_memory_reused(state: &mut CpuState) -> Result<u64, String> {
     state.rip = 0;
     execute_x86_64_in_place(MEMORY_PROGRAM, state, 25_000)
         .map_err(|error| format!("reused guest-memory fixture failed: {error}"))?;
-    state.register(Register::RDX)
+    state
+        .register(Register::RDX)
         .ok_or_else(|| "RDX unavailable after reused memory fixture".into())
 }
 
@@ -178,7 +179,8 @@ fn run_sse2_reused(state: &mut CpuState) -> Result<u64, String> {
     }
     execute_x86_64_in_place(SSE2_PROGRAM, state, 15_000)
         .map_err(|error| format!("reused SSE2 fixture failed: {error}"))?;
-    let bytes = state.xmm_register(Register::XMM0)
+    let bytes = state
+        .xmm_register(Register::XMM0)
         .ok_or_else(|| "XMM0 unavailable after reused SSE2 fixture".to_string())?;
     let lane: [u8; 8] = bytes[..8]
         .try_into()
@@ -190,7 +192,8 @@ fn run_mixed_reused(state: &mut CpuState) -> Result<u64, String> {
     state.rip = 0;
     execute_x86_64_in_place(MIXED_PROGRAM, state, 7_000)
         .map_err(|error| format!("reused mixed fixture failed: {error}"))?;
-    state.register(Register::RDX)
+    state
+        .register(Register::RDX)
         .ok_or_else(|| "RDX unavailable after reused mixed fixture".into())
 }
 
@@ -292,9 +295,9 @@ where
 
 /// Runs all six deterministic CPU feasibility workloads and returns a text report.
 ///
-/// `sample_seconds` is the duration of each of the five timed samples per
-/// fixture; accepted values are 1 through 10. A full run performs 30 timed
-/// samples across the six fixtures.
+/// `sample_seconds` is the duration of each timed sample per fixture and scope;
+/// accepted values are 1 through 10. A full run performs 60 timed samples:
+/// six fixtures × five samples × two execution scopes.
 pub fn run_feasibility_benchmark(sample_seconds: u64) -> Result<String, String> {
     if !(1..=10).contains(&sample_seconds) {
         return Err("sample_seconds must be in 1..=10".into());
