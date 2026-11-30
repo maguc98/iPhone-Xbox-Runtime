@@ -1,9 +1,9 @@
 //! Deterministic CPU feasibility workloads shared by the CLI and iOS C ABI.
 //!
-//! Every invocation creates a fresh bounded guest CPU state and executes an
-//! in-guest loop. Reported throughput therefore includes setup/allocation cost,
-//! though each workload performs enough guest work to make that cost smaller
-//! relative to execution than a tiny one-instruction probe.
+//! The first pass creates a fresh bounded guest CPU state for each invocation,
+//! measuring end-to-end throughput including setup/allocation. The second pass
+//! reuses one state per fixture and resets only the required guest inputs,
+//! isolating steady-state interpreter execution from repeated state creation.
 
 use std::fmt::Write as _;
 use std::hint::black_box;
@@ -303,7 +303,7 @@ pub fn run_feasibility_benchmark(sample_seconds: u64) -> Result<String, String> 
     let sample_duration = Duration::from_secs(sample_seconds);
     let mut output = String::new();
 
-    writeln!(output, "benchmark=ixr_cpu_feasibility_v3")
+    writeln!(output, "benchmark=ixr_cpu_feasibility_v4")
         .map_err(|_| "could not format benchmark header".to_string())?;
     writeln!(output, "host_os={}", std::env::consts::OS)
         .map_err(|_| "could not format benchmark header".to_string())?;
