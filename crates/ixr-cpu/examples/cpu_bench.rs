@@ -28,7 +28,7 @@ const BRANCH_PROGRAM: &[u8] = &[
     0x83, 0xC0, 0x01, // loop: add eax, 1
     0xFF, 0xC9, // dec ecx
     0x75, 0xF9, // jne loop
-    0xC3,                           // ret
+    0xC3, // ret
 ];
 
 const MEMORY_PROGRAM: &[u8] = &[
@@ -36,7 +36,7 @@ const MEMORY_PROGRAM: &[u8] = &[
     0x89, 0x03, // mov [rbx], eax
     0x8B, 0x0B, // mov ecx, [rbx]
     0x83, 0xC1, 0x01, // add ecx, 1
-    0xC3,                           // ret
+    0xC3, // ret
 ];
 
 const CALL_PROGRAM: &[u8] = &[
@@ -55,11 +55,11 @@ const MIXED_PROGRAM: &[u8] = &[
     0xB8, 0x04, 0x00, 0x00, 0x00, // mov eax, 4
     0xB9, 0x03, 0x00, 0x00, 0x00, // mov ecx, 3
     0x01, 0xC8, // loop: add eax, ecx
-    0xFF, 0xC9,                   // dec ecx
+    0xFF, 0xC9, // dec ecx
     0x75, 0xFA, // jne loop
-    0x89, 0x03,                   // mov [rbx], eax
+    0x89, 0x03, // mov [rbx], eax
     0x8B, 0x13, // mov edx, [rbx]
-    0xC3,                           // ret
+    0xC3, // ret
 ];
 
 fn new_state() -> CpuState {
