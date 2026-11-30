@@ -34,3 +34,6 @@ jobs:
 
       - name: Compile benchmark example
         run: cargo check -p ixr-cpu --example cpu_bench
+
+      - name: Execute benchmark correctness smoke test
+        run: cargo run --release -p ixr-cpu --example cpu_bench -- 1
