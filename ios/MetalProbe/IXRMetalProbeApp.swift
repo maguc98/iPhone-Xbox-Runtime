@@ -922,6 +922,16 @@ struct ProbeView: View {
         return "\(Int((level * 100).rounded()))%"
     }
 
+    private func batteryStateDescription() -> String {
+        switch UIDevice.current.batteryState {
+        case .charging: return "charging"
+        case .full: return "full"
+        case .unplugged: return "unplugged"
+        case .unknown: return "unknown"
+        @unknown default: return "unknown"
+        }
+    }
+
     private func runCpuBenchmark() {
         guard let handle = runtimeHandle, runtimeStarted else {
             report = "Start Runtime before running the CPU benchmark."
@@ -973,7 +983,7 @@ struct ProbeView: View {
                     "battery_before=\(self.batteryDescription(batteryBefore))",
                     "battery_after=\(self.batteryDescription(batteryAfter))",
                     "battery_delta=\(batteryDelta)",
-                    "plugged_in=\(UIDevice.current.batteryState == .charging || UIDevice.current.batteryState == .full)",
+                    "battery_state=\(self.batteryStateDescription())",
                     "BENCHMARK STATUS=\(status == 0 ? "PASS" : "FAIL (status=\(status))")"
                 ]
 
