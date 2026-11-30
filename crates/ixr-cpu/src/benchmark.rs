@@ -73,7 +73,8 @@ const MIXED_PROGRAM: &[u8] = &[
 ];
 
 fn new_state() -> Result<CpuState, String> {
-    CpuState::try_new().map_err(|error| format!("could not allocate bounded guest CPU state: {error}"))
+    CpuState::try_new()
+        .map_err(|error| format!("could not allocate bounded guest CPU state: {error}"))
 }
 
 fn run_alu() -> Result<u64, String> {
@@ -95,7 +96,9 @@ fn run_memory() -> Result<u64, String> {
     }
     let result = execute_x86_64(MEMORY_PROGRAM, state, 25_000)
         .map_err(|error| format!("guest-memory fixture failed: {error}"))?;
-    result.register(Register::RDX).ok_or_else(|| "RDX unavailable after memory fixture".into())
+    result
+        .register(Register::RDX)
+        .ok_or_else(|| "RDX unavailable after memory fixture".into())
 }
 
 fn run_stack_call() -> Result<u64, String> {
@@ -129,7 +132,9 @@ fn run_mixed() -> Result<u64, String> {
     }
     let result = execute_x86_64(MIXED_PROGRAM, state, 7_000)
         .map_err(|error| format!("mixed fixture failed: {error}"))?;
-    result.register(Register::RDX).ok_or_else(|| "RDX unavailable after mixed fixture".into())
+    result
+        .register(Register::RDX)
+        .ok_or_else(|| "RDX unavailable after mixed fixture".into())
 }
 
 fn verify_unsupported_instruction() -> Result<(), String> {
@@ -155,8 +160,11 @@ fn validate_fixture(
             "{name} golden-result mismatch: expected={expected:#018x}, actual={actual:#018x}"
         ));
     }
-    writeln!(output, "preflight fixture={name} result={actual:#018x} correctness=PASS")
-        .map_err(|_| "could not format benchmark preflight output".to_string())
+    writeln!(
+        output,
+        "preflight fixture={name} result={actual:#018x} correctness=PASS"
+    )
+    .map_err(|_| "could not format benchmark preflight output".to_string())
 }
 
 fn benchmark<F>(
@@ -247,24 +255,67 @@ pub fn run_feasibility_benchmark(sample_seconds: u64) -> Result<String, String> 
         .map_err(|_| "could not format benchmark header".to_string())?;
     writeln!(output, "samples_per_fixture=5")
         .map_err(|_| "could not format benchmark header".to_string())?;
-    writeln!(output, "measurement_scope=end_to_end_including_guest_state_creation")
-        .map_err(|_| "could not format benchmark header".to_string())?;
+    writeln!(
+        output,
+        "measurement_scope=end_to_end_including_guest_state_creation"
+    )
+    .map_err(|_| "could not format benchmark header".to_string())?;
 
     validate_fixture(&mut output, "integer_alu", 836_165_632, run_alu())?;
     validate_fixture(&mut output, "branch_loop_4096", 4096, run_branch())?;
     validate_fixture(&mut output, "guest_memory_4096", 4096, run_memory())?;
     validate_fixture(&mut output, "stack_call_1024", 1024, run_stack_call())?;
     validate_fixture(&mut output, "sse2_pxor_4095", u64::MAX, run_sse2())?;
-    validate_fixture(&mut output, "mixed_alu_branch_memory_1024", 524_800, run_mixed())?;
+    validate_fixture(
+        &mut output,
+        "mixed_alu_branch_memory_1024",
+        524_800,
+        run_mixed(),
+    )?;
     verify_unsupported_instruction()?;
     writeln!(output, "preflight=PASS")
         .map_err(|_| "could not format benchmark preflight output".to_string())?;
 
-    benchmark(&mut output, "integer_alu", 16_387, 836_165_632, sample_duration, run_alu)?;
-    benchmark(&mut output, "branch_loop_4096", 12_291, 4096, sample_duration, run_branch)?;
-    benchmark(&mut output, "guest_memory_4096", 20_483, 4096, sample_duration, run_memory)?;
-    benchmark(&mut output, "stack_call_1024", 5_122, 1024, sample_duration, run_stack_call)?;
-    benchmark(&mut output, "sse2_pxor_4095", 12_287, u64::MAX, sample_duration, run_sse2)?;
+    benchmark(
+        &mut output,
+        "integer_alu",
+        16_387,
+        836_165_632,
+        sample_duration,
+        run_alu,
+    )?;
+    benchmark(
+        &mut output,
+        "branch_loop_4096",
+        12_291,
+        4096,
+        sample_duration,
+        run_branch,
+    )?;
+    benchmark(
+        &mut output,
+        "guest_memory_4096",
+        20_483,
+        4096,
+        sample_duration,
+        run_memory,
+    )?;
+    benchmark(
+        &mut output,
+        "stack_call_1024",
+        5_122,
+        1024,
+        sample_duration,
+        run_stack_call,
+    )?;
+    benchmark(
+        &mut output,
+        "sse2_pxor_4095",
+        12_287,
+        u64::MAX,
+        sample_duration,
+        run_sse2,
+    )?;
     benchmark(
         &mut output,
         "mixed_alu_branch_memory_1024",
