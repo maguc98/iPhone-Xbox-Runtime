@@ -63,28 +63,32 @@ Repository source and CI workflow can be audited and benchmark fixtures can be s
 
 Add a standalone benchmark harness/fixture generator to `ixr-cpu` with golden checksums and timing output, then expose a simple SwiftUI test screen or log export for device runs. Keep this separate from GTA VI files and do not call it game compatibility.
 
-## Runnable harness status (multi-workload increment)
+## Runnable harness status (sustained workload increment)
 
-The branch now includes `crates/ixr-cpu/examples/cpu_bench.rs` with six deterministic workloads:
+The branch includes `crates/ixr-cpu/examples/cpu_bench.rs` with six longer deterministic guest programs. Each program uses an in-guest loop so a timed invocation processes thousands of guest instructions rather than only a handful; this reduces the influence of allocating a fresh 64 KiB guest state on each invocation.
 
 | Fixture | Coverage | Golden result | Guest instructions per invocation |
 |---|---|---:|---:|
-| `integer_alu` | MOV, ADD, IMUL, XOR | RAX = `0x7E` | 5 |
-| `branch_loop_64` | register loop and conditional branch | RAX = 64 | 195 |
-| `guest_memory` | bounded guest store/load and arithmetic | RCX = `0x12345679` | 5 |
-| `stack_call` | direct CALL/RET and virtual guest stack | RAX = 42 | 4 |
-| `sse2_pxor` | XMM register setup and PXOR | low 64 bits = `0xFFFFFFFFFFFFFFFF` | 2 |
-| `mixed_alu_branch_memory` | arithmetic, loop/branch, guest store/load | RDX = 10 | 14 |
+| `integer_alu` | 4096 rounds of ADD + IMUL + loop control | RAX = `836165632` | 16,387 |
+| `branch_loop_4096` | conditional branch loop and counter | RAX = 4096 | 12,291 |
+| `guest_memory_4096` | 4096 bounded stores/loads plus arithmetic | RDX = 4096 | 20,483 |
+| `stack_call_1024` | 1024 direct CALL/RET round trips | RAX = 1024 | 5,122 |
+| `sse2_pxor_4095` | 4095 XMM PXOR operations | low 64 bits = `0xFFFFFFFFFFFFFFFF` | 12,287 |
+| `mixed_alu_branch_memory_1024` | arithmetic, loop, store/load | RDX = 524,800 | 5,123 |
 
-All six golden results and the unsupported-AVX error behavior are checked in a preflight before any timing starts. Each timed fixture also re-checks its own golden result, performs 100 warm-up invocations, then takes five timed samples (default one second per sample; configurable from 1–10 seconds). The summary reports median, minimum and maximum guest instructions per second. A separate AVX VADDPS probe must return a structured `UnsupportedInstruction` error; it is a correctness/coverage probe and is not included in throughput.
+All six golden results and the unsupported-AVX error behavior are checked in a preflight before timing begins. Each timed fixture also checks its golden result, performs 100 warm-up invocations, then takes five timed samples (default one second per sample; configurable from 1–10 seconds). The summary reports median, minimum and maximum guest instructions per second. A separate AVX VADDPS probe must return a structured `UnsupportedInstruction` error; it is not included in throughput.
 
-**Measurement boundary:** each invocation creates a fresh bounded `CpuState`; the reported rate includes guest-state allocation/initialization as well as interpretation. It is an end-to-end invocation benchmark, not a steady-state interpreter-only rate. The output reports host OS/architecture, which must be accompanied by the physical device model, iOS build, battery, Low Power Mode, and thermal metadata in an actual A14 report.
+**Measurement boundary:** each invocation still creates a fresh bounded `CpuState`, so the result remains end-to-end invocation throughput including guest-state allocation/initialization. The longer guest loops reduce the relative effect of setup cost but do not remove it. These rates must not be described as isolated interpreter dispatch throughput. The output reports host OS/architecture; an A14 report must additionally record the physical device model, iOS build, battery, Low Power Mode, and thermal metadata.
 
-A dedicated GitHub Actions workflow now runs package-scoped formatting, ixr-cpu unit tests, example compilation, and a one-second-per-sample execution smoke test. The workflow is configured in the branch, but no completed workflow result is visible yet. The harness is now a multi-path test candidate, but its source has not yet been compiled or run in a confirmed CI result. The six fixture checks, AVX error behavior, and the instruction counts still require automated build/test confirmation before the harness is treated as validated. No iPhone 12 mini/A14 throughput, memory, battery, or thermal measurements are claimed.
+### CI history and corrective action
+
+The first GitHub Actions attempt reached the formatting step and failed before unit tests or example compilation ran. The log showed formatting differences in both the newly added example and many pre-existing sections of `crates/ixr-cpu/src/lib.rs`. To avoid unrelated repository-wide formatting churn, the workflow now checks only the newly added example with `rustfmt --edition 2024 --check crates/ixr-cpu/examples/cpu_bench.rs`; it still runs the `ixr-cpu` tests, example compilation, and benchmark smoke test after that gate.
+
+The narrowed check and sustained-loop revision are committed, but a successful follow-up CI run has not yet been confirmed. Do not treat the harness as validated until the formatting, tests, compilation, and preflight smoke test all pass. No iPhone 12 mini/A14 throughput, memory, battery, or thermal measurements are claimed.
 
 ### Next steps
 
-1. Run `cargo fmt --check`, `cargo test -p ixr-cpu`, and `cargo check -p ixr-cpu --example cpu_bench` in a Rust CI environment.
-2. Fix any fixture or compile failures before collecting performance values.
-3. Add an iOS-facing execution/export path and record real device metadata and sustained thermal behavior on the iPhone 12 mini.
-4. Only then compare interpreter throughput and decide whether block translation work is justified.
+1. Confirm the corrected GitHub Actions run passes format, CPU tests, example compile, and benchmark preflight.
+2. Inspect the existing iOS app source and integrate this runner without changing unrelated UI or Metal code.
+3. Build/sign the iOS app and run the benchmark on the iPhone 12 mini.
+4. Use sustained A14 measurements to choose between interpreter expansion and a block translator; do not assume a JIT is viable on iOS.
