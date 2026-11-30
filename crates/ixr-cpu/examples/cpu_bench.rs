@@ -12,53 +12,53 @@ use std::hint::black_box;
 use std::time::{Duration, Instant};
 
 use iced_x86::Register;
-use ixr_cpu::{execute_x86_64, CpuError, CpuState};
+use ixr_cpu::{CpuError, CpuState, execute_x86_64};
 
 const ALU_PROGRAM: &[u8] = &[
     0xB8, 0x07, 0x00, 0x00, 0x00, // mov eax, 7
-    0x83, 0xC0, 0x05,             // add eax, 5
-    0x6B, 0xC0, 0x03,             // imul eax, eax, 3
+    0x83, 0xC0, 0x05, // add eax, 5
+    0x6B, 0xC0, 0x03, // imul eax, eax, 3
     0x35, 0x5A, 0x00, 0x00, 0x00, // xor eax, 0x5A
-    0xC3,                           // ret
+    0xC3, // ret
 ];
 
 const BRANCH_PROGRAM: &[u8] = &[
     0xB9, 0x40, 0x00, 0x00, 0x00, // mov ecx, 64
-    0x31, 0xC0,                   // xor eax, eax
-    0x83, 0xC0, 0x01,             // loop: add eax, 1
-    0xFF, 0xC9,                   // dec ecx
-    0x75, 0xF9,                   // jne loop
+    0x31, 0xC0, // xor eax, eax
+    0x83, 0xC0, 0x01, // loop: add eax, 1
+    0xFF, 0xC9, // dec ecx
+    0x75, 0xF9, // jne loop
     0xC3,                           // ret
 ];
 
 const MEMORY_PROGRAM: &[u8] = &[
     0xB8, 0x78, 0x56, 0x34, 0x12, // mov eax, 0x12345678
-    0x89, 0x03,                   // mov [rbx], eax
-    0x8B, 0x0B,                   // mov ecx, [rbx]
-    0x83, 0xC1, 0x01,             // add ecx, 1
+    0x89, 0x03, // mov [rbx], eax
+    0x8B, 0x0B, // mov ecx, [rbx]
+    0x83, 0xC1, 0x01, // add ecx, 1
     0xC3,                           // ret
 ];
 
 const CALL_PROGRAM: &[u8] = &[
     0xE8, 0x01, 0x00, 0x00, 0x00, // call subroutine
-    0xC3,                           // caller returns
-    0x48, 0x83, 0xC0, 0x02,       // subroutine: add rax, 2
-    0xC3,                           // ret to caller
+    0xC3, // caller returns
+    0x48, 0x83, 0xC0, 0x02, // subroutine: add rax, 2
+    0xC3, // ret to caller
 ];
 
 const SSE2_PROGRAM: &[u8] = &[
     0x66, 0x0F, 0xEF, 0xC1, // pxor xmm0, xmm1
-    0xC3,                     // ret
+    0xC3, // ret
 ];
 
 const MIXED_PROGRAM: &[u8] = &[
     0xB8, 0x04, 0x00, 0x00, 0x00, // mov eax, 4
     0xB9, 0x03, 0x00, 0x00, 0x00, // mov ecx, 3
-    0x01, 0xC8,                   // loop: add eax, ecx
+    0x01, 0xC8, // loop: add eax, ecx
     0xFF, 0xC9,                   // dec ecx
-    0x75, 0xFA,                   // jne loop
+    0x75, 0xFA, // jne loop
     0x89, 0x03,                   // mov [rbx], eax
-    0x8B, 0x13,                   // mov edx, [rbx]
+    0x8B, 0x13, // mov edx, [rbx]
     0xC3,                           // ret
 ];
 
@@ -81,8 +81,7 @@ fn run_branch() -> u64 {
 fn run_memory() -> u64 {
     let mut state = new_state();
     assert!(state.set_register(Register::RBX, 0x1000));
-    let result = execute_x86_64(MEMORY_PROGRAM, state, 16)
-        .expect("guest memory fixture failed");
+    let result = execute_x86_64(MEMORY_PROGRAM, state, 16).expect("guest memory fixture failed");
     result.register(Register::RCX).expect("RCX unavailable")
 }
 
@@ -98,17 +97,17 @@ fn run_sse2() -> u64 {
     let mut state = new_state();
     assert!(state.set_xmm_register(Register::XMM0, [0xAA; 16]));
     assert!(state.set_xmm_register(Register::XMM1, [0x55; 16]));
-    let result = execute_x86_64(SSE2_PROGRAM, state, 8)
-        .expect("SSE2 fixture failed");
-    let bytes = result.xmm_register(Register::XMM0).expect("XMM0 unavailable");
+    let result = execute_x86_64(SSE2_PROGRAM, state, 8).expect("SSE2 fixture failed");
+    let bytes = result
+        .xmm_register(Register::XMM0)
+        .expect("XMM0 unavailable");
     u64::from_le_bytes(bytes[..8].try_into().expect("invalid XMM lane width"))
 }
 
 fn run_mixed() -> u64 {
     let mut state = new_state();
     assert!(state.set_register(Register::RBX, 0x1800));
-    let result = execute_x86_64(MIXED_PROGRAM, state, 64)
-        .expect("mixed fixture failed");
+    let result = execute_x86_64(MIXED_PROGRAM, state, 64).expect("mixed fixture failed");
     result.register(Register::RDX).expect("RDX unavailable")
 }
 
@@ -154,8 +153,7 @@ fn benchmark<F>(
         }
 
         let elapsed = start.elapsed();
-        let guest_instructions =
-            runs.saturating_mul(guest_instructions_per_run);
+        let guest_instructions = runs.saturating_mul(guest_instructions_per_run);
         let rate = guest_instructions as f64 / elapsed.as_secs_f64();
 
         println!(
@@ -215,7 +213,13 @@ fn main() {
     benchmark("guest_memory", 5, 0x1234_5679, sample_duration, run_memory);
     benchmark("stack_call", 4, 42, sample_duration, run_stack_call);
     benchmark("sse2_pxor", 2, u64::MAX, sample_duration, run_sse2);
-    benchmark("mixed_alu_branch_memory", 14, 10, sample_duration, run_mixed);
+    benchmark(
+        "mixed_alu_branch_memory",
+        14,
+        10,
+        sample_duration,
+        run_mixed,
+    );
 
     println!("unsupported_probe fixture=avx_vaddps expected=UnsupportedInstruction result=PASS");
 }
