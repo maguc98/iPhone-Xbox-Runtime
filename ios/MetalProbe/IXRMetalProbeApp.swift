@@ -238,7 +238,6 @@ struct ProbeView: View {
                 streamMetalProbeCompleted = false
                 v2AssetProbeCompleted = false
                 cpuInterpreterProbeCompleted = false
-                cpuBenchmarkCompleted = false
                 peEntryPointProbeCompleted = false
                 rpf9RuntimeProbeCompleted = false
                 report = "Stop status: \(status)\n\(text)\nRuntime handle destroyed; next start will create a fresh Runtime."
