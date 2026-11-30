@@ -14,6 +14,8 @@
 
 #![forbid(unsafe_code)]
 
+pub mod benchmark;
+
 use iced_x86::{Decoder, DecoderOptions, Mnemonic, OpKind, Register};
 use ixr_memory::{GuestAddressSpace, GuestMemoryAccess, GuestMemoryError, GuestPageProtection, MemoryBudget, GUEST_PAGE_SIZE};
 
