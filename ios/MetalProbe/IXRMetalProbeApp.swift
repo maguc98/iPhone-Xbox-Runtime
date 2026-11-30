@@ -124,6 +124,12 @@ struct ProbeView: View {
     private var controls: some View {
         ScrollView {
             LazyVGrid(columns: [GridItem(.flexible(), spacing: 10), GridItem(.flexible(), spacing: 10)], spacing: 10) {
+                probeButton("Device Snapshot", icon: "iphone", disabled: running) {
+                    runDeviceSnapshot()
+                }
+                probeButton("Runtime Lifecycle ×3", icon: "arrow.clockwise.circle", disabled: running || runtimeStarted || runtimeHandle != nil) {
+                    runRuntimeLifecycleStress()
+                }
                 probeButton("Start Runtime", icon: "play.fill", emphasized: true, disabled: running || runtimeStarted) {
                     startPersistentRuntime()
                 }
@@ -939,6 +945,153 @@ struct ProbeView: View {
         case .unplugged: return "unplugged"
         case .unknown: return "unknown"
         @unknown default: return "unknown"
+        }
+    }
+
+    private func residentMemoryBytes() -> UInt64? {
+        var info = mach_task_basic_info()
+        var count = mach_msg_type_number_t(
+            MemoryLayout<mach_task_basic_info>.size / MemoryLayout<integer_t>.size
+        )
+        let result = withUnsafeMutablePointer(to: &info) { pointer in
+            pointer.withMemoryRebound(to: integer_t.self, capacity: Int(count)) { reboundPointer in
+                task_info(
+                    mach_task_self_,
+                    task_flavor_t(MACH_TASK_BASIC_INFO),
+                    reboundPointer,
+                    &count
+                )
+            }
+        }
+        guard result == KERN_SUCCESS else { return nil }
+        return UInt64(info.resident_size)
+    }
+
+    private func memoryDescription(_ bytes: UInt64?) -> String {
+        guard let bytes else { return "unavailable" }
+        return String(format: "%.1f MiB", Double(bytes) / 1_048_576.0)
+    }
+
+    private func runDeviceSnapshot() {
+        let wasMonitoringBattery = UIDevice.current.isBatteryMonitoringEnabled
+        UIDevice.current.isBatteryMonitoringEnabled = true
+        let battery = UIDevice.current.batteryLevel
+        let resident = residentMemoryBytes()
+        let physical = ProcessInfo.processInfo.physicalMemory
+        let lines = [
+            "A14 DEVICE SNAPSHOT",
+            "timestamp_utc=\(ISO8601DateFormatter().string(from: Date()))",
+            "hardware_identifier=\(hardwareIdentifier())",
+            "device_model=\(UIDevice.current.model)",
+            "ios_version=\(UIDevice.current.systemVersion)",
+            "physical_memory=\(memoryDescription(physical))",
+            "app_resident_memory=\(memoryDescription(resident))",
+            "thermal_state=\(thermalStateDescription())",
+            "low_power_mode=\(ProcessInfo.processInfo.isLowPowerModeEnabled)",
+            "battery_level=\(batteryDescription(battery))",
+            "battery_state=\(batteryStateDescription())",
+            "runtime_state=\(runtimeStarted ? "RUNNING" : "STOPPED")",
+            "snapshot_scope=APP_PROCESS_AND_DEVICE_METADATA_ONLY"
+        ]
+        report = lines.joined(separator: "\n")
+        UIDevice.current.isBatteryMonitoringEnabled = wasMonitoringBattery
+    }
+
+    private func runRuntimeLifecycleStress() {
+        guard !runtimeStarted, runtimeHandle == nil else {
+            report = "Stop and release the current Runtime before running the lifecycle stress test."
+            return
+        }
+
+        let wasMonitoringBattery = UIDevice.current.isBatteryMonitoringEnabled
+        UIDevice.current.isBatteryMonitoringEnabled = true
+        let batteryBefore = UIDevice.current.batteryLevel
+        let thermalBefore = thermalStateDescription()
+        let baselineMemory = residentMemoryBytes()
+        let timestamp = ISO8601DateFormatter().string(from: Date())
+
+        running = true
+        report = "Running three fresh Runtime → Metal start → stop → destroy cycles. Keep the app in the foreground…"
+
+        DispatchQueue.global(qos: .userInitiated).async {
+            var lines = [
+                "RUNTIME LIFECYCLE STRESS",
+                "timestamp_utc=\(timestamp)",
+                "hardware_identifier=\(self.hardwareIdentifier())",
+                "ios_version=\(UIDevice.current.systemVersion)",
+                "cycles_requested=3",
+                "app_resident_before=\(self.memoryDescription(baselineMemory))",
+                "thermal_before=\(thermalBefore)"
+            ]
+            var passedCycles = 0
+            var zeroBudgetCycles = 0
+            var memorySamples: [UInt64] = []
+
+            for cycle in 1...3 {
+                let cycleStart = Date()
+                guard let handle = ixr_runtime_create() else {
+                    lines.append("cycle_\(cycle)=FAIL | runtime_create returned null")
+                    continue
+                }
+
+                var startMessage = [CChar](repeating: 0, count: 1024)
+                let startStatus = startMessage.withUnsafeMutableBufferPointer { buffer in
+                    ixr_runtime_start(handle, buffer.baseAddress!, buffer.count)
+                }
+                let startText = String(cString: startMessage)
+
+                var stopMessage = [CChar](repeating: 0, count: 1024)
+                let stopStatus = stopMessage.withUnsafeMutableBufferPointer { buffer in
+                    ixr_runtime_stop(handle, buffer.baseAddress!, buffer.count)
+                }
+                let stopText = String(cString: stopMessage)
+                ixr_runtime_destroy(handle)
+
+                let elapsedMS = Int(Date().timeIntervalSince(cycleStart) * 1000)
+                let releasedBudget = stopStatus == 0 && stopText.contains("budget_after_stop=0")
+                let passed = startStatus == 0 && stopStatus == 0 && releasedBudget
+                if passed { passedCycles += 1 }
+                if releasedBudget { zeroBudgetCycles += 1 }
+                if let resident = self.residentMemoryBytes() {
+                    memorySamples.append(resident)
+                }
+
+                lines.append(
+                    "cycle_\(cycle)=\(passed ? "PASS" : "FAIL")"
+                    + " | start_status=\(startStatus)"
+                    + " | stop_status=\(stopStatus)"
+                    + " | budget_zero=\(releasedBudget)"
+                    + " | elapsed_ms=\(elapsedMS)"
+                )
+                lines.append("  start: \(startText)")
+                lines.append("  stop: \(stopText)")
+            }
+
+            let finalMemory = memorySamples.last
+            let peakMemory = memorySamples.max()
+            let memoryDelta: String
+            if let baselineMemory, let finalMemory {
+                let delta = Int64(finalMemory) - Int64(baselineMemory)
+                memoryDelta = String(format: "%+.1f MiB", Double(delta) / 1_048_576.0)
+            } else {
+                memoryDelta = "unavailable"
+            }
+
+            DispatchQueue.main.async {
+                let batteryAfter = UIDevice.current.batteryLevel
+                lines.append("RESULT=\(passedCycles == 3 ? "PASS" : "FAIL") | passed_cycles=\(passedCycles)/3")
+                lines.append("budget_returned_to_zero=\(zeroBudgetCycles)/3")
+                lines.append("app_resident_after=\(self.memoryDescription(finalMemory))")
+                lines.append("app_resident_peak_after_cycle=\(self.memoryDescription(peakMemory))")
+                lines.append("app_resident_delta=\(memoryDelta)")
+                lines.append("thermal_after=\(self.thermalStateDescription())")
+                lines.append("battery_before=\(self.batteryDescription(batteryBefore))")
+                lines.append("battery_after=\(self.batteryDescription(batteryAfter))")
+                lines.append("game_execution=NOT IMPLEMENTED")
+                self.report = lines.joined(separator: "\n")
+                self.running = false
+                UIDevice.current.isBatteryMonitoringEnabled = wasMonitoringBattery
+            }
         }
     }
 
