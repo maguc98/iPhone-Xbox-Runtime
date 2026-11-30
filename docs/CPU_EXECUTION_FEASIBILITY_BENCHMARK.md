@@ -92,3 +92,28 @@ The narrowed check and sustained-loop revision are committed, but a successful f
 2. Inspect the existing iOS app source and integrate this runner without changing unrelated UI or Metal code.
 3. Build/sign the iOS app and run the benchmark on the iPhone 12 mini.
 4. Use sustained A14 measurements to choose between interpreter expansion and a block translator; do not assume a JIT is viable on iOS.
+
+## Shared Rust implementation and iOS integration
+
+The benchmark workload implementation has been moved into
+`crates/ixr-cpu/src/benchmark.rs` and exported as
+`ixr_cpu::benchmark::run_feasibility_benchmark(sample_seconds)`. The CLI
+example is now a thin wrapper around this function. The iOS FFI crate depends
+directly on `ixr-cpu` and exports
+`ixr_runtime_cpu_benchmark(handle, sample_seconds, message_out, message_capacity)`.
+The FFI validates the output buffer, sample duration, and that the Runtime is
+already in the RUNNING state before executing the shared benchmark function.
+
+The existing SwiftUI Metal Probe now has a separate **CPU Benchmark** button.
+It runs the synchronous FFI call on a background queue and records hardware
+identifier (`hw.machine`), iOS version, Low Power Mode, thermal state, and
+battery level before/after the test. It does not replace the existing short
+x86-64 interpreter probe; the two buttons serve different purposes.
+
+The CPU workflow now checks formatting for both the shared benchmark module
+and CLI example, runs `ixr-cpu` tests, compiles the CLI, compiles the FFI
+crate, and executes the benchmark smoke test. The repository's macOS Rust CI
+also builds the iOS static libraries and Xcode SwiftUI app, then packages an
+unsigned device IPA. A completed green run is required before calling this
+integration build-validated. A physical iPhone 12 mini installation and
+execution are still required for A14 measurements.
