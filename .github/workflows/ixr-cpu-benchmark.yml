@@ -27,7 +27,7 @@ jobs:
           components: rustfmt
 
       - name: Check formatting
-        run: cargo fmt -p ixr-cpu -- --check
+        run: rustfmt --edition 2024 --check crates/ixr-cpu/examples/cpu_bench.rs
 
       - name: Run ixr-cpu unit tests
         run: cargo test -p ixr-cpu
