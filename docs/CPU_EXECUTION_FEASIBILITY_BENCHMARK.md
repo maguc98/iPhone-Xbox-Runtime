@@ -117,3 +117,19 @@ also builds the iOS static libraries and Xcode SwiftUI app, then packages an
 unsigned device IPA. A completed green run is required before calling this
 integration build-validated. A physical iPhone 12 mini installation and
 execution are still required for A14 measurements.
+
+## Latest validation snapshot (2026-11-30)
+
+At branch commit `96ffa278028620838b1b53981d107360ee037390`, GitHub Actions run
+[IXR CPU Benchmark Checks #45](https://github.com/maguc98/iPhone-Xbox-Runtime/actions/runs/46352699483)
+completed successfully. Confirmed successful steps:
+
+- Formatting check for `benchmark.rs` and the CLI example.
+- `cargo test -p ixr-cpu`.
+- `cargo check -p ixr-cpu --example cpu_bench`.
+- `cargo check -p ixr-ffi`.
+- Release-mode benchmark smoke execution with `preflight=PASS`, all six fixture summaries marked `correctness=PASS`, and the AVX unsupported-instruction probe marked `PASS`.
+
+This run used a GitHub Linux runner. Its throughput figures are code-smoke-test data only and are not A14 measurements.
+
+The separate macOS workflow `IXR Rust CI` for this same commit was still pending/queued when this snapshot was recorded. That workflow is responsible for the iOS target builds, Xcode Simulator/device app builds, and unsigned IPA packaging. No successful Xcode app build or IPA artifact is claimed yet. No run on a physical iPhone 12 mini is claimed.
