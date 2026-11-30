@@ -61,14 +61,20 @@ Sources:
 
 Madeira's Settings documentation says **Memory+** reads the signed app's
 `com.apple.developer.kernel.increased-memory-limit` entitlement. It is not an
-in-app switch. The signing method must grant the entitlement; a green badge
-confirms the entitlement is present but does not guarantee that every game
-will launch or that a specific amount of memory is available.
+in-app switch. The official v0.2.0 release notes say the release IPA already
+carries its app entitlements, including Increased Memory Limit, and is meant
+to be re-signed for the device by SideStore, AltStore, Sideloadly, Plume or a
+similar sideloader. The release notes also say to keep app extensions when the
+sideloader asks, because in-app JIT runs in one.
 
-This must be checked on the actual installed, signed copy. Do not infer it
-from the IPA filename, certificate type, or a successful app launch.
+A green badge confirms the entitlement is present but does not guarantee that
+every game will launch or that a specific amount of memory is available. Check
+the badge on the actual installed copy after re-signing; do not infer it from
+the IPA filename or successful app launch.
 
-Source: [Madeira library / Memory+ status](https://github.com/willfaust/Madeira/blob/main/docs/LIBRARY.md#memory-status)
+Sources:
+- [Madeira library / Memory+ status](https://github.com/willfaust/Madeira/blob/main/docs/LIBRARY.md#memory-status)
+- [Official v0.2.0 release notes](https://github.com/willfaust/Madeira/releases/tag/v0.2.0)
 
 ## 3. What is and is not established for A14
 
@@ -128,7 +134,7 @@ IXR's current README itself says it does not run GTA VI, contain game assets, or
 
 ### Gate 0 — test the released Madeira app on the target phone first
 
-Use the official [Madeira v0.2.0 release](https://github.com/willfaust/Madeira/releases/tag/v0.2.0) as the first A14 compatibility experiment. The release page currently lists `Madeira-0.2.0.ipa` (about 186 MB). This release is older than the inspected main-branch head, so record its exact version/build when testing.
+Use the official [Madeira v0.2.0 release](https://github.com/willfaust/Madeira/releases/tag/v0.2.0) as the first A14 compatibility experiment. The release page provides `Madeira-0.2.0.ipa` (about 186 MB), ad-hoc signed and carrying the app's entitlements including Increased Memory Limit. Re-sign it with a supported sideloader and keep app extensions if prompted. In-app pairing and the Madeira JIT shortcut require iOS 27; iOS 26 is the release's minimum OS. This release is older than the inspected main-branch head and the release notes say 40 commits have landed on main since v0.2.0, so record its exact version/build when testing.
 
 On the iPhone 12 mini, record:
 
