@@ -178,6 +178,19 @@ fn benchmark<F>(
     );
 }
 
+fn validate_all_fixtures() {
+    assert_eq!(run_alu(), 0x7E, "integer ALU golden result");
+    assert_eq!(run_branch(), 64, "branch-loop golden result");
+    assert_eq!(run_memory(), 0x1234_5679, "guest-memory golden result");
+    assert_eq!(run_stack_call(), 42, "stack/call golden result");
+    assert_eq!(run_sse2(), u64::MAX, "SSE2 golden result");
+    assert_eq!(run_mixed(), 10, "mixed-workload golden result");
+    assert!(
+        verify_unsupported_instruction(),
+        "AVX probe must fail explicitly as unsupported"
+    );
+}
+
 fn main() {
     let seconds = std::env::args()
         .nth(1)
@@ -193,6 +206,10 @@ fn main() {
     println!("samples_per_fixture=5");
     println!("measurement_scope=end_to_end_including_guest_state_creation");
 
+    // Validate every fixture and the unsupported-opcode behavior before any timing.
+    validate_all_fixtures();
+    println!("preflight=PASS");
+
     benchmark("integer_alu", 5, 0x7E, sample_duration, run_alu);
     benchmark("branch_loop_64", 195, 64, sample_duration, run_branch);
     benchmark("guest_memory", 5, 0x1234_5679, sample_duration, run_memory);
@@ -200,10 +217,5 @@ fn main() {
     benchmark("sse2_pxor", 2, u64::MAX, sample_duration, run_sse2);
     benchmark("mixed_alu_branch_memory", 14, 10, sample_duration, run_mixed);
 
-    let unsupported_ok = verify_unsupported_instruction();
-    println!(
-        "unsupported_probe fixture=avx_vaddps expected=UnsupportedInstruction result={}",
-        if unsupported_ok { "PASS" } else { "FAIL" }
-    );
-    assert!(unsupported_ok, "AVX probe must fail explicitly as unsupported");
+    println!("unsupported_probe fixture=avx_vaddps expected=UnsupportedInstruction result=PASS");
 }
