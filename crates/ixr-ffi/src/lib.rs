@@ -1051,6 +1051,56 @@ pub extern "C" fn ixr_runtime_execute_x86_64_resource(
     }
 }
 
+/// Runs the deterministic multi-workload CPU feasibility benchmark through the
+/// same Rust benchmark library used by the CLI example.
+/// sample_seconds must be in 1..=10. The call is synchronous; iOS callers should
+/// invoke it from a background queue. The Runtime must already be RUNNING.
+#[unsafe(no_mangle)]
+pub extern "C" fn ixr_runtime_cpu_benchmark(
+    handle: *mut IXRRuntimeHandle,
+    sample_seconds: u32,
+    message_out: *mut c_char,
+    message_capacity: usize,
+) -> i32 {
+    if handle.is_null() {
+        write_message(message_out, message_capacity, "CPU benchmark requires a Runtime handle");
+        return 2;
+    }
+    if message_out.is_null() || message_capacity == 0 {
+        return 2;
+    }
+    if !(1..=10).contains(&sample_seconds) {
+        write_message(message_out, message_capacity, "CPU benchmark sample_seconds must be in 1..=10");
+        return 2;
+    }
+
+    let controller = unsafe { &mut *handle };
+    if controller.runtime.status().state != ixr_core::RuntimeState::Running {
+        write_message(message_out, message_capacity, "CPU benchmark requires Runtime state RUNNING");
+        return 2;
+    }
+
+    // Do not allow a Rust panic to unwind across the Swift/C ABI boundary.
+    let result = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+        ixr_cpu::benchmark::run_feasibility_benchmark(u64::from(sample_seconds))
+    }));
+
+    match result {
+        Ok(Ok(report)) => {
+            write_message(message_out, message_capacity, &report);
+            0
+        }
+        Ok(Err(error)) => {
+            write_message(message_out, message_capacity, &format!("CPU BENCHMARK FAIL: {error}"));
+            2
+        }
+        Err(_) => {
+            write_message(message_out, message_capacity, "CPU BENCHMARK FAIL: internal panic was caught");
+            2
+        }
+    }
+}
+
 /// Opens a file-backed IXRP v2 package through the persistent Runtime.
 /// The v2 package embeds per-resource IXCT chunk tables in its package data.
 /// Executes a caller-supplied AMD64 PE32+ image through the Runtime's

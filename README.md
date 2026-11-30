@@ -124,6 +124,34 @@ The readback path is capped at 16 MiB. The GPU command buffer is completed
 before the renderer reads its output. This is not an on-screen demo and is not
 considered device-validated until executed on Apple GPU hardware.
 
+## CPU interpreter feasibility benchmark
+
+The iOS Metal Probe app includes a deterministic CPU benchmark that exercises six
+self-authored x86-64 workloads: integer arithmetic, branches, bounded guest
+memory, CALL/RET, SSE2 PXOR, and a mixed workload. Each fixture is checked
+against a golden result before timing; the report includes five samples and
+median/min/max guest instructions per second.
+
+Benchmark v4 reports two distinct measurement scopes:
+
+- `fresh_state_end_to_end`: creates a fresh bounded guest CPU state for every
+  invocation, so the rate includes state allocation and initialization.
+- `persistent_state_execute_only`: retains one guest state per fixture and
+  resets the inputs needed for each invocation, helping isolate repeated
+  interpreter execution from state-creation overhead.
+
+The iOS report records the hardware identifier, iOS version, app version/build,
+UTC timestamp, Low Power Mode, thermal state, and battery before/after. It can
+be shared from the app for later analysis. A captured v3 run passed on an
+iPhone 12 mini (A14); the v4 persistent-state comparison still requires a new
+device build and a fresh on-device run.
+
+The current CPU is a partial instruction interpreter: it fetches and decodes
+guest instructions during execution. These synthetic throughput figures are
+not native x86 execution, do not predict game frame rate, and do not establish
+compatibility with GTA VI or any commercial executable. The persistent-state
+scope is a more focused interpreter measurement, not a complete game workload.
+
 ## Roadmap
 
 1. **Phase 0 — Audit:** inspect VIctory architecture, dependencies, target/platform assumptions, and license.
