@@ -3,10 +3,9 @@
 //! Usage:
 //!   cargo run --release -p ixr-cpu --example cpu_bench -- [seconds_per_sample]
 //!
-//! Each timed iteration includes creation of a fresh bounded guest CPU state.
-//! Results therefore represent end-to-end interpreter invocation cost, not a
-//! steady-state execution-only microbenchmark. Run on the target device to
-//! obtain device-specific results.
+//! Each timed invocation creates a fresh bounded guest CPU state. The longer
+//! in-guest loops reduce, but do not remove, state-allocation overhead from the
+//! reported end-to-end invocation rate.
 
 use std::hint::black_box;
 use std::time::{Duration, Instant};
@@ -15,15 +14,17 @@ use iced_x86::Register;
 use ixr_cpu::{CpuError, CpuState, execute_x86_64};
 
 const ALU_PROGRAM: &[u8] = &[
-    0xB8, 0x07, 0x00, 0x00, 0x00, // mov eax, 7
-    0x83, 0xC0, 0x05, // add eax, 5
+    0xB9, 0x00, 0x10, 0x00, 0x00, // mov ecx, 4096
+    0x31, 0xC0, // xor eax, eax
+    0x83, 0xC0, 0x01, // loop: add eax, 1
     0x6B, 0xC0, 0x03, // imul eax, eax, 3
-    0x35, 0x5A, 0x00, 0x00, 0x00, // xor eax, 0x5A
+    0xFF, 0xC9, // dec ecx
+    0x75, 0xF6, // jne loop
     0xC3, // ret
 ];
 
 const BRANCH_PROGRAM: &[u8] = &[
-    0xB9, 0x40, 0x00, 0x00, 0x00, // mov ecx, 64
+    0xB9, 0x00, 0x10, 0x00, 0x00, // mov ecx, 4096
     0x31, 0xC0, // xor eax, eax
     0x83, 0xC0, 0x01, // loop: add eax, 1
     0xFF, 0xC9, // dec ecx
@@ -32,33 +33,42 @@ const BRANCH_PROGRAM: &[u8] = &[
 ];
 
 const MEMORY_PROGRAM: &[u8] = &[
-    0xB8, 0x78, 0x56, 0x34, 0x12, // mov eax, 0x12345678
+    0xB9, 0x00, 0x10, 0x00, 0x00, // mov ecx, 4096
+    0x31, 0xC0, // xor eax, eax
+    0x83, 0xC0, 0x01, // loop: add eax, 1
     0x89, 0x03, // mov [rbx], eax
-    0x8B, 0x0B, // mov ecx, [rbx]
-    0x83, 0xC1, 0x01, // add ecx, 1
+    0x8B, 0x13, // mov edx, [rbx]
+    0xFF, 0xC9, // dec ecx
+    0x75, 0xF5, // jne loop
     0xC3, // ret
 ];
 
 const CALL_PROGRAM: &[u8] = &[
-    0xE8, 0x01, 0x00, 0x00, 0x00, // call subroutine
+    0xB9, 0x00, 0x04, 0x00, 0x00, // mov ecx, 1024
+    0xE8, 0x05, 0x00, 0x00, 0x00, // loop: call subroutine
+    0xFF, 0xC9, // dec ecx
+    0x75, 0xF7, // jne loop
     0xC3, // caller returns
-    0x48, 0x83, 0xC0, 0x02, // subroutine: add rax, 2
-    0xC3, // ret to caller
+    0x48, 0x83, 0xC0, 0x01, // subroutine: add rax, 1
+    0xC3, // return to caller
 ];
 
 const SSE2_PROGRAM: &[u8] = &[
-    0x66, 0x0F, 0xEF, 0xC1, // pxor xmm0, xmm1
+    0xB9, 0xFF, 0x0F, 0x00, 0x00, // mov ecx, 4095
+    0x66, 0x0F, 0xEF, 0xC1, // loop: pxor xmm0, xmm1
+    0xFF, 0xC9, // dec ecx
+    0x75, 0xF8, // jne loop
     0xC3, // ret
 ];
 
 const MIXED_PROGRAM: &[u8] = &[
-    0xB8, 0x04, 0x00, 0x00, 0x00, // mov eax, 4
-    0xB9, 0x03, 0x00, 0x00, 0x00, // mov ecx, 3
+    0xB9, 0x00, 0x04, 0x00, 0x00, // mov ecx, 1024
+    0x31, 0xC0, // xor eax, eax
     0x01, 0xC8, // loop: add eax, ecx
-    0xFF, 0xC9, // dec ecx
-    0x75, 0xFA, // jne loop
     0x89, 0x03, // mov [rbx], eax
     0x8B, 0x13, // mov edx, [rbx]
+    0xFF, 0xC9, // dec ecx
+    0x75, 0xF6, // jne loop
     0xC3, // ret
 ];
 
@@ -67,13 +77,13 @@ fn new_state() -> CpuState {
 }
 
 fn run_alu() -> u64 {
-    execute_x86_64(ALU_PROGRAM, new_state(), 16)
+    execute_x86_64(ALU_PROGRAM, new_state(), 20_000)
         .expect("integer ALU fixture failed")
         .rax()
 }
 
 fn run_branch() -> u64 {
-    execute_x86_64(BRANCH_PROGRAM, new_state(), 256)
+    execute_x86_64(BRANCH_PROGRAM, new_state(), 20_000)
         .expect("branch fixture failed")
         .rax()
 }
@@ -81,14 +91,13 @@ fn run_branch() -> u64 {
 fn run_memory() -> u64 {
     let mut state = new_state();
     assert!(state.set_register(Register::RBX, 0x1000));
-    let result = execute_x86_64(MEMORY_PROGRAM, state, 16).expect("guest memory fixture failed");
-    result.register(Register::RCX).expect("RCX unavailable")
+    let result = execute_x86_64(MEMORY_PROGRAM, state, 25_000)
+        .expect("guest memory fixture failed");
+    result.register(Register::RDX).expect("RDX unavailable")
 }
 
 fn run_stack_call() -> u64 {
-    let mut state = new_state();
-    assert!(state.set_register(Register::RAX, 40));
-    execute_x86_64(CALL_PROGRAM, state, 16)
+    execute_x86_64(CALL_PROGRAM, new_state(), 6_000)
         .expect("stack/call fixture failed")
         .rax()
 }
@@ -97,7 +106,8 @@ fn run_sse2() -> u64 {
     let mut state = new_state();
     assert!(state.set_xmm_register(Register::XMM0, [0xAA; 16]));
     assert!(state.set_xmm_register(Register::XMM1, [0x55; 16]));
-    let result = execute_x86_64(SSE2_PROGRAM, state, 8).expect("SSE2 fixture failed");
+    let result = execute_x86_64(SSE2_PROGRAM, state, 15_000)
+        .expect("SSE2 fixture failed");
     let bytes = result
         .xmm_register(Register::XMM0)
         .expect("XMM0 unavailable");
@@ -107,7 +117,8 @@ fn run_sse2() -> u64 {
 fn run_mixed() -> u64 {
     let mut state = new_state();
     assert!(state.set_register(Register::RBX, 0x1800));
-    let result = execute_x86_64(MIXED_PROGRAM, state, 64).expect("mixed fixture failed");
+    let result = execute_x86_64(MIXED_PROGRAM, state, 7_000)
+        .expect("mixed fixture failed");
     result.register(Register::RDX).expect("RDX unavailable")
 }
 
@@ -177,12 +188,12 @@ fn benchmark<F>(
 }
 
 fn validate_all_fixtures() {
-    assert_eq!(run_alu(), 0x7E, "integer ALU golden result");
-    assert_eq!(run_branch(), 64, "branch-loop golden result");
-    assert_eq!(run_memory(), 0x1234_5679, "guest-memory golden result");
-    assert_eq!(run_stack_call(), 42, "stack/call golden result");
+    assert_eq!(run_alu(), 836_165_632, "integer ALU golden result");
+    assert_eq!(run_branch(), 4096, "branch-loop golden result");
+    assert_eq!(run_memory(), 4096, "guest-memory golden result");
+    assert_eq!(run_stack_call(), 1024, "stack/call golden result");
     assert_eq!(run_sse2(), u64::MAX, "SSE2 golden result");
-    assert_eq!(run_mixed(), 10, "mixed-workload golden result");
+    assert_eq!(run_mixed(), 524_800, "mixed-workload golden result");
     assert!(
         verify_unsupported_instruction(),
         "AVX probe must fail explicitly as unsupported"
@@ -197,7 +208,7 @@ fn main() {
         .clamp(1, 10);
     let sample_duration = Duration::from_secs(seconds);
 
-    println!("benchmark=ixr_cpu_feasibility_v2");
+    println!("benchmark=ixr_cpu_feasibility_v3");
     println!("host_os={}", std::env::consts::OS);
     println!("host_arch={}", std::env::consts::ARCH);
     println!("sample_seconds={seconds}");
@@ -208,15 +219,15 @@ fn main() {
     validate_all_fixtures();
     println!("preflight=PASS");
 
-    benchmark("integer_alu", 5, 0x7E, sample_duration, run_alu);
-    benchmark("branch_loop_64", 195, 64, sample_duration, run_branch);
-    benchmark("guest_memory", 5, 0x1234_5679, sample_duration, run_memory);
-    benchmark("stack_call", 4, 42, sample_duration, run_stack_call);
-    benchmark("sse2_pxor", 2, u64::MAX, sample_duration, run_sse2);
+    benchmark("integer_alu", 16_387, 836_165_632, sample_duration, run_alu);
+    benchmark("branch_loop_4096", 12_291, 4096, sample_duration, run_branch);
+    benchmark("guest_memory_4096", 20_483, 4096, sample_duration, run_memory);
+    benchmark("stack_call_1024", 5_122, 1024, sample_duration, run_stack_call);
+    benchmark("sse2_pxor_4095", 12_287, u64::MAX, sample_duration, run_sse2);
     benchmark(
-        "mixed_alu_branch_memory",
-        14,
-        10,
+        "mixed_alu_branch_memory_1024",
+        5_123,
+        524_800,
         sample_duration,
         run_mixed,
     );
