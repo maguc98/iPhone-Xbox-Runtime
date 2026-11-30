@@ -91,8 +91,8 @@ fn run_branch() -> u64 {
 fn run_memory() -> u64 {
     let mut state = new_state();
     assert!(state.set_register(Register::RBX, 0x1000));
-    let result = execute_x86_64(MEMORY_PROGRAM, state, 25_000)
-        .expect("guest memory fixture failed");
+    let result =
+        execute_x86_64(MEMORY_PROGRAM, state, 25_000).expect("guest memory fixture failed");
     result.register(Register::RDX).expect("RDX unavailable")
 }
 
@@ -106,8 +106,7 @@ fn run_sse2() -> u64 {
     let mut state = new_state();
     assert!(state.set_xmm_register(Register::XMM0, [0xAA; 16]));
     assert!(state.set_xmm_register(Register::XMM1, [0x55; 16]));
-    let result = execute_x86_64(SSE2_PROGRAM, state, 15_000)
-        .expect("SSE2 fixture failed");
+    let result = execute_x86_64(SSE2_PROGRAM, state, 15_000).expect("SSE2 fixture failed");
     let bytes = result
         .xmm_register(Register::XMM0)
         .expect("XMM0 unavailable");
@@ -117,8 +116,7 @@ fn run_sse2() -> u64 {
 fn run_mixed() -> u64 {
     let mut state = new_state();
     assert!(state.set_register(Register::RBX, 0x1800));
-    let result = execute_x86_64(MIXED_PROGRAM, state, 7_000)
-        .expect("mixed fixture failed");
+    let result = execute_x86_64(MIXED_PROGRAM, state, 7_000).expect("mixed fixture failed");
     result.register(Register::RDX).expect("RDX unavailable")
 }
 
@@ -220,10 +218,34 @@ fn main() {
     println!("preflight=PASS");
 
     benchmark("integer_alu", 16_387, 836_165_632, sample_duration, run_alu);
-    benchmark("branch_loop_4096", 12_291, 4096, sample_duration, run_branch);
-    benchmark("guest_memory_4096", 20_483, 4096, sample_duration, run_memory);
-    benchmark("stack_call_1024", 5_122, 1024, sample_duration, run_stack_call);
-    benchmark("sse2_pxor_4095", 12_287, u64::MAX, sample_duration, run_sse2);
+    benchmark(
+        "branch_loop_4096",
+        12_291,
+        4096,
+        sample_duration,
+        run_branch,
+    );
+    benchmark(
+        "guest_memory_4096",
+        20_483,
+        4096,
+        sample_duration,
+        run_memory,
+    );
+    benchmark(
+        "stack_call_1024",
+        5_122,
+        1024,
+        sample_duration,
+        run_stack_call,
+    );
+    benchmark(
+        "sse2_pxor_4095",
+        12_287,
+        u64::MAX,
+        sample_duration,
+        run_sse2,
+    );
     benchmark(
         "mixed_alu_branch_memory_1024",
         5_123,
