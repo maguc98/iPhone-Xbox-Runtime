@@ -474,3 +474,33 @@ pub fn run_feasibility_benchmark(sample_seconds: u64) -> Result<String, String> 
 
     Ok(output)
 }
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn persistent_workloads_remain_deterministic_across_repeated_runs() {
+        let mut alu_state = new_state().unwrap();
+        let mut branch_state = new_state().unwrap();
+
+        let mut memory_state = new_state().unwrap();
+        assert!(memory_state.set_register(Register::RBX, 0x1000));
+
+        let mut call_state = new_state().unwrap();
+
+        let mut sse2_state = new_state().unwrap();
+
+        let mut mixed_state = new_state().unwrap();
+        assert!(mixed_state.set_register(Register::RBX, 0x1800));
+
+        for _ in 0..3 {
+            assert_eq!(run_alu_reused(&mut alu_state).unwrap(), 836_165_632);
+            assert_eq!(run_branch_reused(&mut branch_state).unwrap(), 4096);
+            assert_eq!(run_memory_reused(&mut memory_state).unwrap(), 4096);
+            assert_eq!(run_stack_call_reused(&mut call_state).unwrap(), 1024);
+            assert_eq!(run_sse2_reused(&mut sse2_state).unwrap(), u64::MAX);
+            assert_eq!(run_mixed_reused(&mut mixed_state).unwrap(), 524_800);
+        }
+    }
+}
