@@ -17,7 +17,6 @@ struct ProbeView: View {
     @State private var streamMetalProbeCompleted = false
     @State private var v2AssetProbeCompleted = false
     @State private var cpuInterpreterProbeCompleted = false
-    @State private var cpuBenchmarkCompleted = false
     @State private var peEntryPointProbeCompleted = false
     @State private var rpf9HeaderProbeCompleted = false
     @State private var rpf9RuntimeProbeCompleted = false
@@ -87,6 +86,18 @@ struct ProbeView: View {
                         .font(.caption)
                         .foregroundStyle(.secondary)
                 }
+                ShareLink(
+                    item: report,
+                    subject: Text("IXR Runtime test report"),
+                    preview: SharePreview("IXR Runtime Test Report")
+                ) {
+                    Image(systemName: "square.and.arrow.up")
+                        .font(.subheadline.weight(.semibold))
+                        .padding(8)
+                        .background(.quaternary, in: Circle())
+                }
+                .disabled(report.isEmpty)
+                .accessibilityLabel("Share test report")
             }
             ScrollViewReader { proxy in
                 ScrollView {
@@ -134,7 +145,7 @@ struct ProbeView: View {
                 probeButton("x86-64 CPU Probe", icon: "cpu", disabled: running || !runtimeStarted || cpuInterpreterProbeCompleted || runtimeHandle == nil) {
                     runX86ExecutionProbe()
                 }
-                probeButton("CPU Benchmark", icon: "speedometer", disabled: running || !runtimeStarted || cpuBenchmarkCompleted || runtimeHandle == nil) {
+                probeButton("CPU Benchmark", icon: "speedometer", disabled: running || !runtimeStarted || runtimeHandle == nil) {
                     runCpuBenchmark()
                 }
                 probeButton("PE Entry Point", icon: "shippingbox.and.arrow.down", disabled: running || !runtimeStarted || peEntryPointProbeCompleted || runtimeHandle == nil) {
@@ -945,6 +956,9 @@ struct ProbeView: View {
         let device = hardwareIdentifier()
         let systemVersion = UIDevice.current.systemVersion
         let lowPowerMode = ProcessInfo.processInfo.isLowPowerModeEnabled
+        let timestampUTC = ISO8601DateFormatter().string(from: Date())
+        let appVersion = Bundle.main.infoDictionary?["CFBundleShortVersionString"] as? String ?? "unknown"
+        let appBuild = Bundle.main.infoDictionary?["CFBundleVersion"] as? String ?? "unknown"
 
         running = true
         report = "Running six CPU workloads × five timed samples. This takes about 30 seconds. Keep the app in the foreground and avoid other heavy workloads…"
@@ -974,6 +988,9 @@ struct ProbeView: View {
 
                 let metadata = [
                     "DEVICE METADATA",
+                    "timestamp_utc=\(timestampUTC)",
+                    "app_version=\(appVersion)",
+                    "app_build=\(appBuild)",
                     "hardware_identifier=\(device)",
                     "device_model=\(UIDevice.current.model)",
                     "ios_version=\(systemVersion)",
@@ -988,7 +1005,6 @@ struct ProbeView: View {
                 ]
 
                 self.report = metadata.joined(separator: "\n") + "\n\n" + benchmarkReport
-                self.cpuBenchmarkCompleted = status == 0
                 self.running = false
                 UIDevice.current.isBatteryMonitoringEnabled = previousBatteryMonitoring
             }
