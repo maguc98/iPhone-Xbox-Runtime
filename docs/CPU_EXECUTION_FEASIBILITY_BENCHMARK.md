@@ -62,3 +62,9 @@ Repository source and CI workflow can be audited and benchmark fixtures can be s
 ## Next implementation task
 
 Add a standalone benchmark harness/fixture generator to `ixr-cpu` with golden checksums and timing output, then expose a simple SwiftUI test screen or log export for device runs. Keep this separate from GTA VI files and do not call it game compatibility.
+
+## Runnable harness status (first increment)
+
+The branch now includes `crates/ixr-cpu/examples/cpu_bench.rs`, a portable CLI harness for the first deterministic Integer ALU fixture. It performs a golden RAX correctness check before timing, warms up 10,000 executions, then runs for a configurable 1–120 second interval (default 5 seconds) and prints instruction throughput and checksum. The fixture is intentionally narrow and does **not** yet cover branches, guest memory, stack/call, SSE2, mixed workloads, unsupported-instruction probes, thermal sampling, or iOS result export. No compile/test or device run is claimed from this session.
+
+Next: build/test the example in CI or a Rust environment, add the remaining fixtures, then expose the harness through the iOS app and capture A14 results.
