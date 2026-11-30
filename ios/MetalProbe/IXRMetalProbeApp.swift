@@ -961,7 +961,7 @@ struct ProbeView: View {
         let appBuild = Bundle.main.infoDictionary?["CFBundleVersion"] as? String ?? "unknown"
 
         running = true
-        report = "Running six CPU workloads × five timed samples. This takes about 30 seconds. Keep the app in the foreground and avoid other heavy workloads…"
+        report = "Running six CPU workloads × five samples in fresh-state and persistent-state modes. This takes about 60 seconds. Keep the app in the foreground and avoid other heavy workloads…"
 
         DispatchQueue.global(qos: .userInitiated).async {
             var message = [CChar](repeating: 0, count: 32_768)
