@@ -27,13 +27,16 @@ jobs:
           components: rustfmt
 
       - name: Check formatting
-        run: rustfmt --edition 2024 --check crates/ixr-cpu/examples/cpu_bench.rs
+        run: rustfmt --edition 2024 --check crates/ixr-cpu/src/benchmark.rs crates/ixr-cpu/examples/cpu_bench.rs
 
       - name: Run ixr-cpu unit tests
         run: cargo test -p ixr-cpu
 
       - name: Compile benchmark example
         run: cargo check -p ixr-cpu --example cpu_bench
+
+      - name: Compile iOS FFI bridge
+        run: cargo check -p ixr-ffi
 
       - name: Execute benchmark correctness smoke test
         run: cargo run --release -p ixr-cpu --example cpu_bench -- 1
