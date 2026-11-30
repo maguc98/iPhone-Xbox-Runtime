@@ -1080,13 +1080,22 @@ pub extern "C" fn ixr_runtime_cpu_benchmark(
         return 2;
     }
 
-    match ixr_cpu::benchmark::run_feasibility_benchmark(u64::from(sample_seconds)) {
-        Ok(report) => {
+    // Do not allow a Rust panic to unwind across the Swift/C ABI boundary.
+    let result = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+        ixr_cpu::benchmark::run_feasibility_benchmark(u64::from(sample_seconds))
+    }));
+
+    match result {
+        Ok(Ok(report)) => {
             write_message(message_out, message_capacity, &report);
             0
         }
-        Err(error) => {
+        Ok(Err(error)) => {
             write_message(message_out, message_capacity, &format!("CPU BENCHMARK FAIL: {error}"));
+            2
+        }
+        Err(_) => {
+            write_message(message_out, message_capacity, "CPU BENCHMARK FAIL: internal panic was caught");
             2
         }
     }
