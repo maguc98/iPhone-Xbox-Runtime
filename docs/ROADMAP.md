@@ -151,3 +151,19 @@
 - [ ] Run the RPF9 Header Probe on the iPhone 12 mini and capture the report.
 - [ ] Acquire a lawful, reproducible public or user-authorized sample and document provenance/hash before any archive-region inventory work.
 - [ ] Reconcile field conflicts against verified fixtures; no TOC parsing, decryption, key recovery, or proprietary asset decoding is included.
+
+
+## Phase 6 — Madeira-Based Porting Track (ACTIVE)
+- [x] Record target device and current JIT/Memory+ screenshot result (JIT green; Memory+ unavailable in current signing).
+- [x] Create dedicated porting branch and define Madeira component boundaries, proof gates, and integration strategy.
+- [ ] Pin Madeira and fork/submodule revisions in a source manifest.
+- [ ] Establish macOS CI source checkout and reproducible staged-build workflow.
+- [ ] Implement IXR integration adapter using existing Madeira bridges.
+- [ ] Build integrated FEX/Wine/DXMT/D3D12 outputs for iOS target.
+- [ ] Run a self-authored x86-64 Windows PE test on A14 and verify expected result.
+- [ ] Validate Wine API smoke test.
+- [ ] Validate D3D11-to-Metal smoke test.
+- [ ] Validate D3D12-to-Metal smoke test (separate optional gate).
+- [ ] Begin game-specific feasibility only after minimal guest and graphics gates pass.
+
+See [MADEIRA_PORTING_TRACK.md](MADEIRA_PORTING_TRACK.md). This phase is a development track, not a claim that Madeira has already been integrated or that GTA VI runs.
