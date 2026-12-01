@@ -1,0 +1,69 @@
+name: Madeira Source Pin Audit
+
+on:
+  push:
+    branches:
+      - phase10.22/madeira-porting-plan
+  pull_request:
+    branches:
+      - phase10.21/a14-field-diagnostics
+      - phase10.22/madeira-porting-plan
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+jobs:
+  source-pin-audit:
+    runs-on: macos-15
+    timeout-minutes: 20
+    steps:
+      - name: Checkout IXR
+        uses: actions/checkout@v4
+
+      - name: Validate manifest JSON and pinned commit format
+        run: |
+          python3 - <<'PY'
+          import json, re
+          with open('integration/madeira/source-manifest.json', encoding='utf-8') as f:
+              data = json.load(f)
+          assert re.fullmatch(r'[0-9a-f]{40}', data['upstream']['commit'])
+          for name, item in data['submodules'].items():
+              assert re.fullmatch(r'[0-9a-f]{40}', item['commit']), name
+              assert item['repository'].startswith('https://github.com/'), name
+          print('Manifest syntax and SHA pins: PASS')
+          PY
+
+      - name: Checkout pinned Madeira source and submodules
+        uses: actions/checkout@v4
+        with:
+          repository: willfaust/Madeira
+          ref: fbad430410b4075192166172447c859714726de9
+          path: external/Madeira
+          submodules: recursive
+          fetch-depth: 0
+
+      - name: Verify source tree matches manifest pins
+        run: |
+          python3 - <<'PY'
+          import json, subprocess
+          m = json.load(open('integration/madeira/source-manifest.json', encoding='utf-8'))
+          root = 'external/Madeira'
+          actual_upstream = subprocess.check_output(['git','-C',root,'rev-parse','HEAD'], text=True).strip()
+          assert actual_upstream == m['upstream']['commit'], (actual_upstream, m['upstream']['commit'])
+          for name, item in m['submodules'].items():
+              actual = subprocess.check_output(['git','-C',f'{root}/{name}','rev-parse','HEAD'], text=True).strip()
+              assert actual == item['commit'], (name, actual, item['commit'])
+          print('Madeira upstream and all four submodule pins: PASS')
+          PY
+
+      - name: Verify license and notices exist
+        run: |
+          test -f external/Madeira/LICENSE
+          test -f external/Madeira/LICENSE-EXCEPTION.md
+          test -f external/Madeira/THIRD-PARTY-NOTICES.md
+          echo 'License/notices presence: PASS'
+
+      - name: Report integration boundary
+        run: |
+          echo 'Source pin audit passed. This workflow does NOT build or integrate FEX/Wine/DXMT.'
