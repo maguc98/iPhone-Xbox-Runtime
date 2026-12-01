@@ -1,0 +1,37 @@
+{
+  "schema": 1,
+  "upstream": {
+    "repository": "https://github.com/willfaust/Madeira",
+    "branch": "main",
+    "commit": "fbad430410b4075192166172447c859714726de9",
+    "license": "GPL-3.0-or-later",
+    "license_exception": "Madeira Converter Exception"
+  },
+  "submodules": {
+    "FEX": {
+      "repository": "https://github.com/willfaust/FEX",
+      "commit": "1dc6ed4932bd231df1c53dd7b8043ffdee0ac34a",
+      "branch": "ios-port-2607"
+    },
+    "wine": {
+      "repository": "https://github.com/willfaust/wine",
+      "commit": "ddf92babc5ba71f4586cc4713f5a8eb39f63d39b",
+      "branch": "madeira-lgpl"
+    },
+    "dxmt": {
+      "repository": "https://github.com/willfaust/dxmt",
+      "commit": "3d62913b75fb8b21ad6494f9d9f9853b19d9a014",
+      "branch": "ios-port"
+    },
+    "madeira-dock": {
+      "repository": "https://github.com/willfaust/madeira-dock",
+      "commit": "67780ba92e60dbfac4fe80eaf2ce34b9ea1a1c60",
+      "branch": "main"
+    }
+  },
+  "notes": [
+    "Pins are captured from the Madeira main tree at the upstream commit above; they are not independently built or tested by IXR.",
+    "This manifest is a source inventory for reproducible research and does not vendor or copy third-party code.",
+    "Revalidate pins before building; the upstream project changes frequently."
+  ]
+}
